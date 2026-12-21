@@ -1,3 +1,5 @@
+> **ReallyOpenCode** is a community fork of [OpenCode](https://github.com/anomalyco/opencode) (MIT licensed). It is not affiliated with or endorsed by the OpenCode team.
+
 <p align="center">
   <a href="https://opencode.ai">
     <picture>
