@@ -1,0 +1,62 @@
+[package]
+name = "opencode-server-rs"
+description = "ReallyOpenCode native server: the OpenCode HTTP API, session runner and tools in Rust."
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "opencode_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opencode-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bytes = "1"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+indexmap = { version = "2", features = ["serde"] }
+percent-encoding = "2"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process", "fs", "net", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+opencode-ai = { path = "../ai-rs/crates/opencode-ai" }
+opencode-api-types = { path = "../cli-rs/crates/api-types" }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.test]
+inherits = "dev"
+debug = false
+
+[profile.dev.package."*"]
+opt-level = 0

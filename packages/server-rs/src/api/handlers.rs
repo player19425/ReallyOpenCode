@@ -1,0 +1,1431 @@
+//! HTTP handlers for the native server. Serde shapes mirror the TypeScript `@opencode/protocol` API and the
+//! generated Rust client types in `packages/cli-rs/crates/api-types`.
+
+use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
+use std::process::Stdio;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::error::{ApiError, ApiResult};
+use crate::session::{CreateSessionInput, ListQuery, MessagesQuery, PromptRequest};
+use crate::state::AppState;
+use crate::util::{now_ms, random_token};
+
+fn json_response(value: Value) -> Response {
+    Json(value).into_response()
+}
+
+fn no_content() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn location(state: &AppState) -> Value {
+    json!({ "directory": state.options().directory.to_string_lossy() })
+}
+
+fn canonical_dir(state: &AppState) -> String {
+    crate::util::clean_path(
+        std::fs::canonicalize(&state.options().directory)
+            .unwrap_or_else(|_| state.options().directory.clone()),
+    )
+    .to_string_lossy()
+    .to_string()
+}
+
+fn project(state: &AppState) -> Value {
+    let directory = canonical_dir(state);
+    json!({
+        "id": crate::config::ConfigService::project_id(FsPath::new(&directory)),
+        "directory": directory,
+        "canonical": directory
+    })
+}
+
+#[allow(dead_code)]
+async fn parse_body<T: for<'de> Deserialize<'de> + Default>(body: &Bytes) -> ApiResult<T> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}")))
+}
+
+async fn parse_json(body: &Bytes) -> ApiResult<Value> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("Invalid request body: {e}")))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Server / location
+
+pub async fn server_info(State(state): State<AppState>) -> ApiResult<Response> {
+    let opts = state.options();
+    let host = if opts.hostname == "0.0.0.0" || opts.hostname == "::" {
+        "127.0.0.1"
+    } else {
+        opts.hostname.as_str()
+    };
+    let urls = vec![format!("http://{host}:{}", opts.port)];
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|h| !h.is_empty());
+    let tmp = state
+        .db()
+        .kv_get("tmp_dir")
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
+    Ok(json_response(json!({
+        "version": opts.version,
+        "pid": std::process::id(),
+        "hostname": hostname,
+        "urls": urls,
+        "paths": { "tmp": tmp },
+        "capabilities": { "persistentPty": false }
+    })))
+}
+
+pub async fn location_get(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(json!({
+        "directory": state.options().directory.to_string_lossy(),
+        "project": project(&state)
+    })))
+}
+
+pub async fn location_reload(State(state): State<AppState>) -> ApiResult<Response> {
+    if let Err(error) = state.config().reload() {
+        tracing::warn!(%error, "config reload failed");
+    }
+    state.providers().refresh();
+    state.events().emit("config.updated", json!({}));
+    state.events().emit("model.updated", json!({}));
+    state.events().emit("provider.updated", json!({}));
+    state.events().emit("agent.updated", json!({}));
+    Ok(no_content())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Agents / models / providers
+
+fn provider_request_empty() -> Value {
+    json!({ "settings": {}, "headers": {}, "body": {} })
+}
+
+fn default_permissions() -> Value {
+    json!([
+        { "action": "*", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" }
+    ])
+}
+
+pub(crate) fn builtin_agents(state: &AppState) -> Vec<Value> {
+    let empty_model = Value::Null;
+    let mut agents: Vec<Value> = vec![
+        json!({
+            "id": "build",
+            "name": "build",
+            "request": provider_request_empty(),
+            "description": "Default agent for development work",
+            "mode": "primary",
+            "hidden": false,
+            "permissions": default_permissions()
+        }),
+        json!({
+            "id": "plan",
+            "name": "plan",
+            "request": provider_request_empty(),
+            "description": "Read-only agent for analysis and code exploration",
+            "mode": "primary",
+            "hidden": false,
+            "permissions": [
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "edit", "resource": "*", "effect": "deny" },
+                { "action": "write", "resource": "*", "effect": "deny" },
+                { "action": "patch", "resource": "*", "effect": "deny" },
+                { "action": "bash", "resource": "*", "effect": "ask" }
+            ]
+        }),
+        json!({
+            "id": "general",
+            "name": "general",
+            "request": provider_request_empty(),
+            "description": "General-purpose agent for complex searches and multistep tasks",
+            "mode": "subagent",
+            "hidden": false,
+            "permissions": default_permissions()
+        }),
+    ];
+
+    // Config overrides/additions from `agent.*`.
+    for (id, cfg) in state.config().agents_config() {
+        let existing = agents
+            .iter_mut()
+            .find(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()));
+        if let Some(agent) = existing {
+            if let Some(value) = cfg.get("description").and_then(Value::as_str) {
+                agent["description"] = json!(value);
+            }
+            if let Some(value) = cfg
+                .get("prompt")
+                .and_then(Value::as_str)
+                .or_else(|| cfg.get("system").and_then(Value::as_str))
+            {
+                agent["system"] = json!(value);
+            }
+            if let Some(value) = cfg.get("mode").and_then(Value::as_str) {
+                agent["mode"] = json!(value);
+            }
+            if let Some(value) = cfg.get("hidden").and_then(Value::as_bool) {
+                agent["hidden"] = json!(value);
+            }
+            if let Some(value) = cfg.get("color").and_then(Value::as_str) {
+                agent["color"] = json!(value);
+            }
+            if let Some(value) = cfg.get("steps").and_then(Value::as_i64) {
+                agent["steps"] = json!(value);
+            }
+            if let Some(value) = cfg.get("model").and_then(Value::as_str) {
+                if let Some((provider_id, model_id)) = value.split_once('/') {
+                    agent["model"] = json!({ "providerID": provider_id, "id": model_id });
+                }
+            }
+            if let Some(value) = cfg.get("permission") {
+                if let Some(rules) = permission_value_to_rules(value) {
+                    agent["permissions"] = json!(rules);
+                }
+            }
+        } else {
+            let mut agent = json!({
+                "id": id,
+                "name": cfg.get("name").and_then(Value::as_str).unwrap_or(id.as_str()),
+                "request": provider_request_empty(),
+                "mode": cfg.get("mode").and_then(Value::as_str).unwrap_or("primary"),
+                "hidden": cfg.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                "permissions": default_permissions()
+            });
+            if let Some(value) = cfg.get("description").and_then(Value::as_str) {
+                agent["description"] = json!(value);
+            }
+            if let Some(value) = cfg
+                .get("prompt")
+                .and_then(Value::as_str)
+                .or_else(|| cfg.get("system").and_then(Value::as_str))
+            {
+                agent["system"] = json!(value);
+            }
+            if let Some(value) = cfg.get("model").and_then(Value::as_str) {
+                if let Some((provider_id, model_id)) = value.split_once('/') {
+                    agent["model"] = json!({ "providerID": provider_id, "id": model_id });
+                }
+            }
+            agents.push(agent);
+        }
+    }
+    let _ = empty_model;
+    agents
+}
+
+/// Convert a config `permission` value (string or object) into a ruleset array.
+pub(crate) fn permission_value_to_rules(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::String(effect) => Some(vec![
+            json!({ "action": "*", "resource": "*", "effect": effect }),
+        ]),
+        Value::Object(map) => {
+            let mut rules = Vec::new();
+            for (action, effect) in map {
+                if let Some(effect) = effect.as_str() {
+                    rules.push(json!({ "action": action, "resource": "*", "effect": effect }));
+                }
+            }
+            Some(rules)
+        }
+        _ => None,
+    }
+}
+
+pub async fn agent_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": builtin_agents(&state) }),
+    ))
+}
+
+pub async fn agent_get(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> ApiResult<Response> {
+    let agents = builtin_agents(&state);
+    match agents
+        .into_iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id.as_str()))
+    {
+        Some(agent) => Ok(json_response(
+            json!({ "location": location(&state), "data": agent }),
+        )),
+        None => Err(ApiError::not_found(
+            "AgentNotFoundError",
+            format!("Agent not found: {agent_id}"),
+        )
+        .with("agentID", agent_id)),
+    }
+}
+
+pub async fn model_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": state.providers().list_models() }),
+    ))
+}
+
+pub async fn model_default(State(state): State<AppState>) -> ApiResult<Response> {
+    let models = state.providers().list_models();
+    let default = state
+        .providers()
+        .default_model()
+        .and_then(|(provider_id, model_id)| {
+            models
+                .iter()
+                .find(|m| {
+                    m.get("providerID").and_then(Value::as_str) == Some(provider_id.as_str())
+                        && m.get("id").and_then(Value::as_str) == Some(model_id.as_str())
+                })
+                .cloned()
+        });
+    Ok(json_response(
+        json!({ "location": location(&state), "data": default }),
+    ))
+}
+
+pub async fn provider_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": state.providers().list_providers() }),
+    ))
+}
+
+pub async fn provider_get(
+    State(state): State<AppState>,
+    Path(provider_id): Path<String>,
+) -> ApiResult<Response> {
+    let providers = state.providers().list_providers();
+    match providers
+        .into_iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(provider_id.as_str()))
+    {
+        Some(provider) => Ok(json_response(
+            json!({ "location": location(&state), "data": provider }),
+        )),
+        None => Err(ApiError::not_found(
+            "ProviderNotFoundError",
+            format!("Provider not found: {provider_id}"),
+        )
+        .with("providerID", provider_id)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Config / static listings
+
+pub async fn config_get() -> ApiResult<Response> {
+    Ok(json_response(json!([])))
+}
+
+pub async fn config_shells() -> ApiResult<Response> {
+    Ok(json_response(json!([])))
+}
+
+pub async fn config_update() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+pub async fn command_list(State(state): State<AppState>) -> ApiResult<Response> {
+    let mut data = Vec::new();
+    if let Some(commands) = state
+        .config()
+        .get("command")
+        .and_then(|v| v.as_object().cloned())
+    {
+        for (name, cfg) in commands {
+            if let Some(template) = cfg.as_str() {
+                data.push(json!({ "name": name, "template": template, "description": cfg.get("description").cloned().unwrap_or(Value::Null) }));
+            } else {
+                data.push(json!({
+                    "name": name,
+                    "template": cfg.get("template").and_then(Value::as_str).unwrap_or(""),
+                    "description": cfg.get("description").cloned().unwrap_or(Value::Null),
+                    "agent": cfg.get("agent").cloned().unwrap_or(Value::Null),
+                    "model": cfg.get("model").cloned().unwrap_or(Value::Null),
+                    "subtask": cfg.get("subtask").cloned().unwrap_or(Value::Bool(false))
+                }));
+            }
+        }
+    }
+    Ok(json_response(
+        json!({ "location": location(&state), "data": data }),
+    ))
+}
+
+pub async fn skill_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn plugin_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn plugin_gui(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn plugin_check() -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "data": { "valid": true, "diagnostics": [] } }),
+    ))
+}
+
+pub async fn plugin_update() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+pub async fn integration_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn integration_get(Path(integration_id): Path<String>) -> ApiResult<Response> {
+    Err(ApiError::not_found(
+        "IntegrationNotFoundError",
+        format!("Integration not found: {integration_id}"),
+    )
+    .with("integrationID", integration_id))
+}
+
+pub async fn mcp_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn mcp_resources(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": { "resources": [], "templates": [] } }),
+    ))
+}
+
+pub async fn form_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn project_list() -> ApiResult<Response> {
+    Ok(json_response(json!([])))
+}
+
+pub async fn project_update(Path(project_id): Path<String>) -> ApiResult<Response> {
+    Err(ApiError::not_found(
+        "ProjectNotFoundError",
+        format!("Project not found: {project_id}"),
+    )
+    .with("projectID", project_id))
+}
+
+pub async fn reference_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn flag_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": {} }),
+    ))
+}
+
+pub async fn usage_get(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": {} }),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Permissions (location-level)
+
+pub async fn permission_requests(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": state.permissions().pending(None) }),
+    ))
+}
+
+pub async fn permission_saved_list() -> ApiResult<Response> {
+    Ok(json_response(json!({ "data": [] })))
+}
+
+pub async fn permission_saved_update(Path(id): Path<String>) -> ApiResult<Response> {
+    Err(ApiError::not_found(
+        "PermissionSavedNotFoundError",
+        format!("Saved permission not found: {id}"),
+    )
+    .with("id", id))
+}
+
+pub async fn permission_saved_remove() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sessions
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionListParams {
+    pub limit: Option<usize>,
+    pub order: Option<String>,
+    pub search: Option<String>,
+    pub parent_id: Option<String>,
+    #[serde(alias = "parentID")]
+    pub parent_id_camel: Option<String>,
+    pub archived: Option<String>,
+    pub directory: Option<String>,
+    pub project: Option<String>,
+    pub subpath: Option<String>,
+}
+
+pub async fn session_list(
+    State(state): State<AppState>,
+    Query(params): Query<SessionListParams>,
+) -> ApiResult<Response> {
+    let parent_raw = params.parent_id.or(params.parent_id_camel);
+    let parent_id = match parent_raw.as_deref() {
+        None => None,
+        Some("null") => Some(None),
+        Some(value) => Some(Some(value.to_string())),
+    };
+    let archived = match params.archived.as_deref() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+    let query = ListQuery {
+        limit: params.limit,
+        order: params.order,
+        search: params.search,
+        parent_id,
+        archived,
+        directory: params.directory,
+        project: params.project,
+        subpath: params.subpath,
+    };
+    let result = state.sessions().list(query)?;
+    Ok(json_response(result))
+}
+
+pub async fn session_active(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(state.sessions().active()))
+}
+
+pub async fn session_create(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let input = CreateSessionInput {
+        id: value.get("id").and_then(Value::as_str).map(str::to_string),
+        parent_id: value
+            .get("parentID")
+            .or_else(|| value.get("parent_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        title: value
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        agent: value
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        model: value.get("model").filter(|m| !m.is_null()).cloned(),
+        directory: value
+            .get("location")
+            .and_then(|l| l.get("directory"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        metadata: value.get("metadata").filter(|m| !m.is_null()).cloned(),
+        permissions: value.get("permissions").filter(|m| !m.is_null()).cloned(),
+    };
+    let session = state.sessions().create(input).await?;
+    Ok(json_response(json!({ "data": session })))
+}
+
+pub async fn session_get(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let session = state.sessions().get(&session_id)?;
+    Ok(json_response(json!({ "data": session })))
+}
+
+pub async fn session_remove(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().interrupt(&session_id).await.ok();
+    state.sessions().remove(&session_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_update(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    state
+        .sessions()
+        .update(
+            &session_id,
+            value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            value.get("metadata").filter(|m| !m.is_null()).cloned(),
+            value.get("permissions").filter(|m| !m.is_null()).cloned(),
+            value.get("archived").and_then(Value::as_bool),
+        )
+        .await?;
+    Ok(no_content())
+}
+
+pub async fn session_fork(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let before = value.get("before").and_then(Value::as_str);
+    let session = state.sessions().fork(&session_id, before).await?;
+    Ok(json_response(json!({ "data": session })))
+}
+
+pub async fn session_switch_agent(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let agent = value
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("build");
+    state.sessions().switch_agent(&session_id, agent).await?;
+    Ok(no_content())
+}
+
+pub async fn session_switch_model(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let model = value.get("model").cloned().unwrap_or(Value::Null);
+    if model.is_null() {
+        return Err(ApiError::bad_request("Missing model"));
+    }
+    state.sessions().switch_model(&session_id, model).await?;
+    Ok(no_content())
+}
+
+pub async fn session_prompt(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let input = PromptRequest {
+        id: value.get("id").and_then(Value::as_str).map(str::to_string),
+        text: value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        files: value.get("files").filter(|v| !v.is_null()).cloned(),
+        agents: value.get("agents").filter(|v| !v.is_null()).cloned(),
+        skills: value.get("skills").filter(|v| !v.is_null()).cloned(),
+        metadata: value.get("metadata").filter(|v| !v.is_null()).cloned(),
+        delivery: value
+            .get("delivery")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        resume: value.get("resume").and_then(Value::as_bool),
+    };
+    let item = state.sessions().prompt(&session_id, input).await?;
+    Ok(json_response(json!({ "data": item })))
+}
+
+pub async fn session_synthetic(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description = value
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let metadata = value.get("metadata").filter(|v| !v.is_null()).cloned();
+    let delivery = value
+        .get("delivery")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let resume = value.get("resume").and_then(Value::as_bool);
+    let item = state
+        .sessions()
+        .synthetic(&session_id, text, description, metadata, delivery, resume)
+        .await?;
+    Ok(json_response(json!({ "data": item })))
+}
+
+pub async fn session_compact(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let item = state.sessions().compact(&session_id).await?;
+    Ok(json_response(json!({ "data": item })))
+}
+
+pub async fn session_shell(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    state.sessions().shell(&session_id, command).await?;
+    Ok(no_content())
+}
+
+pub async fn session_interrupt(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let was_active = state
+        .sessions()
+        .active_ids()
+        .iter()
+        .any(|id| id == &session_id);
+    state.sessions().interrupt(&session_id).await?;
+    Ok(json_response(json!({ "interrupted": was_active })))
+}
+
+pub async fn session_background(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_wait(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(no_content())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MessagesParams {
+    pub limit: Option<usize>,
+    pub order: Option<String>,
+    #[serde(rename = "type")]
+    pub type_filter: Option<String>,
+    pub cursor: Option<String>,
+}
+
+pub async fn session_messages(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<MessagesParams>,
+) -> ApiResult<Response> {
+    let query = MessagesQuery {
+        limit: params.limit,
+        order: params.order,
+        type_filter: params.type_filter,
+    };
+    let result = state.sessions().messages(&session_id, query)?;
+    Ok(json_response(result))
+}
+
+pub async fn session_message(
+    State(state): State<AppState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let message = state.sessions().message(&session_id, &message_id)?;
+    Ok(json_response(json!({ "data": message })))
+}
+
+pub async fn session_context(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let result = state
+        .sessions()
+        .messages(&session_id, MessagesQuery::default())?;
+    let data = result.get("data").cloned().unwrap_or_else(|| json!([]));
+    Ok(json_response(json!({ "data": data })))
+}
+
+pub async fn session_diff(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(json_response(json!({ "data": [] })))
+}
+
+pub async fn session_inbox(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let inbox = state.sessions().inbox(&session_id)?;
+    Ok(json_response(inbox))
+}
+
+pub async fn session_inbox_cancel(
+    State(state): State<AppState>,
+    Path((session_id, inbox_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state.sessions().cancel_inbox(&session_id, &inbox_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_inbox_update(
+    State(state): State<AppState>,
+    Path((session_id, inbox_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    // Delivery mode updates are accepted and treated as immediate delivery.
+    Ok(json_response(json!({ "id": inbox_id })))
+}
+
+pub async fn session_view(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_revert_stage() -> ApiResult<Response> {
+    Err(ApiError::bad_request(
+        "Revert is not supported by the native server yet",
+    ))
+}
+
+pub async fn session_no_content(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(no_content())
+}
+
+// Session permission routes
+
+pub async fn session_permission_list(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(json_response(
+        state.sessions().permissions_pending(&session_id),
+    ))
+}
+
+pub async fn session_permission_get(
+    State(state): State<AppState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    let pending = state.permissions().pending(Some(&session_id));
+    match pending
+        .into_iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(request_id.as_str()))
+    {
+        Some(request) => Ok(json_response(json!({ "data": request }))),
+        None => Err(ApiError::not_found(
+            "PermissionNotFoundError",
+            format!("Permission request not found: {request_id}"),
+        )
+        .with("requestID", request_id)),
+    }
+}
+
+pub async fn session_permission_reply(
+    State(state): State<AppState>,
+    Path((session_id, request_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let decision = value
+        .get("decision")
+        .or_else(|| value.get("reply"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("Missing decision"))?
+        .to_string();
+    if !matches!(decision.as_str(), "once" | "always" | "reject") {
+        return Err(ApiError::bad_request(format!(
+            "Invalid permission decision: {decision}"
+        )));
+    }
+    let remember = decision == "always";
+    state
+        .sessions()
+        .reply_permission(&session_id, &request_id, &decision, remember)
+        .await?;
+    Ok(no_content())
+}
+
+pub async fn session_permission_create(
+    State(_state): State<AppState>,
+    Path(_session_id): Path<String>,
+) -> ApiResult<Response> {
+    Err(ApiError::bad_request(
+        "Creating permission requests directly is not supported by the native server yet",
+    ))
+}
+
+// Forms under a session (empty)
+
+pub async fn session_form_list(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Ok(json_response(json!({ "data": [] })))
+}
+
+pub async fn session_form_not_found(
+    Path((_session_id, form_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    Err(
+        ApiError::not_found("FormNotFoundError", format!("Form not found: {form_id}"))
+            .with("id", form_id),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Filesystem
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PathParams {
+    pub path: Option<String>,
+    pub query: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub limit: Option<usize>,
+}
+
+fn relative_to(root: &FsPath, path: &FsPath) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+pub async fn fs_list(
+    State(state): State<AppState>,
+    Query(params): Query<PathParams>,
+) -> ApiResult<Response> {
+    let root = state.options().directory.clone();
+    let target = match params.path.as_deref() {
+        Some(p) if !p.is_empty() => {
+            let candidate = PathBuf::from(p);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                root.join(candidate)
+            }
+        }
+        _ => root.clone(),
+    };
+    let target = std::fs::canonicalize(&target).unwrap_or(target);
+    let read_dir = std::fs::read_dir(&target).map_err(|e| {
+        ApiError::not_found(
+            "FileNotFoundError",
+            format!("Path not found: {}: {e}", target.display()),
+        )
+    })?;
+    let base = std::fs::canonicalize(&root).unwrap_or(root);
+    let mut entries: Vec<(String, &'static str)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((
+            relative_to(&base, &path),
+            if is_dir { "directory" } else { "file" },
+        ));
+        if entries.len() >= 2000 {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let data: Vec<Value> = entries
+        .into_iter()
+        .map(|(path, kind)| json!({ "path": path, "type": kind }))
+        .collect();
+    Ok(json_response(
+        json!({ "location": location(&state), "data": data }),
+    ))
+}
+
+pub async fn fs_find(
+    State(state): State<AppState>,
+    Query(params): Query<PathParams>,
+) -> ApiResult<Response> {
+    let root = state.options().directory.clone();
+    let query = params.query.unwrap_or_default().to_lowercase();
+    let kind = params.kind.clone();
+    let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let base = std::fs::canonicalize(&root).unwrap_or(root);
+    let base_for_walk = base.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let mut matches: Vec<(u8, String, &'static str)> = Vec::new();
+        let walker = ignore::WalkBuilder::new(&base_for_walk)
+            .hidden(false)
+            .filter_entry(|entry| {
+                entry.file_name() != ".git" && entry.file_name() != "node_modules"
+            })
+            .build();
+        for entry in walker.flatten() {
+            let Some(ft) = entry.file_type() else {
+                continue;
+            };
+            let is_dir = ft.is_dir();
+            let entry_kind = if is_dir { "directory" } else { "file" };
+            if let Some(wanted) = kind.as_deref() {
+                if wanted != entry_kind {
+                    continue;
+                }
+            }
+            let rel = relative_to(&base_for_walk, entry.path());
+            if rel.is_empty() {
+                continue;
+            }
+            let lower = rel.to_lowercase();
+            if query.is_empty() || lower.contains(&query) {
+                let score = if lower == query {
+                    0
+                } else if lower.starts_with(&query) {
+                    1
+                } else if lower
+                    .rsplit('/')
+                    .next()
+                    .map(|n| n.starts_with(&query))
+                    .unwrap_or(false)
+                {
+                    2
+                } else {
+                    3
+                };
+                matches.push((score, rel, entry_kind));
+            }
+        }
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matches.truncate(limit);
+        matches
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("find task failed: {e}")))?;
+    let data: Vec<Value> = results
+        .into_iter()
+        .map(|(_, path, kind)| json!({ "path": path, "type": kind }))
+        .collect();
+    Ok(json_response(
+        json!({ "location": location(&state), "data": data }),
+    ))
+}
+
+fn guess_content_type(path: &FsPath) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "ts" | "tsx" => "text/plain; charset=utf-8",
+        "css" => "text/css",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "md" | "txt" | "rs" | "toml" | "yaml" | "yml" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub async fn fs_read(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> ApiResult<Response> {
+    let root = std::fs::canonicalize(&state.options().directory)
+        .unwrap_or_else(|_| state.options().directory.clone());
+    let rel = path.trim_start_matches('/');
+    let decoded = percent_encoding::percent_decode_str(rel)
+        .decode_utf8_lossy()
+        .to_string();
+    let candidate = root.join(&decoded);
+    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+        ApiError::not_found(
+            "FileNotFoundError",
+            format!("File not found: {decoded}: {e}"),
+        )
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(ApiError::forbidden("Path is outside the workspace"));
+    }
+    let bytes = std::fs::read(&canonical)
+        .map_err(|e| ApiError::not_found("FileNotFoundError", e.to_string()))?;
+    let content_type = guess_content_type(&canonical);
+    let headers = [(header::CONTENT_TYPE, content_type)];
+    Ok((headers, bytes).into_response())
+}
+
+pub async fn fs_write(
+    State(state): State<AppState>,
+    Query(params): Query<PathParams>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let requested = params.path.unwrap_or_default();
+    if requested.is_empty() {
+        return Err(ApiError::bad_request("Missing path query parameter"));
+    }
+    let root = state.options().directory.clone();
+    let candidate = {
+        let p = PathBuf::from(&requested);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    if let Some(parent) = candidate.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| ApiError::internal(format!("failed to create parent directory: {e}")))?;
+    }
+    std::fs::write(&candidate, &body)
+        .map_err(|e| ApiError::internal(format!("failed to write file: {e}")))?;
+    let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    Ok(json_response(
+        json!({ "location": location(&state), "data": { "path": absolute.to_string_lossy() } }),
+    ))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// VCS / worktrees / shells
+
+#[allow(dead_code)]
+async fn git_output(dir: &FsPath, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub async fn vcs_get(State(state): State<AppState>) -> ApiResult<Response> {
+    let dir = state.options().directory.clone();
+    let current = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    })
+    .await
+    .ok()
+    .flatten();
+    let default = tokio::task::spawn_blocking({
+        let dir = state.options().directory.clone();
+        move || {
+            std::process::Command::new("git")
+                .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+                .current_dir(&dir)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .trim_start_matches("origin/")
+                        .to_string()
+                })
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut branch = serde_json::Map::new();
+    if let Some(current) = current {
+        branch.insert("current".into(), json!(current));
+    }
+    if let Some(default) = default {
+        branch.insert("default".into(), json!(default));
+    }
+    let mut info = serde_json::Map::new();
+    info.insert("branch".into(), Value::Object(branch));
+    Ok(json_response(
+        json!({ "location": location(&state), "data": Value::Object(info) }),
+    ))
+}
+
+pub async fn vcs_base(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": Value::Null }),
+    ))
+}
+
+pub async fn vcs_status(State(state): State<AppState>) -> ApiResult<Response> {
+    let dir = state.options().directory.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    let data: Vec<Value> = status
+        .lines()
+        .filter(|line| line.len() >= 4)
+        .map(|line| {
+            let code = &line[..2];
+            let file = line[3..].to_string();
+            let kind = if code.contains('?') || code.contains('A') {
+                "added"
+            } else if code.contains('D') {
+                "deleted"
+            } else {
+                "modified"
+            };
+            json!({ "file": file, "additions": 0, "deletions": 0, "status": kind })
+        })
+        .collect();
+    Ok(json_response(
+        json!({ "location": location(&state), "data": data }),
+    ))
+}
+
+pub async fn vcs_branch(State(state): State<AppState>) -> ApiResult<Response> {
+    let dir = state.options().directory.clone();
+    let branches = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("git")
+            .args(["branch", "--format=%(refname:short)"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    Ok(json_response(
+        json!({ "location": location(&state), "data": branches }),
+    ))
+}
+
+pub async fn vcs_diff(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn vcs_init(State(state): State<AppState>) -> ApiResult<Response> {
+    let dir = state.options().directory.clone();
+    let output = tokio::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to run git init: {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::bad_request("git init failed"));
+    }
+    Ok(no_content())
+}
+
+pub async fn worktree_list(State(state): State<AppState>) -> ApiResult<Response> {
+    let dir = state.options().directory.to_string_lossy().to_string();
+    Ok(json_response(json!([{ "directory": dir }])))
+}
+
+pub async fn worktree_create() -> ApiResult<Response> {
+    Err(ApiError::bad_request(
+        "Worktree creation is not supported by the native server yet",
+    ))
+}
+
+pub async fn worktree_remove() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+pub async fn worktree_refresh() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+pub async fn shell_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn shell_get(Path(id): Path<String>) -> ApiResult<Response> {
+    Err(ApiError::not_found("ShellNotFoundError", format!("Shell not found: {id}")).with("id", id))
+}
+
+pub async fn shell_create() -> ApiResult<Response> {
+    Err(ApiError::bad_request(
+        "Server-managed shells are not supported by the native server yet",
+    ))
+}
+
+pub async fn shell_remove() -> ApiResult<Response> {
+    Ok(no_content())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Experimental / misc
+
+pub async fn experimental_generate_text(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (provider_id, model_id) = if let Some(model) = value.get("model").filter(|m| !m.is_null()) {
+        (
+            model
+                .get("providerID")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    } else {
+        state.providers().default_model().unwrap_or_default()
+    };
+    let model = state
+        .providers()
+        .resolve_model(&provider_id, &model_id)
+        .map_err(ApiError::bad_request)?;
+    let request = opencode_ai::Request::prompt(model, prompt);
+    let response = state
+        .providers()
+        .client()
+        .text(request)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json_response(json!({ "text": response })))
+}
+
+pub async fn experimental_client_mcp() -> ApiResult<Response> {
+    Ok(json_response(json!({ "data": [] })))
+}
+
+pub async fn experimental_client_mcp_token() -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "data": { "token": random_token(32) } }),
+    ))
+}
+
+pub async fn debug_location(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": {} }),
+    ))
+}
+
+pub async fn websearch_provider(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": [] }),
+    ))
+}
+
+pub async fn experimental_flag(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": {} }),
+    ))
+}
+
+pub async fn usage_limits(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(
+        json!({ "location": location(&state), "data": {} }),
+    ))
+}
+
+pub async fn not_found() -> ApiError {
+    ApiError::not_found("NotFoundError", "Not found")
+}
+
+#[allow(dead_code)]
+fn _now() -> f64 {
+    now_ms()
+}
+
+#[allow(dead_code)]
+fn _map() -> HashMap<String, String> {
+    HashMap::new()
+}
