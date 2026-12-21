@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod event;
+pub mod extra;
 pub mod handlers;
 
 use axum::Router;
@@ -118,7 +119,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/session/{sessionID}/command",
-            post(handlers::session_no_content),
+            post(handlers::session_command),
         )
         .route(
             "/api/session/{sessionID}/interrupt",
@@ -151,6 +152,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/experimental/session/{sessionID}/wait",
             post(handlers::session_wait),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/log",
+            get(extra::session_log),
+        )
+        .route(
+            "/api/experimental/session/{sessionID}/export",
+            get(extra::session_export),
+        )
+        .route(
+            "/api/experimental/session/import",
+            post(extra::session_import),
+        )
+        .route("/api/experimental/session/stats", get(extra::session_stats))
+        .route(
+            "/api/experimental/skill/{skillID}/file/{*path}",
+            get(handlers::skill_file),
         )
         .route(
             "/api/session/{sessionID}/message",

@@ -12,8 +12,10 @@ use std::sync::{Arc, RwLock};
 use serde_json::{Value, json};
 
 pub mod fs;
+pub mod patch;
 pub mod search;
 pub mod shell;
+pub mod todo;
 pub mod web;
 
 /// Maximum model-facing bytes for one tool result. Tools bound their output as they produce it.
@@ -88,8 +90,10 @@ impl ToolRegistry {
     pub fn with_builtins() -> Self {
         let mut map: ToolMap = HashMap::new();
         fs::register(&mut map);
+        patch::register(&mut map);
         search::register(&mut map);
         shell::register(&mut map);
+        todo::register(&mut map);
         web::register(&mut map);
         Self {
             tools: Arc::new(RwLock::new(map)),

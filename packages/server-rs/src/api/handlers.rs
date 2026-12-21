@@ -351,36 +351,83 @@ pub async fn config_update() -> ApiResult<Response> {
 }
 
 pub async fn command_list(State(state): State<AppState>) -> ApiResult<Response> {
-    let mut data = Vec::new();
-    if let Some(commands) = state
-        .config()
-        .get("command")
-        .and_then(|v| v.as_object().cloned())
-    {
-        for (name, cfg) in commands {
-            if let Some(template) = cfg.as_str() {
-                data.push(json!({ "name": name, "template": template, "description": cfg.get("description").cloned().unwrap_or(Value::Null) }));
-            } else {
-                data.push(json!({
-                    "name": name,
-                    "template": cfg.get("template").and_then(Value::as_str).unwrap_or(""),
-                    "description": cfg.get("description").cloned().unwrap_or(Value::Null),
-                    "agent": cfg.get("agent").cloned().unwrap_or(Value::Null),
-                    "model": cfg.get("model").cloned().unwrap_or(Value::Null),
-                    "subtask": cfg.get("subtask").cloned().unwrap_or(Value::Bool(false))
-                }));
-            }
-        }
-    }
+    let data = state.commands().list();
     Ok(json_response(
         json!({ "location": location(&state), "data": data }),
     ))
 }
 
 pub async fn skill_list(State(state): State<AppState>) -> ApiResult<Response> {
+    let data = state.skills().list();
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": location(&state), "data": data }),
     ))
+}
+
+pub async fn skill_file(
+    State(state): State<AppState>,
+    Path((skill_id, path)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let relative = path.trim_start_matches('/');
+    if state.skills().get(&skill_id).is_none() {
+        return Err(ApiError::not_found(
+            "SkillNotFoundError",
+            format!("Skill not found: {skill_id}"),
+        )
+        .with("skillID", skill_id));
+    }
+    let bytes = state.skills().read_file(&skill_id, relative).map_err(|e| {
+        ApiError::not_found(
+            "FileNotFoundError",
+            format!("Skill file not found: {relative}: {e}"),
+        )
+    })?;
+    let content_type = if relative.ends_with(".md") {
+        "text/markdown; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
+}
+
+pub async fn session_command(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let arguments = value
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let Some(expanded) = state.commands().expand(&name, &arguments) else {
+        return Err(ApiError::not_found(
+            "CommandNotFoundError",
+            format!("Command not found: {name}"),
+        )
+        .with("name", name));
+    };
+    let input = PromptRequest {
+        id: None,
+        text: expanded,
+        files: value.get("files").filter(|v| !v.is_null()).cloned(),
+        agents: value.get("agents").filter(|v| !v.is_null()).cloned(),
+        skills: value.get("skills").filter(|v| !v.is_null()).cloned(),
+        metadata: value.get("metadata").filter(|v| !v.is_null()).cloned(),
+        delivery: value
+            .get("delivery")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        resume: value.get("resume").and_then(Value::as_bool),
+    };
+    state.sessions().prompt(&session_id, input).await?;
+    Ok(no_content())
 }
 
 pub async fn plugin_list(State(state): State<AppState>) -> ApiResult<Response> {
@@ -420,8 +467,9 @@ pub async fn integration_get(Path(integration_id): Path<String>) -> ApiResult<Re
 }
 
 pub async fn mcp_list(State(state): State<AppState>) -> ApiResult<Response> {
+    let data = state.mcp().statuses();
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": location(&state), "data": data }),
     ))
 }
 

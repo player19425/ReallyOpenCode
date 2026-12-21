@@ -3,11 +3,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::commands::CommandsService;
 use crate::config::ConfigService;
 use crate::events::EventBus;
+use crate::mcp::McpManager;
 use crate::permission::PermissionService;
 use crate::providers::Providers;
 use crate::session::SessionService;
+use crate::skills::SkillsService;
 use crate::store::Store;
 use crate::tools::ToolRegistry;
 
@@ -50,6 +53,9 @@ pub struct Inner {
     pub tools: ToolRegistry,
     pub permissions: PermissionService,
     pub sessions: SessionService,
+    pub skills: SkillsService,
+    pub commands: CommandsService,
+    pub mcp: McpManager,
     pub started: std::time::Instant,
 }
 
@@ -79,6 +85,9 @@ impl AppState {
         let providers = Providers::new(config.clone());
         let tools = ToolRegistry::with_builtins();
         let permissions = PermissionService::new(config.clone(), events.clone());
+        let skills = SkillsService::load(&directory)?;
+        let commands = CommandsService::load(&directory, &config)?;
+        let mcp = McpManager::start(config.clone(), tools.clone());
         let sessions = SessionService::new(
             db.clone(),
             config.clone(),
@@ -96,6 +105,9 @@ impl AppState {
             tools,
             permissions,
             sessions,
+            skills,
+            commands,
+            mcp,
             started: std::time::Instant::now(),
         };
         Ok(Self {
@@ -126,6 +138,15 @@ impl AppState {
     }
     pub fn sessions(&self) -> &SessionService {
         &self.inner.sessions
+    }
+    pub fn skills(&self) -> &SkillsService {
+        &self.inner.skills
+    }
+    pub fn commands(&self) -> &CommandsService {
+        &self.inner.commands
+    }
+    pub fn mcp(&self) -> &McpManager {
+        &self.inner.mcp
     }
 }
 

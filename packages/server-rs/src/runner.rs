@@ -22,6 +22,14 @@ use crate::session::SessionService;
 use crate::tools::ToolContext;
 use crate::util::{new_id, now_ms};
 
+#[path = "compaction.rs"]
+mod compaction;
+
+use self::compaction::{
+    CompactionPlan, DEFAULT_KEEP_RECENT, build_summary_prompt, flatten_messages_for_summary,
+    plan_compaction, should_auto_compact,
+};
+
 /// Maximum number of model steps one execution may take before it stops looping on tool calls.
 const MAX_STEPS: usize = 25;
 
@@ -278,22 +286,40 @@ async fn run(svc: SessionService, session_id: String) {
     let tools = tool_definitions(&svc, &agent);
 
     let mut step = 0usize;
+    let mut last_usage_input: Option<f64> = None;
     loop {
         if step >= MAX_STEPS {
             break;
         }
         step += 1;
 
-        deliver_inbox(&svc, &session_id);
+        let mut compacted_manual = false;
+        while let Some(input_id) = deliver_inbox(&svc, &session_id) {
+            compacted_manual = true;
+            run_compaction(
+                &svc,
+                &session_id,
+                Some(input_id),
+                "manual",
+                &model,
+                &model_ref,
+            )
+            .await;
+        }
 
-        let history = match svc.db.list_messages(&session_id) {
-            Ok(messages) => messages,
-            Err(err) => {
-                tracing::warn!(session = %session_id, error = %err, "failed to list messages");
-                Vec::new()
-            }
+        let mut history = load_history(&svc, &session_id);
+        let auto_compact = !compacted_manual && {
+            let active = match compaction_boundary(&history) {
+                Some(index) => &history[index..],
+                None => &history[..],
+            };
+            should_auto_compact(active, &model, last_usage_input)
         };
-        let messages = history_to_messages(&history);
+        if auto_compact {
+            run_compaction(&svc, &session_id, None, "auto", &model, &model_ref).await;
+            history = load_history(&svc, &session_id);
+        }
+        let messages = request_history(&history);
 
         let assistant_id = new_id("msg");
         let started = now_ms();
@@ -375,6 +401,10 @@ async fn run(svc: SessionService, session_id: String) {
             );
             emit_status(&svc, &session_id, "idle");
             return;
+        }
+
+        if let Some(tokens) = result.usage.as_ref().and_then(|usage| usage.input_tokens) {
+            last_usage_input = Some(tokens as f64);
         }
 
         let mut settled = result.failed_tools;
@@ -1174,12 +1204,15 @@ fn fail_open_tools(
 }
 
 /// Deliver waiting user/synthetic inbox items before a model step.
-fn deliver_inbox(svc: &SessionService, session_id: &str) {
+///
+/// Stops at the first pending `compaction` item, removes and reports it as delivered, and returns
+/// its inbox ID so the caller can run compaction before delivering later items.
+fn deliver_inbox(svc: &SessionService, session_id: &str) -> Option<String> {
     let items = match svc.db.list_inbox(session_id) {
         Ok(items) => items,
         Err(err) => {
             tracing::warn!(session = %session_id, error = %err, "failed to read inbox");
-            return;
+            return None;
         }
     };
     for item in items {
@@ -1187,6 +1220,13 @@ fn deliver_inbox(svc: &SessionService, session_id: &str) {
             continue;
         };
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("user");
+        if kind == "compaction" {
+            if let Err(err) = svc.db.remove_inbox(session_id, &inbox_id) {
+                tracing::warn!(session = %session_id, error = %err, "failed to remove compaction inbox item");
+                continue;
+            }
+            return Some(inbox_id);
+        }
         if kind != "user" && kind != "synthetic" {
             continue;
         }
@@ -1247,6 +1287,156 @@ fn deliver_inbox(svc: &SessionService, session_id: &str) {
             "session.inbox.delivered",
             json!({ "sessionID": session_id, "inboxID": inbox_id }),
         );
+    }
+    None
+}
+
+fn load_history(svc: &SessionService, session_id: &str) -> Vec<Value> {
+    match svc.db.list_messages(session_id) {
+        Ok(messages) => messages,
+        Err(err) => {
+            tracing::warn!(session = %session_id, error = %err, "failed to list messages");
+            Vec::new()
+        }
+    }
+}
+
+/// Summarize prior history into the same model and persist the compaction message.
+///
+/// Manual compactions reuse the delivered inbox item ID as the compaction message ID; automatic
+/// ones get a fresh message ID.
+async fn run_compaction(
+    svc: &SessionService,
+    session_id: &str,
+    input_id: Option<String>,
+    reason: &str,
+    model: &opencode_ai::Model,
+    model_ref: &Value,
+) {
+    let created = now_ms();
+    let message_id = input_id.clone().unwrap_or_else(|| new_id("msg"));
+    let running = json!({
+        "id": message_id,
+        "type": "compaction",
+        "time": { "created": created },
+        "status": "running",
+        "reason": reason,
+        "summary": "",
+    });
+    persist_compaction(svc, session_id, &running);
+
+    let mut started = Map::new();
+    started.insert("sessionID".into(), json!(session_id));
+    started.insert("reason".into(), json!(reason));
+    if let Some(id) = &input_id {
+        emit_durable(
+            svc,
+            session_id,
+            "session.inbox.delivered",
+            json!({ "sessionID": session_id, "inboxID": id }),
+        );
+        started.insert("inputID".into(), json!(id));
+    }
+    emit_durable(
+        svc,
+        session_id,
+        "session.compaction.started",
+        Value::Object(started),
+    );
+
+    let prior: Vec<Value> = load_history(svc, session_id)
+        .into_iter()
+        .filter(|message| message.get("type").and_then(Value::as_str) != Some("compaction"))
+        .collect();
+    let CompactionPlan {
+        summarize,
+        keep,
+        summary,
+    } = plan_compaction(&prior, DEFAULT_KEEP_RECENT);
+    let older = summary.unwrap_or_else(|| flatten_messages_for_summary(&summarize));
+    let recent = flatten_messages_for_summary(&keep);
+    let transcript = if older.trim().is_empty() {
+        recent
+    } else if recent.trim().is_empty() {
+        older
+    } else {
+        format!("{older}\n\n{recent}")
+    };
+
+    let outcome: Result<String, (&'static str, String)> = if transcript.trim().is_empty() {
+        Err((
+            "compaction.unavailable",
+            "Nothing to compact yet".to_string(),
+        ))
+    } else {
+        let prompt = build_summary_prompt(&transcript);
+        let request = Request::messages(model.clone(), [Message::user(prompt)]);
+        let client = svc.providers.client();
+        match client.text(request).await {
+            Ok(summary) if summary.trim().is_empty() => Err((
+                "compaction.failed",
+                "Compaction produced no summary".to_string(),
+            )),
+            Ok(summary) => Ok(summary),
+            Err(err) => Err(("provider", err.to_string())),
+        }
+    };
+
+    match outcome {
+        Ok(summary) => {
+            let completed = json!({
+                "id": message_id,
+                "type": "compaction",
+                "time": { "created": created },
+                "status": "completed",
+                "reason": reason,
+                "model": model_ref.clone(),
+                "summary": summary,
+            });
+            persist_compaction(svc, session_id, &completed);
+            emit_durable(
+                svc,
+                session_id,
+                "session.compaction.ended",
+                json!({
+                    "sessionID": session_id,
+                    "reason": reason,
+                    "model": model_ref.clone(),
+                    "text": summary,
+                }),
+            );
+        }
+        Err((error_type, message)) => {
+            let error = structured_error(error_type, message);
+            let failed = json!({
+                "id": message_id,
+                "type": "compaction",
+                "time": { "created": created },
+                "status": "failed",
+                "reason": reason,
+                "error": error,
+            });
+            persist_compaction(svc, session_id, &failed);
+            let mut data = Map::new();
+            data.insert("sessionID".into(), json!(session_id));
+            data.insert("reason".into(), json!(reason));
+            data.insert("error".into(), error);
+            if let Some(id) = &input_id {
+                data.insert("inputID".into(), json!(id));
+            }
+            emit_durable(
+                svc,
+                session_id,
+                "session.compaction.failed",
+                Value::Object(data),
+            );
+        }
+    }
+}
+
+fn persist_compaction(svc: &SessionService, session_id: &str, message: &Value) {
+    if let Err(err) = svc.db.update_message(session_id, message) {
+        tracing::warn!(session = %session_id, error = %err, "failed to persist compaction message");
     }
 }
 
@@ -1522,6 +1712,35 @@ fn permission_resource(name: &str, input: &Value) -> String {
             name.to_string()
         }
     })
+}
+
+/// Index of the latest completed compaction with a usable summary, if any.
+fn compaction_boundary(stored: &[Value]) -> Option<usize> {
+    stored.iter().rposition(|message| {
+        message.get("type").and_then(Value::as_str) == Some("compaction")
+            && message.get("status").and_then(Value::as_str) == Some("completed")
+            && message
+                .get("summary")
+                .and_then(Value::as_str)
+                .is_some_and(|summary| !summary.trim().is_empty())
+    })
+}
+
+/// Build the model-visible history, applying the latest completed compaction when present.
+fn request_history(stored: &[Value]) -> Vec<Message> {
+    let Some(index) = compaction_boundary(stored) else {
+        return history_to_messages(stored);
+    };
+    let summary = stored[index]
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut out = vec![Message::user(format!(
+        "[Summary of earlier conversation]\n{summary}"
+    ))];
+    out.extend(history_to_messages(&stored[index + 1..]));
+    out
 }
 
 /// Convert stored wire messages into `opencode-ai` model messages.
@@ -1883,6 +2102,66 @@ mod tests {
             other => panic!("expected tool message, got {other:?}"),
         }
         assert_eq!(messages[4].text(), "summary");
+    }
+
+    #[test]
+    fn request_history_applies_latest_completed_compaction() {
+        let stored = vec![
+            json!({ "id": "u1", "type": "user", "text": "old request" }),
+            json!({ "id": "a1", "type": "assistant", "content": [{ "type": "text", "text": "old reply" }] }),
+            json!({
+                "id": "c1",
+                "type": "compaction",
+                "status": "completed",
+                "summary": "older summary",
+                "time": { "created": 1.0 }
+            }),
+            json!({ "id": "u2", "type": "user", "text": "middle message" }),
+            json!({
+                "id": "c2",
+                "type": "compaction",
+                "status": "failed",
+                "error": { "type": "provider", "message": "boom" },
+                "time": { "created": 2.0 }
+            }),
+            json!({ "id": "u3", "type": "user", "text": "latest question" }),
+        ];
+
+        let messages = request_history(&stored);
+        // Summary, then every message after the completed compaction boundary: the failed compaction neither
+        // applies a summary nor drops the messages around it.
+        assert_eq!(messages.len(), 3);
+        assert!(matches!(messages[0], Message::User(_)));
+        assert!(
+            messages[0]
+                .text()
+                .contains("[Summary of earlier conversation]\nolder summary")
+        );
+        assert_eq!(messages[1].text(), "middle message");
+        assert_eq!(messages[2].text(), "latest question");
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.text().contains("old request"))
+        );
+    }
+
+    #[test]
+    fn request_history_without_compaction_matches_full_history() {
+        let stored = vec![
+            json!({ "id": "u1", "type": "user", "text": "hello" }),
+            json!({
+                "id": "c1",
+                "type": "compaction",
+                "status": "completed",
+                "summary": "",
+                "time": { "created": 1.0 }
+            }),
+            json!({ "id": "u2", "type": "user", "text": "again" }),
+        ];
+        let messages = request_history(&stored);
+        assert_eq!(messages, history_to_messages(&stored));
+        assert_eq!(messages.len(), 2);
     }
 
     #[test]

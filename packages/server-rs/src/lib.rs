@@ -1,13 +1,16 @@
 //! ReallyOpenCode native server: OpenCode's HTTP API, session runner and tools, in Rust.
 
 pub mod api;
+pub mod commands;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod mcp;
 pub mod permission;
 pub mod providers;
 pub mod runner;
 pub mod session;
+pub mod skills;
 pub mod state;
 pub mod store;
 pub mod tools;
