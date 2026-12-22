@@ -19,8 +19,12 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// An endpoint with Basic credentials for user `opencode`, or none.
+    ///
+    /// A service configured with the wildcard hostname `0.0.0.0` or `::` registers a URL with that wildcard host
+    /// (the TypeScript server does this on Windows). Wildcard addresses are not connectable as destinations on
+    /// Windows, so rewrite them to loopback; the registered URL itself is left untouched.
     pub fn new(url: impl Into<String>, password: Option<String>) -> Self {
-        Self { url: url.into(), auth: password.map(Auth::password) }
+        Self { url: loopback_url(&url.into()), auth: password.map(Auth::password) }
     }
 
     /// An API client for this endpoint on `transport`.
@@ -30,6 +34,24 @@ impl Endpoint {
             Some(auth) => client.auth(auth.clone()),
             None => client,
         })
+    }
+}
+
+/// Rewrites a wildcard bind host (`0.0.0.0`, `[::]`) in an HTTP(S) URL's authority to loopback.
+pub fn loopback_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let replaced = if let Some(after) = authority.strip_prefix("0.0.0.0") {
+        (after.is_empty() || after.starts_with(':')).then(|| format!("127.0.0.1{after}"))
+    } else if let Some(after) = authority.strip_prefix("[::]") {
+        (after.is_empty() || after.starts_with(':')).then(|| format!("[::1]{after}"))
+    } else {
+        None
+    };
+    match replaced {
+        Some(authority) => format!("{scheme}://{authority}{tail}"),
+        None => url.to_string(),
     }
 }
 
@@ -264,5 +286,15 @@ mod tests {
         let slow = Server::default().reply("http://127.0.0.1:4096/api/info", Reply::Hang);
         let probe = probe(&slow, &registration(None), Duration::from_millis(10)).await;
         assert_eq!(probe, Probe { service: None, timed_out: true });
+    }
+
+    #[test]
+    fn wildcard_registration_urls_are_rewritten_to_loopback() {
+        assert_eq!(Endpoint::new("http://0.0.0.0:28894", None).url, "http://127.0.0.1:28894");
+        assert_eq!(Endpoint::new("https://0.0.0.0:1/path?q=1", None).url, "https://127.0.0.1:1/path?q=1");
+        assert_eq!(Endpoint::new("http://[::]:4096", None).url, "http://[::1]:4096");
+        assert_eq!(Endpoint::new("http://127.0.0.1:4096", None).url, "http://127.0.0.1:4096");
+        assert_eq!(Endpoint::new("http://0.0.0.0.example:1", None).url, "http://0.0.0.0.example:1");
+        assert_eq!(Endpoint::new("http://192.168.1.2:28894", None).url, "http://192.168.1.2:28894");
     }
 }
