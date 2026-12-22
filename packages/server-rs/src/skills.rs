@@ -860,21 +860,17 @@ fn home_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         env_path("USERPROFILE").or_else(|| env_path("HOME"))
     } else {
-        env_path("HOME")
+        env_path("HOME").or_else(|| env_path("USERPROFILE"))
     }
 }
 
+/// Real OpenCode global config dir (`OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`).
 fn global_config_dir() -> Option<PathBuf> {
     if let Some(dir) = env_path("OPENCODE_CONFIG_DIR") {
         return Some(dir);
     }
     if let Some(xdg) = env_path("XDG_CONFIG_HOME") {
         return Some(xdg.join("opencode"));
-    }
-    if cfg!(windows) {
-        if let Some(appdata) = env_path("APPDATA") {
-            return Some(appdata.join("opencode"));
-        }
     }
     home_dir().map(|home| home.join(".config").join("opencode"))
 }

@@ -193,6 +193,8 @@ pub fn read_service_config(file: &Path) -> ServiceConfig {
 }
 
 fn parse_service_config(text: &str) -> Result<ServiceConfig, String> {
+    // PowerShell's `Set-Content -Encoding utf8` and Notepad write a UTF-8 BOM; tolerate it like the TS JSON parser.
+    let text = text.trim_start_matches('\u{feff}');
     let value: Value =
         serde_json::from_str(text).map_err(|_| "Expected a valid JSON string".to_string())?;
     let Value::Object(map) = value else {

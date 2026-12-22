@@ -274,6 +274,10 @@ fn resolve_sources(directory: &Path) -> Vec<PathBuf> {
 
 fn load_merged(directory: &Path, sources: &[PathBuf]) -> Value {
     let mut merged = Value::Object(Map::new());
+    // `OPENCODE_CONFIG_CONTENT`: inline JSON config merged after the files (highest priority), as in the TS CLI.
+    let inline = std::env::var("OPENCODE_CONFIG_CONTENT")
+        .ok()
+        .filter(|text| !text.trim().is_empty());
     for path in sources {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -301,6 +305,16 @@ fn load_merged(directory: &Path, sources: &[PathBuf]) -> Value {
             .unwrap_or(directory);
         substitute_value(&mut value, base);
         deep_merge(&mut merged, &value);
+    }
+    if let Some(text) = inline {
+        match serde_json::from_str::<Value>(&text) {
+            Ok(mut value) if value.is_object() => {
+                substitute_value(&mut value, directory);
+                deep_merge(&mut merged, &value);
+            }
+            Ok(_) => tracing::warn!("ignoring OPENCODE_CONFIG_CONTENT whose root is not an object"),
+            Err(err) => tracing::warn!(error = %err, "ignoring malformed OPENCODE_CONFIG_CONTENT"),
+        }
     }
     merged
 }
@@ -419,21 +433,18 @@ fn home_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         env_path("USERPROFILE").or_else(|| env_path("HOME"))
     } else {
-        env_path("HOME")
+        env_path("HOME").or_else(|| env_path("USERPROFILE"))
     }
 }
 
+/// The real OpenCode global config directory: `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else
+/// `~/.config/opencode` on every platform (the TypeScript CLI uses the XDG layout on Windows too).
 fn global_config_dir() -> PathBuf {
     if let Some(dir) = env_path("OPENCODE_CONFIG_DIR") {
         return dir;
     }
     if let Some(xdg) = env_path("XDG_CONFIG_HOME") {
         return xdg.join("opencode");
-    }
-    if cfg!(windows) {
-        if let Some(appdata) = env_path("APPDATA") {
-            return appdata.join("opencode");
-        }
     }
     home_dir()
         .unwrap_or_default()

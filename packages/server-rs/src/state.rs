@@ -150,22 +150,17 @@ impl AppState {
     }
 }
 
-/// Default database location: `$OPENCODE_DATA_DIR/opencode.db`, else `$XDG_DATA_HOME/opencode/opencode.db`
-/// (or `~/.local/share/opencode/opencode.db`).
+/// Default database location. Uses the real OpenCode data directory (`$XDG_DATA_HOME/opencode`, else
+/// `~/.local/share/opencode`, the same layout as the TypeScript CLI on every platform), but keeps the native server's
+/// document schema in its own file under `native/` so the TypeScript database (`opencode.db`) and its chats are never
+/// modified. `OPENCODE_NATIVE_DB` overrides the file (or `:memory:`); `OPENCODE_DB` is deliberately ignored because it
+/// names the TypeScript database.
 pub fn default_db_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("OPENCODE_DATA_DIR") {
-        return PathBuf::from(dir).join("opencode.db");
+    if let Some(path) = std::env::var_os("OPENCODE_NATIVE_DB").filter(|value| !value.is_empty()) {
+        return PathBuf::from(path);
     }
-    let base = if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        PathBuf::from(xdg)
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir())
-    } else {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".local").join("share"))
-            .unwrap_or_else(|| std::env::temp_dir())
-    };
-    base.join("opencode").join("opencode.db")
+    crate::service::paths_from_env()
+        .data
+        .join("native")
+        .join("opencode.db")
 }

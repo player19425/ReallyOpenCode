@@ -38,3 +38,6 @@ tsconfig.tsbuildinfo
 
 # Legal drafts pending review are kept outside the repository; never copy them in.
 legal-drafts-private/
+
+# Local native release bundles (binaries are built, not committed)
+/dist/

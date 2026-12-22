@@ -46,10 +46,10 @@ JSON line `{"url":"http://127.0.0.1:<port>"}`, keeps the password from `OPENCODE
 closes stdin.
 
 `--service` is the shared background-service protocol: it reads the per-channel service config
-(`<config>/opencode/service.json`, or `service-<channel>.json`), applies its `env` map, picks `--port` > config `port`
-> the channel default port (`49374` for the shared channels, remapped on Windows), uses/persists the service password,
-binds, and writes the registration file `<state>/opencode/service.json` (`{id, version, url, pid, password}`, mode
-0600). A watcher re-reads the registration every 5 s and shuts down gracefully if another instance replaced it; on a
+(`<config>/service.json`, or `service-<channel>.json`, where `<config>` is `~/.config/opencode`), applies its `env`
+map, picks `--port` > config `port` > the channel default port (`49374` for the shared channels, remapped on Windows),
+uses/persists the service password, binds, and writes the registration file `<state>/service.json`
+(`{id, version, url, pid, password}`, mode 0600, `<state>` = `~/.local/state/opencode`). A watcher re-reads the registration every 5 s and shuts down gracefully if another instance replaced it; on a
 clean exit it removes the registration only if it is still its own. Existing CLI-only flags such as `--print-logs`,
 `--log-level` and `--reload` are accepted and ignored.
 
@@ -86,12 +86,27 @@ cargo build --manifest-path packages/server-rs/Cargo.toml --bin opencode-server
 Authentication: when a password is set, every route requires HTTP Basic credentials `opencode:<password>` in the
 `authorization` header, or base64 credentials in `?auth_token=` (used by media URLs). Without a password, auth is off.
 
-### Storage footprint
+### Paths and storage
+
+The server uses the real OpenCode directories on every platform (the same XDG layout the TypeScript CLI uses, including
+on Windows):
+
+| What | Path |
+| --- | --- |
+| Config | `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` (`opencode.json(c)`) |
+| Data | `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode` (`auth.json`, `log/`, `storage/`, …) |
+| State | `$XDG_STATE_HOME/opencode`, else `~/.local/state/opencode` (`service.json`, `cli.json` TUI state, …) |
+| Native DB | `<data>/native/opencode.db` (override with `OPENCODE_NATIVE_DB`; `:memory:` supported) |
+| Service config/registration | `<config>/service.json` and `<state>/service.json` (shared channels) |
+
+The native server deliberately keeps its document-schema SQLite database under `<data>/native/opencode.db` and
+**ignores `OPENCODE_DB`**: it never opens or writes the TypeScript database (`<data>/opencode.db`), so existing chats
+and sessions from the TypeScript CLI are left untouched. Provider API keys are read from config, environment variables,
+and the real `auth.json` (`~/.local/share/opencode/auth.json`) as a fallback. `OPENCODE_CONFIG_CONTENT` inline JSON is
+merged after the config files.
 
 The dev profile sets `debug = false` and `incremental = false` to keep the `target/` directory small (roughly
-300–500 MB for the full dependency graph). The SQLite database lives at `$OPENCODE_DATA_DIR/opencode.db`, else
-`$XDG_DATA_HOME/opencode/opencode.db` (`%LOCALAPPDATA%\opencode\opencode.db` on Windows), else
-`~/.local/share/opencode/opencode.db`.
+300–500 MB for the full dependency graph).
 
 ## Architecture
 

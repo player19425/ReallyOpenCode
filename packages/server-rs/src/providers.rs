@@ -466,7 +466,7 @@ impl Providers {
                 base_url = Some(known.base_url.to_string());
             }
         }
-        let api_key = config_string_field(cfg_ref, API_KEY_KEYS);
+        let api_key = config_string_field(cfg_ref, API_KEY_KEYS).or_else(|| auth_json_key(id));
         let env_vars = config_env_vars(cfg_ref);
         let headers = config_headers(cfg_ref);
 
@@ -855,6 +855,28 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Credentials from the real OpenCode `auth.json` (legacy provider login store under the data directory), used when
+/// neither the config nor the provider environment variables supply a key. Never logs or returns the secret.
+fn auth_json_key(provider_id: &str) -> Option<String> {
+    let path = crate::service::paths_from_env().data.join("auth.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let entry = value.get(provider_id)?;
+    if let Some(text) = entry.as_str().filter(|text| !text.is_empty()) {
+        return Some(text.to_string());
+    }
+    for key in ["key", "apiKey", "api_key", "access", "access_token"] {
+        if let Some(text) = entry
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_string());
+        }
+    }
+    None
 }
 
 fn config_api_name(cfg: Option<&Value>) -> Option<String> {
