@@ -16,6 +16,7 @@ pub mod sidebar_limit;
 pub mod sidebar_mcp;
 pub mod sidebar_todo;
 pub mod stats;
+pub mod usage;
 
 mod keep;
 

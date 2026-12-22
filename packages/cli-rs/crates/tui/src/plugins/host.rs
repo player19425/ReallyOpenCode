@@ -1368,6 +1368,7 @@ fn builtins(external: Vec<Builtin>) -> Vec<Builtin> {
         super::home_footer::plugin().into(),
         super::prompt_footer::plugin().into(),
         super::btw::plugin().into(),
+        super::usage::plugin().into(),
         super::sidebar_context::plugin().into(),
         super::sidebar_limit::plugin().into(),
         super::sidebar_mcp::plugin().into(),
@@ -1384,7 +1385,9 @@ fn builtins(external: Vec<Builtin>) -> Vec<Builtin> {
 
 /// The registry of the built-ins and the `plugins` config, not yet active.
 pub fn registry(info: &opencode_local::cli_config::Info, external: Vec<Builtin>) -> Plugins {
-    let targets = info.plugins.iter().flatten().map(target);
+    // `opencode-tui-usage` is built in now: its configured entry (package name or plugin directory path, with
+    // inline options read by the built-in itself) is not an external target and must not be listed as skipped.
+    let targets = info.plugins.iter().flatten().map(target).filter(|target| !is_usage_target(target));
     Plugins {
         registry: Registry::new(builtins(external), targets),
         loader: RefCell::default(),
@@ -1405,6 +1408,16 @@ fn target(plugin: &opencode_local::cli_config::Plugin) -> &str {
         opencode_local::cli_config::Plugin::Package { package, .. } => package,
     }
 }
+
+/// Whether a `plugins` entry names the built-in `opencode-tui-usage` port (by package name or plugin directory).
+fn is_usage_target(target: &str) -> bool {
+    let name = target.strip_prefix('-').unwrap_or(target).replace('\\', "/");
+    let name = name.trim_end_matches('/');
+    name == "opencode-tui-usage"
+        || name.starts_with("opencode-tui-usage@")
+        || name.ends_with("/opencode-tui-usage")
+        || name == super::usage::ID
+} 
 
 pub fn host(tui: &Rc<Tui>) -> Rc<dyn Host> {
     tui.clone()
