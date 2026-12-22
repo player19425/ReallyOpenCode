@@ -15,8 +15,43 @@ impl TsCommand {
     /// The variable that names the TypeScript binary.
     pub const VAR: &str = "OPENCODE_TS_BIN";
 
+    /// The variable that names the native server binary.
+    pub const SERVER_VAR: &str = "OPENCODE_SERVER_BIN";
+
     pub fn from_env() -> Self {
         Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// Prefers the native server: `OPENCODE_SERVER_BIN`, else the bundled `opencode-server` beside this executable,
+    /// else `opencode-server` on `PATH`, else the TypeScript resolution of [`TsCommand::from_env`].
+    pub fn server_from_env() -> Self {
+        Self::resolve_server(
+            |name| std::env::var_os(name),
+            cfg!(windows),
+            opencode_util::bundle::server_bin(),
+            opencode_util::bundle::server(),
+        )
+    }
+
+    /// Resolves the native server binary with the precedence of [`TsCommand::server_from_env`]: `SERVER_VAR` (an empty
+    /// value counts as unset), else `bundled_server`, else `opencode-server` on `PATH`, else
+    /// [`TsCommand::resolve`] with `bundled_ts`.
+    pub fn resolve_server(
+        var: impl Fn(&str) -> Option<OsString>,
+        windows: bool,
+        bundled_server: Option<PathBuf>,
+        bundled_ts: Option<PathBuf>,
+    ) -> Self {
+        if let Some(program) = var(Self::SERVER_VAR).filter(|program| !program.is_empty()) {
+            return Self::new(program);
+        }
+        if let Some(bundled_server) = bundled_server {
+            return Self::new(bundled_server);
+        }
+        if let Some(found) = find_server_on_path(&var, windows) {
+            return Self::new(found);
+        }
+        Self::resolve(var, windows, bundled_ts)
     }
 
     /// `OPENCODE_TS_BIN` (one executable path; an empty value counts as unset), else the `opencode`
@@ -74,6 +109,35 @@ impl TsCommand {
             .chain(args.iter().map(OsString::from))
             .collect()
     }
+}
+
+fn find_server_on_path(var: &impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
+    let path = var("PATH")?;
+    if windows {
+        return search(
+            &path,
+            var("PATHEXT").as_deref(),
+            "opencode-server",
+            |path| path.is_file(),
+            |path| std::fs::read_to_string(path).ok(),
+        );
+    }
+    find_executable_on_path(&path, "opencode-server")
+}
+
+#[cfg(unix)]
+fn find_executable_on_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(path).filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join(name)).find(|candidate| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(not(unix))]
+fn find_executable_on_path(_path: &std::ffi::OsStr, _name: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Where Windows finds `name` on `path`: each directory in order, trying `.exe` first and then the other `PATHEXT`
@@ -257,5 +321,107 @@ mod tests {
         let found =
             search(std::ffi::OsStr::new("C:\\x;\"tool;cache\";D:\\y"), None, "opencode", |path| path == shim, |_| None);
         assert_eq!(found, Some(shim));
+    }
+
+    #[test]
+    fn the_server_variable_wins_and_empty_means_unset() {
+        fn var(value: Option<&str>) -> impl Fn(&str) -> Option<OsString> + '_ {
+            move |name: &str| (name == TsCommand::SERVER_VAR).then_some(value).flatten().map(OsString::from)
+        }
+        let bundled_server = || Some(PathBuf::from("/lib/opencode-server"));
+        let bundled_ts = || Some(PathBuf::from("/lib/opencode"));
+        for windows in [false, true] {
+            assert_eq!(
+                TsCommand::resolve_server(var(Some("/x/opencode-server")), windows, bundled_server(), bundled_ts())
+                    .program,
+                "/x/opencode-server"
+            );
+            assert_eq!(
+                TsCommand::resolve_server(var(Some("")), windows, bundled_server(), bundled_ts()).program,
+                "/lib/opencode-server"
+            );
+            assert_eq!(
+                TsCommand::resolve_server(var(None), windows, bundled_server(), bundled_ts()).program,
+                "/lib/opencode-server"
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_falls_back_to_the_typescript_resolution() {
+        for windows in [false, true] {
+            let ts_var = |name: &str| (name == TsCommand::VAR).then(|| OsString::from("/opt/opencode-ts"));
+            assert_eq!(TsCommand::resolve_server(ts_var, windows, None, None).program, "/opt/opencode-ts");
+            assert_eq!(
+                TsCommand::resolve_server(ts_var, windows, None, Some(PathBuf::from("/lib/opencode"))).program,
+                "/opt/opencode-ts",
+                "the TypeScript variable still wins over its bundled binary"
+            );
+            assert_eq!(
+                TsCommand::resolve_server(|_| None, windows, None, Some(PathBuf::from("/lib/opencode"))).program,
+                "/lib/opencode"
+            );
+            assert_eq!(TsCommand::resolve_server(|_| None, windows, None, None).program, "opencode");
+        }
+    }
+
+    // The PATH lookup for the native server on Windows goes through `search`, including an npm `.cmd` shim that names
+    // an `.exe`, and a bundled server still wins over it.
+    #[test]
+    fn windows_finds_the_native_server_on_path() {
+        let dir = opencode_util::temp::tempdir().unwrap();
+        let prefix = dir.path();
+        let exe =
+            prefix.join(["node_modules", "@opencode", "server", "opencode-server.exe"].iter().collect::<PathBuf>());
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "MZ").unwrap();
+        let shim = prefix.join("opencode-server.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@opencode\\server\\opencode-server.exe\"   %*\r\n",
+        )
+        .unwrap();
+        let path = prefix.as_os_str().to_os_string();
+        let var = |name: &str| match name {
+            "PATH" => Some(path.clone()),
+            "PATHEXT" => Some(".COM;.EXE;.BAT;.CMD".into()),
+            _ => None,
+        };
+        assert_eq!(
+            TsCommand::resolve_server(var, true, None, None).program,
+            exe.as_os_str(),
+            "the shim resolves to its .exe"
+        );
+        assert_eq!(
+            TsCommand::resolve_server(var, true, Some(PathBuf::from("C:\\oc\\opencode-server.exe")), None).program,
+            "C:\\oc\\opencode-server.exe",
+            "a bundled server wins over PATH"
+        );
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(TsCommand::resolve_server(var, true, None, None).program, shim.as_os_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_finds_an_executable_native_server_on_path() {
+        let dir = opencode_util::temp::tempdir().unwrap();
+        let server = dir.path().join("opencode-server");
+        std::fs::write(&server, "#!/bin/sh\n").unwrap();
+        let path = dir.path().as_os_str().to_os_string();
+        let var = |name: &str| (name == "PATH").then(|| path.clone());
+        // Not executable yet: no native server, and non-Windows TS resolution does not search PATH.
+        assert_eq!(TsCommand::resolve_server(var, false, None, None).program, "opencode");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&server).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&server, permissions).unwrap();
+        }
+        assert_eq!(TsCommand::resolve_server(var, false, None, None).program, server.as_os_str());
+        assert_eq!(
+            TsCommand::resolve_server(var, false, Some(PathBuf::from("/lib/opencode-server")), None).program,
+            "/lib/opencode-server",
+            "a bundled server wins over PATH"
+        );
     }
 }

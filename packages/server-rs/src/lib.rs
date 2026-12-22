@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod permission;
 pub mod providers;
 pub mod runner;
+pub mod service;
 pub mod session;
 pub mod skills;
 pub mod state;

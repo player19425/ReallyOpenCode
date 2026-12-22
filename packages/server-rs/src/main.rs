@@ -1,6 +1,6 @@
 //! `opencode-server`: the ReallyOpenCode native server binary.
 //!
-//! Usage: `opencode-server [serve] [--hostname 127.0.0.1] [--port 0] [--password P] [--stdio]`.
+//! Usage: `opencode-server [serve] [--hostname 127.0.0.1] [--port 0] [--password P] [--stdio] [--service]`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,10 +10,16 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use opencode_server::api;
+use opencode_server::service::{self, Registration, ServicePaths, ServiceRegistration};
 use opencode_server::{AppState, ServerOptions};
 
 struct Args {
     options: ServerOptions,
+    service: bool,
+    hostname_explicit: Option<String>,
+    port_explicit: Option<u16>,
+    password_explicit: Option<String>,
+    directory_explicit: bool,
     help: bool,
     version: bool,
 }
@@ -30,6 +36,11 @@ fn parse_args() -> Result<Args, String> {
             options.hostname = hostname;
         }
     }
+    let mut service = false;
+    let mut hostname_explicit = None;
+    let mut port_explicit = None;
+    let mut password_explicit = None;
+    let mut directory_explicit = false;
     let mut help = false;
     let mut version = false;
     let mut iter = std::env::args().skip(1).peekable();
@@ -37,33 +48,50 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "serve" => {}
             "--stdio" => options.stdio = true,
+            "--service" => service = true,
             "--standalone" | "--print-logs" | "--reload" => {}
+            "--cors" => {
+                iter.next()
+                    .ok_or_else(|| "Missing value for --cors".to_string())?;
+                // Consume any extra values of a multi-value `--cors` list.
+                while let Some(next) = iter.peek() {
+                    if next.starts_with('-') {
+                        break;
+                    }
+                    let _ = iter.next();
+                }
+            }
             "--help" | "-h" => help = true,
             "--version" | "-v" => version = true,
             "--hostname" | "--host" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| "Missing value for --hostname".to_string())?;
+                hostname_explicit = Some(value.clone());
                 options.hostname = value;
             }
             "--port" | "-p" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| "Missing value for --port".to_string())?;
-                options.port = value
+                let port = value
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid port: {value}"))?;
+                port_explicit = Some(port);
+                options.port = port;
             }
             "--password" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| "Missing value for --password".to_string())?;
+                password_explicit = Some(value.clone());
                 options.password = Some(value);
             }
             "--directory" | "--cwd" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| "Missing value for --directory".to_string())?;
+                directory_explicit = true;
                 options.directory = PathBuf::from(value);
             }
             "--database" => {
@@ -77,24 +105,44 @@ fn parse_args() -> Result<Args, String> {
             }
             other if other.starts_with("--port=") => {
                 let value = &other["--port=".len()..];
-                options.port = value
+                let port = value
                     .parse::<u16>()
                     .map_err(|_| format!("Invalid port: {value}"))?;
+                port_explicit = Some(port);
+                options.port = port;
             }
             other if other.starts_with("--hostname=") => {
-                options.hostname = other["--hostname=".len()..].to_string();
+                let value = other["--hostname=".len()..].to_string();
+                hostname_explicit = Some(value.clone());
+                options.hostname = value;
             }
             other if other.starts_with("--password=") => {
-                options.password = Some(other["--password=".len()..].to_string());
+                let value = other["--password=".len()..].to_string();
+                password_explicit = Some(value.clone());
+                options.password = Some(value);
             }
             other if other.starts_with("--directory=") => {
+                directory_explicit = true;
                 options.directory = PathBuf::from(&other["--directory=".len()..]);
             }
+            other if other.starts_with("--cwd=") => {
+                directory_explicit = true;
+                options.directory = PathBuf::from(&other["--cwd=".len()..]);
+            }
+            other if other.starts_with("--cors=") || other.starts_with("--log-level=") => {}
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
+    if service && options.stdio {
+        return Err("`--service` and `--stdio` cannot be combined".to_string());
+    }
     Ok(Args {
         options,
+        service,
+        hostname_explicit,
+        port_explicit,
+        password_explicit,
+        directory_explicit,
         help,
         version,
     })
@@ -104,14 +152,85 @@ fn print_help() {
     println!(
         "opencode-server {}\n\nThe ReallyOpenCode native server (HTTP API + session runner).\n\n\
 Usage:\n  opencode-server [serve] [options]\n\n\
-Options:\n  --hostname <host>     Interface to bind (default 127.0.0.1)\n  --port <port>         Port to bind; 0 picks a free port (default 0)\n  --password <password> Basic-auth password for user \"opencode\" (or OPENCODE_PASSWORD)\n  --directory <path>    Working directory (default current directory)\n  --database <path>     SQLite database path (default under the data directory)\n  --stdio               Print one ready line ({{\"url\": ...}}) and stop when stdin closes\n  -h, --help            Show this help\n  -v, --version         Print version",
+Options:\n  --hostname <host>     Interface to bind (default 127.0.0.1)\n  --port <port>         Port to bind; 0 picks a free port (default 0)\n  --password <password> Basic-auth password for user \"opencode\" (or OPENCODE_PASSWORD)\n  --directory <path>    Working directory (default current directory)\n  --database <path>     SQLite database path (default under the data directory)\n  --stdio               Print one ready line ({{\"url\": ...}}) and stop when stdin closes\n  --service             Run as the registered background service\n  --cors <origin...>    Accepted for CLI compatibility\n  -h, --help            Show this help\n  -v, --version         Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args = match parse_args() {
+struct ServicePlan {
+    paths: ServicePaths,
+    registration_file: PathBuf,
+    hostname: String,
+    port: u16,
+    password: String,
+    version: String,
+}
+
+fn prepare_service(args: &Args) -> ServicePlan {
+    let paths = service::paths_from_env();
+    let channel = service::channel_from_env();
+    let config_file = service::service_config_file(&paths, &channel);
+    let registration_file = service::registration_file(&paths, &channel);
+    let config = service::read_service_config(&config_file);
+
+    // A sandbox may deny $HOME; keep the cwd the service was launched from on failure.
+    if let Err(error) = std::env::set_current_dir(&paths.home) {
+        tracing::warn!(path = %paths.home.display(), %error, "failed to change service directory to home");
+    }
+
+    // The saved environment is applied before any runtime thread exists.
+    for (key, value) in &config.env {
+        if key == "XDG_STATE_HOME" {
+            continue;
+        }
+        // SAFETY: this runs in synchronous `main`, before the tokio runtime or any other thread is created.
+        unsafe {
+            std::env::set_var(key, value);
+        }
+    }
+
+    let password = match config.password.as_deref().filter(|value| !value.is_empty()) {
+        Some(password) => password.to_string(),
+        None => match args
+            .password_explicit
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            Some(password) => password.to_string(),
+            None => {
+                let generated = service::generate_password();
+                if let Err(error) = service::persist_service_password(&config_file, &generated) {
+                    tracing::warn!(path = %config_file.display(), %error, "failed to persist service password");
+                }
+                generated
+            }
+        },
+    };
+    let hostname = args
+        .hostname_explicit
+        .clone()
+        .or_else(|| config.hostname.clone().filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = args
+        .port_explicit
+        .or(config.port)
+        .unwrap_or_else(|| service::default_port(&channel, cfg!(windows)));
+    let version = std::env::var("OPENCODE_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    ServicePlan {
+        paths,
+        registration_file,
+        hostname,
+        port,
+        password,
+        version,
+    }
+}
+
+fn main() -> ExitCode {
+    let mut args = match parse_args() {
         Ok(args) => args,
         Err(error) => {
             eprintln!("error: {error}");
@@ -138,14 +257,56 @@ async fn main() -> ExitCode {
 
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    if args.service && args.directory_explicit && args.options.directory.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            args.options.directory = cwd.join(&args.options.directory);
+        }
+    }
+    let service_plan = if args.service {
+        Some(prepare_service(&args))
+    } else {
+        None
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: failed to start runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async_main(args, service_plan))
+}
+
+async fn async_main(args: Args, service_plan: Option<ServicePlan>) -> ExitCode {
     let mut options = args.options;
+    if let Some(plan) = &service_plan {
+        options.hostname = plan.hostname.clone();
+        options.port = plan.port;
+        options.password = Some(plan.password.clone());
+        options.version = plan.version.clone();
+        if !args.directory_explicit {
+            options.directory = std::env::current_dir().unwrap_or_else(|_| plan.paths.home.clone());
+        }
+    }
+
     let listener = match TcpListener::bind((options.hostname.as_str(), options.port)).await {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!(
-                "error: failed to bind {}:{}: {error}",
-                options.hostname, options.port
-            );
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                eprintln!(
+                    "error: managed service port {} on {} is already in use: {error}",
+                    options.port, options.hostname
+                );
+            } else {
+                eprintln!(
+                    "error: failed to bind {}:{}: {error}",
+                    options.hostname, options.port
+                );
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -167,6 +328,48 @@ async fn main() -> ExitCode {
     };
     let app = api::router(state.clone());
 
+    let mut registration: Option<ServiceRegistration> = None;
+    let mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>> = None;
+    if let Some(plan) = &service_plan {
+        let owned = Registration {
+            id: Some(uuid::Uuid::new_v4().to_string()),
+            version: Some(options.version.clone()),
+            url: service::service_url(&options.hostname, options.port),
+            pid: std::process::id(),
+            password: Some(plan.password.clone()),
+        };
+        let service_registration = ServiceRegistration {
+            file: plan.registration_file.clone(),
+            owned,
+        };
+        if let Err(error) = service_registration.write() {
+            eprintln!(
+                "error: failed to write service registration {}: {error}",
+                plan.registration_file.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        let interval = service::registration_check_interval();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let watcher_registration = service_registration.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if !watcher_registration.is_ours() {
+                    tracing::warn!(
+                        registration = %watcher_registration.file.display(),
+                        service_id = watcher_registration.owned.id.as_deref(),
+                        "managed service registration replaced; shutting down"
+                    );
+                    let _ = tx.send(true);
+                    break;
+                }
+            }
+        });
+        shutdown_rx = Some(rx);
+        registration = Some(service_registration);
+    }
+
     if options.stdio {
         let url = format!("http://{}:{}", options.hostname, local_addr.port());
         println!("{}", serde_json::json!({ "url": url }));
@@ -184,12 +387,42 @@ async fn main() -> ExitCode {
 
     if let Err(error) = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            match shutdown_rx {
+                Some(mut rx) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            loop {
+                                if *rx.borrow() {
+                                    break;
+                                }
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                }
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
         })
         .await
     {
         eprintln!("error: server stopped: {error}");
+        if let Some(registration) = &registration {
+            registration.remove_if_ours();
+        }
         return ExitCode::FAILURE;
+    }
+    if let Some(registration) = &registration {
+        if registration.remove_if_ours() {
+            tracing::info!(
+                registration = %registration.file.display(),
+                "removed service registration"
+            );
+        }
     }
     ExitCode::SUCCESS
 }

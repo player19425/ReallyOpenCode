@@ -17,8 +17,14 @@ session there.
 
 ## Server
 
-The client runs the server from `OPENCODE_TS_BIN`, else the `opencode` beside its own executable, else `opencode` on
-`PATH`. It shares sessions, the background service, and `cli.json` with the TypeScript client.
+The client prefers the native Rust server `opencode-server`: from `OPENCODE_SERVER_BIN`, else an `opencode-server`
+beside its own executable, else `opencode-server` on `PATH`. When none is found it falls back to the TypeScript server
+from `OPENCODE_TS_BIN`, the `opencode` beside its own executable, or `opencode` on `PATH`. Both are started with
+`serve --service` (shared background service) or `serve --stdio --port 0` (standalone/ACP). It shares sessions, the
+background service, and `cli.json` with the TypeScript client.
+
+TypeScript/Bun TUI plugins are opt-in (`--features ts`); the default build includes script plugins only
+(`default = ["script"]`). MCP servers are separate external programs configured under `mcp.*`.
 
 ## Editor
 

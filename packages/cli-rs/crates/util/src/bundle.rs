@@ -8,6 +8,9 @@ use crate::path::realpath;
 /// The bundled TypeScript binary's file name.
 pub const SERVER: &str = if cfg!(windows) { "opencode.exe" } else { "opencode" };
 
+/// The bundled native server binary's file name.
+pub const SERVER_NATIVE: &str = if cfg!(windows) { "opencode-server.exe" } else { "opencode-server" };
+
 /// This executable's real path, as it was when first asked (at startup). An upgrade moves the running file away, and
 /// Linux's `current_exe` follows it there, so a client already open keeps the folder it was installed in.
 pub fn executable() -> Option<&'static Path> {
@@ -21,10 +24,22 @@ pub fn server() -> Option<PathBuf> {
     beside(executable()?)
 }
 
-/// Returns the sibling server's real path, without a Windows verbatim prefix. Rejects the client executable itself.
+/// The native server binary beside this executable, when there is one ([`beside_named`]).
+pub fn server_bin() -> Option<PathBuf> {
+    beside_named(executable()?, SERVER_NATIVE)
+}
+
+/// Returns the sibling TypeScript server's real path, without a Windows verbatim prefix. Rejects the client executable
+/// itself.
 pub fn beside(executable: &Path) -> Option<PathBuf> {
+    beside_named(executable, SERVER)
+}
+
+/// Returns the sibling of `executable` named `name` as its real path, without a Windows verbatim prefix. Rejects the
+/// client executable itself.
+pub fn beside_named(executable: &Path, name: &str) -> Option<PathBuf> {
     let real = realpath(executable)?;
-    let server = realpath(&real.parent()?.join(SERVER))?;
+    let server = realpath(&real.parent()?.join(name))?;
     (server != real && server.is_file()).then_some(server)
 }
 
@@ -58,5 +73,25 @@ mod tests {
             std::fs::write(bin.join(SERVER), "someone else's").unwrap();
             assert_eq!(beside(&bin.join("opencode-native")), Some(real(&install.join(SERVER))), "through the link");
         }
+    }
+
+    // Expected (the bundled layout): the native server has its own sibling name and is found only under that name.
+    #[test]
+    fn the_native_server_is_the_file_beside_the_clients_real_path() {
+        let dir = crate::temp::tempdir().unwrap();
+        let real = |path: &Path| realpath(path).unwrap();
+        let install = dir.path().join("lib");
+        std::fs::create_dir_all(&install).unwrap();
+        let client = install.join(if cfg!(windows) { "opencode-native.exe" } else { "opencode-native" });
+        std::fs::write(&client, "client").unwrap();
+        assert_eq!(beside_named(&client, SERVER_NATIVE), None, "no server yet");
+        std::fs::create_dir(install.join(SERVER_NATIVE)).unwrap();
+        assert_eq!(beside_named(&client, SERVER_NATIVE), None, "a directory");
+        std::fs::remove_dir(install.join(SERVER_NATIVE)).unwrap();
+        std::fs::write(install.join(SERVER_NATIVE), "server").unwrap();
+        assert_eq!(beside_named(&client, SERVER_NATIVE), Some(real(&install.join(SERVER_NATIVE))));
+        assert_eq!(beside(&client), None, "the TypeScript server is a different name");
+        assert_eq!(beside_named(&install.join(SERVER_NATIVE), SERVER_NATIVE), None, "the client named opencode-server");
+        assert_eq!(beside_named(&dir.path().join("missing"), SERVER_NATIVE), None);
     }
 }

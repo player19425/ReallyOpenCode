@@ -53,9 +53,10 @@ rustix = { workspace = true, features = ["termios", "event", "pty"] }
 libc.workspace = true
 
 [features]
-# TypeScript TUI plugins on the JS host: the pipe carrier, the JS host and its embedded `host.ts` and `compat.js`
-# (ts-feature). On by default; `OPENCODE_PLUGIN_JS=0` still turns the host off at run time.
-default = ["ts", "script"]
+# TypeScript TUI plugins on the JS host (Bun): the pipe carrier, the JS host and its embedded `host.ts` and
+# `compat.js` (ts-feature). Opt-in via `--features ts`; script plugins stay on by default. Built with `ts`,
+# `OPENCODE_PLUGIN_JS=0` still turns the host off at run time.
+default = ["script"]
 ts = ["opencode-tui/ts", "opencode-plugin/ts"]
 # Script plugins, in process. On by default; `OPENCODE_PLUGIN_SCRIPT=0` turns them off at run time.
 script = ["opencode-tui/script"]

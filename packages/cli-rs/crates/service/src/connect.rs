@@ -48,7 +48,9 @@ pub struct Env {
     pub channel: Option<String>,
     /// `OPENCODE_PRINT_LOGS=1`, which `--print-logs` sets.
     pub print_logs: bool,
-    /// `OPENCODE_TS_BIN`, the TypeScript binary that serves.
+    /// `OPENCODE_SERVER_BIN`, the native server binary that serves.
+    pub server_bin: Option<String>,
+    /// `OPENCODE_TS_BIN`, the TypeScript binary that serves when no native server is available.
     pub ts_bin: Option<String>,
 }
 
@@ -58,6 +60,7 @@ impl std::fmt::Debug for Env {
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("channel", &self.channel)
             .field("print_logs", &self.print_logs)
+            .field("server_bin", &self.server_bin)
             .field("ts_bin", &self.ts_bin)
             .finish()
     }
@@ -74,26 +77,38 @@ impl Env {
             password: var("OPENCODE_PASSWORD").or_else(|| var("OPENCODE_SERVER_PASSWORD")),
             channel: var("OPENCODE_CHANNEL").filter(|channel| !channel.is_empty()),
             print_logs: var("OPENCODE_PRINT_LOGS").as_deref() == Some("1"),
+            server_bin: var(TsCommand::SERVER_VAR),
             ts_bin: var(TsCommand::VAR),
         }
     }
 
     fn ts(&self) -> TsCommand {
-        self.ts_with(|name| std::env::var_os(name), cfg!(windows), opencode_util::bundle::server())
+        self.ts_with(
+            |name| std::env::var_os(name),
+            cfg!(windows),
+            opencode_util::bundle::server_bin(),
+            opencode_util::bundle::server(),
+        )
     }
 
-    /// `ts_bin` stands in for `OPENCODE_TS_BIN`; `PATH` and `PATHEXT` come from `var`; `bundled` is the binary
-    /// beside this executable.
+    /// `server_bin` stands in for `OPENCODE_SERVER_BIN`, and `ts_bin` for `OPENCODE_TS_BIN`; `PATH` and `PATHEXT`
+    /// come from `var`; `bundled_server` and `bundled_ts` are the binaries beside this executable.
     fn ts_with(
         &self,
         var: impl Fn(&str) -> Option<std::ffi::OsString>,
         windows: bool,
-        bundled: Option<PathBuf>,
+        bundled_server: Option<PathBuf>,
+        bundled_ts: Option<PathBuf>,
     ) -> TsCommand {
-        TsCommand::resolve(
-            |name| if name == TsCommand::VAR { self.ts_bin.clone().map(Into::into) } else { var(name) },
+        TsCommand::resolve_server(
+            |name| match name {
+                TsCommand::SERVER_VAR => self.server_bin.clone().map(Into::into),
+                TsCommand::VAR => self.ts_bin.clone().map(Into::into),
+                _ => var(name),
+            },
             windows,
-            bundled,
+            bundled_server,
+            bundled_ts,
         )
     }
 }
@@ -541,16 +556,54 @@ mod tests {
             "PATHEXT" => Some(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.CPL".into()),
             _ => None,
         };
-        let ts = |env: &Env| env.ts_with(var, true, None).program;
+        let ts = |env: &Env| env.ts_with(var, true, None, None).program;
         assert_eq!(ts(&Env::default()), exe.as_os_str());
         std::fs::remove_file(&exe).unwrap();
         assert_eq!(ts(&Env::default()), prefix.join("opencode.cmd").as_os_str());
         assert_eq!(ts(&missing_ts()), "/nonexistent/opencode-ts");
-        assert_eq!(Env::default().ts_with(var, false, None).program, "opencode");
+        assert_eq!(Env::default().ts_with(var, false, None, None).program, "opencode");
         // Expected (the bundled layout): the binary beside the client wins over the shim on `PATH`, not over the variable.
         let bundled = || Some(PathBuf::from("C:\\oc\\opencode.exe"));
-        assert_eq!(Env::default().ts_with(var, true, bundled()).program, "C:\\oc\\opencode.exe");
-        assert_eq!(missing_ts().ts_with(var, true, bundled()).program, "/nonexistent/opencode-ts");
+        assert_eq!(Env::default().ts_with(var, true, None, bundled()).program, "C:\\oc\\opencode.exe");
+        assert_eq!(missing_ts().ts_with(var, true, None, bundled()).program, "/nonexistent/opencode-ts");
+    }
+
+    #[test]
+    fn the_native_server_is_preferred_over_the_typescript_binary() {
+        let var = |name: &str| (name == "PATH").then(|| OsString::from("/usr/bin"));
+        let bundled_server = || Some(PathBuf::from("/lib/opencode-server"));
+        let bundled_ts = || Some(PathBuf::from("/lib/opencode"));
+        let env = Env {
+            server_bin: Some("/opt/opencode-server".to_owned()),
+            ts_bin: Some("/opt/opencode-ts".to_owned()),
+            ..Env::default()
+        };
+        let server = env.ts_with(var, false, bundled_server(), bundled_ts());
+        assert_eq!(server.program, "/opt/opencode-server");
+        assert_eq!(server.service(), ["/opt/opencode-server", "serve", "--service"]);
+        assert_eq!(server.standalone(), ["/opt/opencode-server", "serve", "--stdio", "--port", "0"]);
+
+        let bundled = Env { ts_bin: Some("/opt/opencode-ts".to_owned()), ..Env::default() };
+        let server = bundled.ts_with(var, false, bundled_server(), bundled_ts());
+        assert_eq!(server.program, "/lib/opencode-server");
+        assert_eq!(server.service(), ["/lib/opencode-server", "serve", "--service"]);
+        assert_eq!(server.standalone(), ["/lib/opencode-server", "serve", "--stdio", "--port", "0"]);
+
+        let ts = Env { ts_bin: Some("/opt/opencode-ts".to_owned()), ..Env::default() };
+        assert_eq!(ts.ts_with(var, false, None, bundled_ts()).program, "/opt/opencode-ts");
+    }
+
+    #[tokio::test]
+    async fn the_native_server_runs_the_service_and_standalone() {
+        let env = Env { server_bin: Some("/nonexistent/opencode-server".to_owned()), ..missing_ts() };
+        let (result, _) = run(Server::default(), env.clone(), options(None)).await;
+        let text = message(result);
+        assert!(text.starts_with("Failed to start server: /nonexistent/opencode-server: "), "{text}");
+        assert!(text.contains("OPENCODE_TS_BIN"), "{text}");
+        let standalone = Options { standalone: true, ..options(None) };
+        let (result, _) = run(Server::default(), env, standalone).await;
+        let text = message(result);
+        assert!(text.starts_with("Failed to start standalone server: /nonexistent/opencode-server: "), "{text}");
     }
 
     const OTHER: &str = "http://127.0.0.1:4097/api/info";
