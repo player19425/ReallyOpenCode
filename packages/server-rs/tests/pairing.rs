@@ -36,6 +36,7 @@ async fn start(password: Option<&str>, config: Option<&str>) -> TestServer {
         port: 0,
         password: password.map(str::to_string),
         database: Some(db),
+        ephemeral: false,
         version: "test".to_string(),
         stdio: false,
     };

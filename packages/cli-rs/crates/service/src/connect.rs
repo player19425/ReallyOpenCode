@@ -92,6 +92,11 @@ impl Env {
         )
     }
 
+    /// Whether standalone servers resolve to the native `opencode-server`, which understands `--ephemeral`.
+    pub fn native_server(&self) -> bool {
+        self.ts().is_native_server()
+    }
+
     /// `server_bin` stands in for `OPENCODE_SERVER_BIN`, and `ts_bin` for `OPENCODE_TS_BIN`; `PATH` and `PATHEXT`
     /// come from `var`; `bundled_server` and `bundled_ts` are the binaries beside this executable.
     fn ts_with(

@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_session_idx ON jobs(session_id);
 CREATE INDEX IF NOT EXISTS jobs_child_session_idx ON jobs(child_session_id);
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs(status);
+CREATE INDEX IF NOT EXISTS jobs_kind_child_status_idx ON jobs(kind, child_session_id, status, created DESC);
 CREATE TABLE IF NOT EXISTS execution_claims (
   session_id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
@@ -161,10 +162,13 @@ impl Store {
         Self::init(conn)
     }
 
+    /// A process-private database in RAM. Nothing is written to disk and closing the process discards it.
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -65536)?;
         Self::init(conn)
     }
 
@@ -321,6 +325,23 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<String>>>()?
         };
         rows.iter().map(|text| parse_json(text)).collect()
+    }
+
+    /// Every descendant of `root` (excluding `root`), deepest first, in one recursive query.
+    pub fn descendant_ids(&self, root: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE tree(id, depth) AS (
+                 SELECT id, 0 FROM sessions WHERE id = ?1
+                 UNION ALL
+                 SELECT s.id, tree.depth + 1 FROM sessions s JOIN tree ON s.parent_id = tree.id
+             )
+             SELECT id FROM tree WHERE id != ?1 ORDER BY depth DESC, id ASC",
+        )?;
+        let ids = stmt
+            .query_map([root], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
     }
 
     pub fn delete_session(&self, id: &str) -> Result<()> {
@@ -610,6 +631,45 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// The latest running subagent job for `child_id`, without scanning every job.
+    pub fn running_job_for_child(&self, child_id: &str) -> Result<Option<Value>> {
+        let data: Option<String> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT data FROM jobs
+                  WHERE kind = 'subagent' AND COALESCE(child_session_id, id) = ?1 AND status = 'running'
+                  ORDER BY created DESC, notification_id DESC LIMIT 1",
+                [child_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        match data {
+            Some(text) => Ok(Some(parse_json(&text)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// A job by id or notification id, preferring a running row when several periods exist.
+    pub fn get_job_by_id_or_notification(&self, id: &str) -> Result<Option<Value>> {
+        let data: Option<String> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT data FROM jobs
+                  WHERE notification_id = ?1 OR id = ?1
+                  ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, created DESC, notification_id DESC
+                  LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        match data {
+            Some(text) => Ok(Some(parse_json(&text)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn get_job(&self, notification_id: &str) -> Result<Option<Value>> {
@@ -1212,6 +1272,58 @@ mod tests {
         drop(file);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(reopened.get_session("ses_mem").unwrap(), Some(s));
+    }
+
+    #[test]
+    fn descendants_and_job_lookups_use_single_indexed_queries() {
+        let store = Store::open_memory().unwrap();
+        let now = 1.0;
+        for (id, parent) in [
+            ("ses_root", None),
+            ("ses_a", Some("ses_root")),
+            ("ses_b", Some("ses_a")),
+            ("ses_other", None),
+        ] {
+            let mut session = session(id, now);
+            if let Some(parent) = parent {
+                session["parentID"] = json!(parent);
+            }
+            store.upsert_session(&session).unwrap();
+        }
+        let mut descendants = store.descendant_ids("ses_root").unwrap();
+        descendants.sort();
+        assert_eq!(descendants, ["ses_a", "ses_b"]);
+        for (notification, child, status, created) in [
+            ("msg_run", "ses_a", "completed", 1.0),
+            ("msg_next", "ses_a", "running", 2.0),
+        ] {
+            store
+                .put_job(&json!({
+                    "id": child,
+                    "sessionID": "ses_root",
+                    "childSessionID": child,
+                    "kind": "subagent",
+                    "status": status,
+                    "notificationID": notification,
+                    "time": { "created": created, "updated": created }
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            store.running_job_for_child("ses_a").unwrap().unwrap()["notificationID"],
+            json!("msg_next")
+        );
+        assert_eq!(
+            store
+                .get_job_by_id_or_notification("msg_run")
+                .unwrap()
+                .unwrap()["status"],
+            json!("completed")
+        );
+        assert_eq!(
+            store.get_job_by_id_or_notification("ses_a").unwrap().unwrap()["notificationID"],
+            json!("msg_next")
+        );
     }
 
     #[test]

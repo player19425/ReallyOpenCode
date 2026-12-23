@@ -34,13 +34,31 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         .build()?;
     let transport = Arc::new(Reqwest::default());
     let env = Env::from_env();
+    if args.ephemeral {
+        if context.server.server.is_some() {
+            return Err(err!(
+                "--ephemeral runs a private local server and cannot be combined with --server"
+            ));
+        }
+        if !env.native_server() {
+            return Err(err!(
+                "--ephemeral requires the native server (opencode-server); set OPENCODE_SERVER_BIN or keep opencode-server beside opencode.exe"
+            ));
+        }
+        // SAFETY: this TUI process has not issued any concurrent work yet; the standalone server inherits it.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("OPENCODE_NATIVE_EPHEMERAL", "1");
+        }
+    }
+    let standalone = context.server.standalone || args.ephemeral;
     let connection = runtime.block_on(connect::resolve(
         transport.clone(),
         &paths,
         &env,
         &Options {
             server: context.server.server.clone(),
-            standalone: context.server.standalone,
+            standalone,
             client_version: crate::help::VERSION.to_owned(),
             standalone_fallback: false,
             replace: true,
@@ -98,7 +116,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         new_session_id: session.as_ref().and_then(|(id, found)| (!found).then(|| id.clone())),
         session: session.as_ref().and_then(|(id, found)| found.then(|| id.clone())),
         local,
-        standalone: context.server.standalone,
+        standalone,
         cwd: directory.to_str().map(str::to_owned),
         managed: matches!(connection.source, Source::Service { .. }),
         server_executable: connection.executable(),

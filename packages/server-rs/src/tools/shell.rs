@@ -268,6 +268,7 @@ mod tests {
             message_id: "message-test".to_string(),
             call_id: "call-test".to_string(),
             directory: std::env::temp_dir(),
+            snapshot: None,
         }
     }
 

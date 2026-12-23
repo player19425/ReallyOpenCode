@@ -1,5 +1,0 @@
-dist
-gui-experimental/opencode.d.ts
-gui-experimental/plugin.schema.json
-gui-experimental/types/plugin.d.ts
-gui-experimental/types/ui.d.ts

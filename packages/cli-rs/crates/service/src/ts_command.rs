@@ -91,14 +91,30 @@ impl TsCommand {
         Self { program: program.into(), args: Vec::new() }
     }
 
+    /// Whether this command names the native `opencode-server` binary rather than the TypeScript CLI.
+    pub fn is_native_server(&self) -> bool {
+        Path::new(&self.program)
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("opencode-server"))
+    }
+
     /// `opencode serve --service`.
     pub fn service(&self) -> Vec<OsString> {
         self.with(&["serve", "--service"])
     }
 
-    /// `opencode serve --stdio --port 0`.
+    /// `opencode serve --stdio --port 0`; an ephemeral native server also gets `--ephemeral`.
     pub fn standalone(&self) -> Vec<OsString> {
-        self.with(&["serve", "--stdio", "--port", "0"])
+        self.standalone_with(ephemeral_requested())
+    }
+
+    pub fn standalone_with(&self, ephemeral: bool) -> Vec<OsString> {
+        if self.is_native_server() && ephemeral {
+            self.with(&["serve", "--stdio", "--port", "0", "--ephemeral"])
+        } else {
+            self.with(&["serve", "--stdio", "--port", "0"])
+        }
     }
 
     /// The program, its leading arguments, then `args`.
@@ -109,6 +125,14 @@ impl TsCommand {
             .chain(args.iter().map(OsString::from))
             .collect()
     }
+}
+
+/// `OPENCODE_NATIVE_EPHEMERAL=1|true|yes|on`: request the in-memory, exit-cleared server storage.
+pub fn ephemeral_requested() -> bool {
+    std::env::var("OPENCODE_NATIVE_EPHEMERAL")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 fn find_server_on_path(var: &impl Fn(&str) -> Option<OsString>, windows: bool) -> Option<PathBuf> {
@@ -239,6 +263,8 @@ mod tests {
         let mut command = TsCommand::new("bun");
         command.args.push("cli.ts".into());
         assert_eq!(command.service(), ["bun", "cli.ts", "serve", "--service"]);
+        assert!(!command.is_native_server());
+        assert_eq!(command.standalone_with(true), ["bun", "cli.ts", "serve", "--stdio", "--port", "0"]);
         assert_eq!(command.standalone(), ["bun", "cli.ts", "serve", "--stdio", "--port", "0"]);
     }
 
@@ -321,6 +347,21 @@ mod tests {
         let found =
             search(std::ffi::OsStr::new("C:\\x;\"tool;cache\";D:\\y"), None, "opencode", |path| path == shim, |_| None);
         assert_eq!(found, Some(shim));
+    }
+
+    #[test]
+    fn ephemeral_is_only_added_for_the_native_server() {
+        let native = TsCommand::new("/lib/opencode-server");
+        assert!(native.is_native_server());
+        assert_eq!(
+            native.standalone_with(true),
+            ["/lib/opencode-server", "serve", "--stdio", "--port", "0", "--ephemeral"]
+        );
+        assert_eq!(
+            native.standalone_with(false),
+            ["/lib/opencode-server", "serve", "--stdio", "--port", "0"]
+        );
+        assert!(!TsCommand::new("bun").is_native_server());
     }
 
     #[test]

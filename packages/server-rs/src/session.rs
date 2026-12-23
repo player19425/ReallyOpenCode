@@ -5,13 +5,14 @@
 //! bus (every durable event is appended to the session's event log and published with its
 //! `durable` envelope).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
 
 use crate::config::ConfigService;
@@ -44,6 +45,8 @@ pub struct SessionService {
     pub(crate) active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     /// Identity of this server process recorded in durable execution claims.
     pub(crate) instance: Arc<String>,
+    /// Session IDs whose execution task just finished or was stopped; consumed by job watchers.
+    finished: broadcast::Sender<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,6 +116,7 @@ impl SessionService {
             workers: WorkerRegistry::new(),
             active: Arc::new(Mutex::new(HashMap::new())),
             instance: Arc::new(format!("{}-{}", std::process::id(), new_id("srv"))),
+            finished: broadcast::channel(4096).0,
         }
     }
 
@@ -930,25 +934,7 @@ impl SessionService {
     /// any active execution or stale in-flight state was found/cleaned.
     pub async fn stop_tree(&self, id: &str, reason: &str) -> ApiResult<bool> {
         self.load_session(id)?;
-        let mut descendants: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
-        let mut queue: VecDeque<String> = VecDeque::from([id.to_string()]);
-        while let Some(parent) = queue.pop_front() {
-            let children = self.db.list_sessions(SessionFilter {
-                parent_id: Some(Some(parent)),
-                limit: None,
-                ..Default::default()
-            })?;
-            for child in children {
-                if let Some(child_id) = child.get("id").and_then(Value::as_str) {
-                    if seen.insert(child_id.to_string()) {
-                        descendants.push(child_id.to_string());
-                        queue.push_back(child_id.to_string());
-                    }
-                }
-            }
-        }
-        descendants.reverse();
+        let mut descendants = self.db.descendant_ids(id)?;
         descendants.push(id.to_string());
         // Stop tracking background jobs before interrupting children so their watchers cannot
         // deliver late reports; stop-tree cancellation is quiet by contract.
@@ -1168,6 +1154,16 @@ impl SessionService {
     pub fn is_active(&self, id: &str) -> bool {
         let guard = self.active_guard();
         guard.contains_key(id)
+    }
+
+    /// A receiver that wakes once per execution that finished or was stopped. Job watchers wait on this
+    /// instead of polling the database for every running subagent.
+    pub fn subscribe_finished(&self) -> broadcast::Receiver<String> {
+        self.finished.subscribe()
+    }
+
+    pub fn notify_finished(&self, session_id: &str) {
+        let _ = self.finished.send(session_id.to_string());
     }
 
     fn abort_active(&self, id: &str) {

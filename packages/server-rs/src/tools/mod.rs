@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
 
+pub mod context;
 pub mod fs;
 pub mod patch;
 pub mod search;
@@ -66,6 +67,8 @@ pub struct ToolContext {
     pub message_id: String,
     pub call_id: String,
     pub directory: PathBuf,
+    /// Read-only snapshot of the invocation's session, model, context window, tools, and execution routes.
+    pub snapshot: Option<Value>,
 }
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput, ToolError>> + Send + 'a>>;
@@ -90,6 +93,7 @@ impl ToolRegistry {
     /// A fresh registry with every built-in tool registered.
     pub fn with_builtins() -> Self {
         let mut map: ToolMap = HashMap::new();
+        context::register(&mut map);
         fs::register(&mut map);
         patch::register(&mut map);
         search::register(&mut map);

@@ -109,6 +109,7 @@ pub fn start(svc: SessionService, session_id: String) {
                     runs.remove(&wrapper_id);
                 }
             }
+            wrapper_svc.notify_finished(&wrapper_id);
             let _ = done_tx.send(true);
         });
         let abort = join.abort_handle();
@@ -153,6 +154,7 @@ pub(crate) async fn stop_session(svc: &SessionService, session_id: &str, reason:
         svc.clear_active(session_id);
     }
     let cleaned = settle_interrupted(svc, session_id, reason, interrupted_message(reason));
+    svc.notify_finished(session_id);
     had_active || cleaned
 }
 
@@ -1261,6 +1263,7 @@ async fn execute_tool_call(
                 message_id: assistant_id.to_string(),
                 call_id: call.id.clone(),
                 directory: directory.to_path_buf(),
+                snapshot: Some(context_snapshot(svc, session_id, agent, directory, assistant_id, &call.id)),
             };
             execute_routed_tool(
                 &svc.workers,
@@ -1350,7 +1353,9 @@ async fn execute_routed_tool(
     ctx: &ToolContext,
 ) -> Result<(String, Option<Value>), (&'static str, String, bool)> {
     let directory_text = directory.to_string_lossy().into_owned();
-    let target = match workers.route(&directory_text, name) {
+    // `context` describes the invocation itself and is always answered by the server that runs this agent.
+    let target = if name == "context" { Route::Local } else { workers.route(&directory_text, name) };
+    let target = match target {
         Route::Local => {
             let Some(tool) = tools.get(name) else {
                 return Err(("tool.unknown", format!("Unknown tool: {name}"), false));
@@ -1857,10 +1862,17 @@ fn persist_message(svc: &SessionService, session_id: &str, message: &Value) {
 
 fn maybe_persist(svc: &SessionService, session_id: &str, message: &Value, last_persist: &mut f64) {
     let now = now_ms();
-    if now - *last_persist >= PERSIST_INTERVAL_MS {
+    if now - *last_persist >= persist_interval_ms() {
         persist_message(svc, session_id, message);
         *last_persist = now;
     }
+}
+
+/// Streamed partial snapshots are a crash-recovery convenience, not durable facts: under a large fan-out
+/// of concurrent runs, serialize them less often so one SQLite writer is not saturated by token deltas.
+fn persist_interval_ms() -> f64 {
+    let active = lock(active_runs()).len() as f64;
+    PERSIST_INTERVAL_MS * (active / 32.0).clamp(1.0, 8.0)
 }
 
 fn session_model(svc: &SessionService, session: &Value) -> (String, String) {
@@ -1913,7 +1925,7 @@ fn tool_definitions(svc: &SessionService, agent: &str) -> Vec<opencode_ai::ToolD
     if agent != "plan" {
         return svc.tools.definitions(None);
     }
-    const READ_ONLY: [&str; 6] = ["read", "grep", "glob", "list", "webfetch", "websearch"];
+    const READ_ONLY: [&str; 7] = ["read", "grep", "glob", "list", "webfetch", "websearch", "context"];
     let allowed: Vec<String> = svc
         .tools
         .names()
@@ -1921,6 +1933,90 @@ fn tool_definitions(svc: &SessionService, agent: &str) -> Vec<opencode_ai::ToolD
         .filter(|name| READ_ONLY.contains(&name.as_str()))
         .collect();
     svc.tools.definitions(Some(&allowed))
+}
+
+/// The read-only snapshot the `context` tool returns: where this agent runs, what it can call, and how full its window is.
+fn context_snapshot(
+    svc: &SessionService,
+    session_id: &str,
+    agent: &str,
+    directory: &Path,
+    message_id: &str,
+    call_id: &str,
+) -> Value {
+    let session = svc.db.get_session(session_id).ok().flatten().unwrap_or(Value::Null);
+    let (provider_id, model_id) = session_model(svc, &session);
+    let model = svc.providers.resolve_model(&provider_id, &model_id).ok();
+    let limits = model.as_ref().and_then(|model| model.limits());
+    let context_limit = limits.and_then(|limits| limits.context).filter(|limit| *limit > 0);
+    let output_limit = limits.and_then(|limits| limits.output);
+    let messages = svc.db.list_messages(session_id).unwrap_or_default();
+    let estimated_tokens = compaction::estimate_context_tokens(&messages);
+    let used_percent = context_limit.map(|limit| {
+        let percent = (estimated_tokens as f64 / limit as f64) * 100.0;
+        (percent * 10.0).round() / 10.0
+    });
+    let remaining_tokens = context_limit.map(|limit| (limit as i64 - estimated_tokens as i64).max(0));
+    let directory_text = directory.to_string_lossy().into_owned();
+    let tools: Vec<String> = tool_definitions(svc, agent).into_iter().map(|tool| tool.name).collect();
+    let routes: serde_json::Map<String, Value> = tools
+        .iter()
+        .map(|tool| {
+            let route = match if tool == "context" {
+                Route::Local
+            } else {
+                svc.workers.route(&directory_text, tool)
+            } {
+                Route::Local => json!({ "location": "server" }),
+                Route::Worker(target) => json!({
+                    "location": "worker",
+                    "workerID": target.worker_id,
+                    "workerName": target.name,
+                    "remoteRoot": target.remote_root,
+                }),
+                Route::Unavailable { message } => json!({ "location": "unavailable", "message": message }),
+            };
+            (tool.clone(), route)
+        })
+        .collect();
+    let routed_to_worker = routes.values().any(|route| route.get("location") == Some(&json!("worker")));
+    let default_location = if routed_to_worker { "mixed" } else { "server" };
+    json!({
+        "session": {
+            "id": session_id,
+            "title": session.get("title").cloned().unwrap_or(Value::Null),
+            "parentID": session.get("parentID").cloned().unwrap_or(Value::Null),
+            "agent": agent,
+            "directory": directory_text,
+            "messageID": message_id,
+            "callID": call_id,
+        },
+        "model": {
+            "providerID": provider_id,
+            "id": model_id,
+            "contextLimit": context_limit,
+            "outputLimit": output_limit,
+        },
+        "context": {
+            "estimatedTokens": estimated_tokens,
+            "limit": context_limit,
+            "remainingTokens": remaining_tokens,
+            "usedPercent": used_percent,
+            "messageCount": messages.len(),
+            "method": "local estimate (characters / 4 plus per-message overhead)",
+        },
+        "tools": tools,
+        "execution": {
+            "default": default_location,
+            "server": {
+                "platform": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "pid": std::process::id(),
+            },
+            "routes": routes,
+            "note": "Each tool call runs where its route says. File paths in arguments refer to the session directory on that machine.",
+        },
+    })
 }
 
 /// Best-effort permission resource for a tool call: a path, command, URL, or the compact input.
@@ -2499,6 +2595,7 @@ mod tests {
             message_id: "msg_test".into(),
             call_id: "call_test".into(),
             directory: directory.to_path_buf(),
+            snapshot: None,
         }
     }
 

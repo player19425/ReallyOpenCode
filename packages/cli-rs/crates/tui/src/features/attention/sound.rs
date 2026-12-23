@@ -9,11 +9,11 @@ use opentui::audio::{Audio, Sound};
 use opentui::native::Context;
 
 const BUNDLED: [(&str, &[u8]); 5] = [
-    ("bip-bop-01.mp3", include_bytes!("../../../../../../ui/src/assets/audio/bip-bop-01.mp3")),
-    ("bip-bop-03.mp3", include_bytes!("../../../../../../ui/src/assets/audio/bip-bop-03.mp3")),
-    ("staplebops-06.mp3", include_bytes!("../../../../../../ui/src/assets/audio/staplebops-06.mp3")),
-    ("nope-03.mp3", include_bytes!("../../../../../../ui/src/assets/audio/nope-03.mp3")),
-    ("yup-01.mp3", include_bytes!("../../../../../../ui/src/assets/audio/yup-01.mp3")),
+    ("bip-bop-01.mp3", include_bytes!("../../../../ui/assets/audio/bip-bop-01.mp3")),
+    ("bip-bop-03.mp3", include_bytes!("../../../../ui/assets/audio/bip-bop-03.mp3")),
+    ("staplebops-06.mp3", include_bytes!("../../../../ui/assets/audio/staplebops-06.mp3")),
+    ("nope-03.mp3", include_bytes!("../../../../ui/assets/audio/nope-03.mp3")),
+    ("yup-01.mp3", include_bytes!("../../../../ui/assets/audio/yup-01.mp3")),
 ];
 
 pub fn bundled(name: AttentionSoundName) -> &'static str {

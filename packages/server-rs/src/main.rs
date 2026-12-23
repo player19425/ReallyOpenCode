@@ -86,6 +86,11 @@ fn parse_args() -> Result<Args, String> {
             options.hostname = hostname;
         }
     }
+    let ephemeral_env = std::env::var("OPENCODE_NATIVE_EPHEMERAL")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes" | "on"));
+    let mut ephemeral_flag = false;
     let mut service = false;
     let mut hostname_explicit = None;
     let mut port_explicit = None;
@@ -99,6 +104,7 @@ fn parse_args() -> Result<Args, String> {
             "serve" => {}
             "--stdio" => options.stdio = true,
             "--service" => service = true,
+            "--ephemeral" => ephemeral_flag = true,
             "--standalone" | "--print-logs" | "--reload" => {}
             "--cors" => {
                 iter.next()
@@ -186,6 +192,13 @@ fn parse_args() -> Result<Args, String> {
     if service && options.stdio {
         return Err("`--service` and `--stdio` cannot be combined".to_string());
     }
+    if service && ephemeral_flag {
+        return Err(
+            "`--service` and `--ephemeral` cannot be combined: an ephemeral server must close with its client (use --stdio or --standalone)"
+                .to_string(),
+        );
+    }
+    options.ephemeral = !service && (ephemeral_flag || ephemeral_env);
     Ok(Args {
         options,
         service,
@@ -202,7 +215,7 @@ fn print_help() {
     println!(
         "opencode-server {}\n\nThe ReallyOpenCode native server (HTTP API + session runner).\n\n\
 Usage:\n  opencode-server [serve] [options]\n\n\
-Options:\n  --hostname <host>     Interface to bind (default 127.0.0.1)\n  --port <port>         Port to bind; 0 picks a free port (default 0)\n  --password <password> Basic-auth password for user \"opencode\" (or OPENCODE_PASSWORD)\n  --directory <path>    Working directory (default current directory)\n  --database <path>     SQLite database path (default under the data directory)\n  --stdio               Print one ready line ({{\"url\": ...}}) and stop when stdin closes\n  --service             Run as the registered background service\n  --cors <origin...>    Accepted for CLI compatibility\n  -h, --help            Show this help\n  -v, --version         Print version",
+Options:\n  --hostname <host>     Interface to bind (default 127.0.0.1)\n  --port <port>         Port to bind; 0 picks a free port (default 0)\n  --password <password> Basic-auth password for user \"opencode\" (or OPENCODE_PASSWORD)\n  --directory <path>    Working directory (default current directory)\n  --database <path>     SQLite database path (default under the data directory)\n  --ephemeral           Keep all sessions, messages, events and jobs in RAM; nothing is written to disk and it disappears on exit (or OPENCODE_NATIVE_EPHEMERAL=1)\n  --stdio               Print one ready line ({{\"url\": ...}}) and stop when stdin closes\n  --service             Run as the registered background service\n  --cors <origin...>    Accepted for CLI compatibility\n  -h, --help            Show this help\n  -v, --version         Print version",
         env!("CARGO_PKG_VERSION")
     );
 }

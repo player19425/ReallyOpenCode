@@ -265,6 +265,11 @@ const SERVER_TEXT: &str = "Connect to a server URL instead of the background ser
 const SESSION_TEXT: &str = "Session ID to continue, or to create if it does not exist";
 
 const STANDALONE: Flag = boolean("standalone", STANDALONE_TEXT);
+const EPHEMERAL: Flag = boolean(
+    "ephemeral",
+    "Run a private native server with an in-memory database; nothing is saved and closing discards it",
+)
+.own();
 const SERVER: Flag = string("server", SERVER_TEXT).check(Check::ServerHost);
 const PRINT_LOGS: Flag = boolean("print-logs", "Print logs to stderr (server logs require --standalone)");
 const SERVER_FLAGS: &[Flag] = &[STANDALONE, SERVER];
@@ -315,6 +320,7 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
     .globals(&[PRINT_LOGS])
     .params(&[
         Param::Flag(STANDALONE),
+        Param::Flag(EPHEMERAL),
         Param::Flag(SERVER),
         AUTO,
         YOLO,
@@ -700,6 +706,8 @@ pub struct GlobalArgs {
 #[derive(Debug, Clone, Default)]
 pub struct RootArgs {
     pub standalone: bool,
+    /// Private local server with an in-memory database that disappears when the TUI closes.
+    pub ephemeral: bool,
     pub server: Option<String>,
     pub permissions: PermissionFlags,
     pub directory: Option<String>,
@@ -1177,6 +1185,7 @@ impl Cli {
         let root = match path {
             [] => RootArgs {
                 standalone: values.flag("standalone"),
+                ephemeral: values.flag("ephemeral"),
                 server: values.string("server"),
                 permissions: permissions(values),
                 directory: values.string("directory"),

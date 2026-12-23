@@ -30,6 +30,9 @@ pub struct ServerOptions {
     pub password: Option<String>,
     /// SQLite database path; `None` uses the default under the state directory.
     pub database: Option<PathBuf>,
+    /// Keep every durable table in an in-memory SQLite database. Nothing reaches disk and closing the
+    /// server discards all sessions, messages, events and jobs.
+    pub ephemeral: bool,
     pub version: String,
     /// Emit the `--stdio` registration line and exit when stdin closes.
     pub stdio: bool,
@@ -43,6 +46,7 @@ impl Default for ServerOptions {
             port: 0,
             password: None,
             database: None,
+            ephemeral: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
             stdio: false,
         }
@@ -81,14 +85,21 @@ impl AppState {
         let mut options = options;
         options.directory = directory.clone();
 
-        let db_path = options
-            .database
-            .clone()
-            .unwrap_or_else(|| default_db_path());
-        if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let db = Store::open(&db_path)?;
+        let db = if options.ephemeral {
+            tracing::info!(
+                "ephemeral in-memory storage enabled; sessions, messages and jobs disappear when this server exits"
+            );
+            Store::open_memory()?
+        } else {
+            let db_path = options
+                .database
+                .clone()
+                .unwrap_or_else(|| default_db_path());
+            if let Some(parent) = db_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            Store::open(&db_path)?
+        };
         let config = ConfigService::load(&directory)?;
         let events = EventBus::new();
         let credentials = CredentialService::new(db.clone(), events.clone());

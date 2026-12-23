@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use crate::error::{ApiError, ApiResult};
 use crate::events::EventBus;
 use crate::session::SessionService;
-use crate::store::{SessionFilter, Store};
+use crate::store::Store;
 use crate::util::{new_id, now_ms};
 
-const WATCH_INTERVAL: Duration = Duration::from_millis(25);
+/// Safety-net pass for watchers when a completion notification was lost (lagged receiver, restart race).
+const WATCH_FALLBACK: Duration = Duration::from_secs(1);
 const NO_TEXT: &str = "Subagent completed without a text response.";
 const CANCELLED_TEXT: &str = "Subagent cancelled";
 
@@ -27,10 +28,19 @@ pub struct JobService {
     events: EventBus,
     inner: Arc<Mutex<Inner>>,
     next_generation: Arc<AtomicU64>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 struct Inner {
+    /// notification ID -> watcher generation, so duplicate registration is ignored.
     watchers: HashMap<String, u64>,
+    /// notification ID -> child session ID and the reverse index.
+    children: HashMap<String, String>,
+    by_child: HashMap<String, Vec<String>>,
+    /// Children queued for an immediate reconciliation pass.
+    pending: VecDeque<String>,
+    /// One dispatcher task per service; it waits on lifecycle notifications instead of polling per job.
+    running: bool,
     finalized: HashSet<String>,
 }
 
@@ -70,9 +80,14 @@ impl JobService {
             events,
             inner: Arc::new(Mutex::new(Inner {
                 watchers: HashMap::new(),
+                children: HashMap::new(),
+                by_child: HashMap::new(),
+                pending: VecDeque::new(),
+                running: false,
                 finalized: HashSet::new(),
             })),
             next_generation: Arc::new(AtomicU64::new(1)),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -120,29 +135,11 @@ impl JobService {
     /// Find a job by its id (child session ID) or notification ID. Prefers a running row when
     /// several periods exist for the same child.
     pub fn get_job(&self, id: &str) -> Option<Value> {
-        let jobs = self.db.list_jobs().ok()?;
-        let mut matches: Vec<Value> = jobs
-            .into_iter()
-            .filter(|job| {
-                str_field(job, "notificationID") == Some(id) || str_field(job, "id") == Some(id)
-            })
-            .collect();
-        if let Some(pos) = matches
-            .iter()
-            .rposition(|job| str_field(job, "status") == Some("running"))
-        {
-            return Some(matches.remove(pos));
-        }
-        matches.pop()
+        self.db.get_job_by_id_or_notification(id).ok().flatten()
     }
 
     pub fn running_job_for_child(&self, child_id: &str) -> Option<Value> {
-        self.db.list_jobs().ok()?.into_iter().find(|job| {
-            str_field(job, "kind") == Some("subagent")
-                && str_field(job, "childSessionID").or_else(|| str_field(job, "id"))
-                    == Some(child_id)
-                && str_field(job, "status") == Some("running")
-        })
+        self.db.running_job_for_child(child_id).ok().flatten()
     }
 
     /// Persist and start a subagent job. When a running row already exists for the child, reuse it
@@ -241,6 +238,7 @@ impl JobService {
         }
         let _ = self.db.put_job(&updated);
         self.emit_updated(&updated);
+        self.forget_watcher(&notification_id);
 
         let child_id = str_field(&updated, "childSessionID")
             .or_else(|| str_field(&updated, "id"))
@@ -324,22 +322,8 @@ impl JobService {
 
     fn session_tree(&self, root: &str) -> HashSet<String> {
         let mut tree = HashSet::from([root.to_string()]);
-        let mut queue = VecDeque::from([root.to_string()]);
-        while let Some(id) = queue.pop_front() {
-            let Ok(children) = self.db.list_sessions(SessionFilter {
-                parent_id: Some(Some(id)),
-                limit: None,
-                ..Default::default()
-            }) else {
-                continue;
-            };
-            for child in children {
-                if let Some(child_id) = str_field(&child, "id") {
-                    if tree.insert(child_id.to_string()) {
-                        queue.push_back(child_id.to_string());
-                    }
-                }
-            }
+        if let Ok(descendants) = self.db.descendant_ids(root) {
+            tree.extend(descendants);
         }
         tree
     }
@@ -382,69 +366,148 @@ impl JobService {
         if notification_id.is_empty() {
             return;
         }
+        let Some(child_id) = self
+            .db
+            .get_job(&notification_id)
+            .ok()
+            .flatten()
+            .and_then(|job| {
+                str_field(&job, "childSessionID")
+                    .or_else(|| str_field(&job, "id"))
+                    .map(str::to_string)
+            })
+        else {
+            return;
+        };
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-        {
+        let start = {
             let mut inner = lock(&self.inner);
             if inner.watchers.contains_key(&notification_id) {
                 return;
             }
             inner.watchers.insert(notification_id.clone(), generation);
+            inner.children.insert(notification_id.clone(), child_id.clone());
+            inner.by_child.entry(child_id.clone()).or_default().push(notification_id);
+            inner.pending.push_back(child_id);
+            if inner.running {
+                false
+            } else {
+                inner.running = true;
+                true
+            }
+        };
+        self.wake.notify_one();
+        if !start {
+            return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            lock(&self.inner).watchers.remove(&notification_id);
+            lock(&self.inner).running = false;
             return;
         };
         let jobs = self.clone();
         handle.spawn(async move {
-            jobs.watch(sessions, notification_id.clone()).await;
-            let mut inner = lock(&jobs.inner);
-            if inner.watchers.get(&notification_id) == Some(&generation) {
-                inner.watchers.remove(&notification_id);
-            }
+            jobs.dispatch(sessions).await;
         });
     }
 
-    async fn watch(&self, sessions: SessionService, notification_id: String) {
+    /// One dispatcher for all jobs: rows are reconciled when a child execution ends, when a watcher is
+    /// registered, and on a slow safety-net tick. No task sleeps per subagent and no per-job SQL polling.
+    async fn dispatch(&self, sessions: SessionService) {
+        let mut finished = sessions.subscribe_finished();
+        let mut tick = tokio::time::interval(WATCH_FALLBACK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let Some(job) = self.db.get_job(&notification_id).ok().flatten() else {
-                return;
-            };
-            if str_field(&job, "status") != Some("running") {
-                return;
+            tokio::select! {
+                _ = self.wake.notified() => {
+                    loop {
+                        let child = { lock(&self.inner).pending.pop_front() };
+                        let Some(child) = child else { break };
+                        self.reconcile_child(&sessions, &child);
+                    }
+                }
+                event = finished.recv() => match event {
+                    Ok(child) => self.reconcile_child(&sessions, &child),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        self.reconcile_all(&sessions);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                _ = tick.tick() => self.reconcile_all(&sessions),
             }
-            let child_id = str_field(&job, "childSessionID")
-                .or_else(|| str_field(&job, "id"))
-                .unwrap_or_default()
-                .to_string();
-            if !sessions.session_exists(&child_id) {
-                let _ = self.db.delete_job(&notification_id);
-                return;
+        }
+    }
+
+    fn reconcile_child(&self, sessions: &SessionService, child_id: &str) {
+        let notification_ids: Vec<String> = {
+            let inner = lock(&self.inner);
+            inner.by_child.get(child_id).cloned().unwrap_or_default()
+        };
+        for notification_id in notification_ids {
+            if self.watch_once(sessions, &notification_id) {
+                self.forget_watcher(&notification_id);
             }
-            let active = sessions.is_active(&child_id)
-                || self.db.get_claim(&child_id).ok().flatten().is_some();
-            if active {
-                tokio::time::sleep(WATCH_INTERVAL).await;
-                continue;
+        }
+    }
+
+    fn reconcile_all(&self, sessions: &SessionService) {
+        let children: Vec<String> = {
+            let inner = lock(&self.inner);
+            inner.by_child.keys().cloned().collect()
+        };
+        for child in children {
+            self.reconcile_child(sessions, &child);
+        }
+    }
+
+    /// Checks one job once; true when it settled, vanished, or no longer needs a watcher.
+    fn watch_once(&self, sessions: &SessionService, notification_id: &str) -> bool {
+        let Some(job) = self.db.get_job(notification_id).ok().flatten() else {
+            return true;
+        };
+        if str_field(&job, "status") != Some("running") {
+            return true;
+        }
+        let child_id = str_field(&job, "childSessionID")
+            .or_else(|| str_field(&job, "id"))
+            .unwrap_or_default()
+            .to_string();
+        if !sessions.session_exists(&child_id) {
+            let _ = self.db.delete_job(notification_id);
+            return true;
+        }
+        if sessions.is_active(&child_id) || self.db.get_claim(&child_id).ok().flatten().is_some() {
+            return false;
+        }
+        // Re-read so a cancel that landed while the child was winding down wins.
+        let Some(job) = self.db.get_job(notification_id).ok().flatten() else {
+            return true;
+        };
+        if str_field(&job, "status") != Some("running") {
+            return true;
+        }
+        if !self.claim_finalized(notification_id) {
+            return true;
+        }
+        let child = sessions.get(&child_id).ok();
+        let (status, body) = classify_outcome(&self.db, &child_id, child.as_ref(), after_seq(&job));
+        let quiet = job.get("quiet").and_then(Value::as_bool).unwrap_or(false);
+        let settled = self.persist_settled(&job, status, quiet);
+        if !quiet {
+            self.deliver_report(sessions, &settled, status, &body);
+        }
+        true
+    }
+
+    fn forget_watcher(&self, notification_id: &str) {
+        let mut inner = lock(&self.inner);
+        inner.watchers.remove(notification_id);
+        if let Some(child) = inner.children.remove(notification_id) {
+            if let Some(list) = inner.by_child.get_mut(&child) {
+                list.retain(|id| id != notification_id);
+                if list.is_empty() {
+                    inner.by_child.remove(&child);
+                }
             }
-            // Re-read so a cancel that landed while the child was winding down wins.
-            let Some(job) = self.db.get_job(&notification_id).ok().flatten() else {
-                return;
-            };
-            if str_field(&job, "status") != Some("running") {
-                return;
-            }
-            if !self.claim_finalized(&notification_id) {
-                return;
-            }
-            let child = sessions.get(&child_id).ok();
-            let (status, body) =
-                classify_outcome(&self.db, &child_id, child.as_ref(), after_seq(&job));
-            let quiet = job.get("quiet").and_then(Value::as_bool).unwrap_or(false);
-            let settled = self.persist_settled(&job, status, quiet);
-            if !quiet {
-                self.deliver_report(&sessions, &settled, status, &body);
-            }
-            return;
         }
     }
 
@@ -948,6 +1011,52 @@ mod tests {
         assert_eq!(messages[0]["metadata"]["source"], json!("subagent"));
         assert_eq!(messages[0]["metadata"]["childID"], json!("ses_child"));
         assert_eq!(messages[0]["metadata"]["state"], json!("completed"));
+    }
+
+    #[tokio::test]
+    async fn dispatcher_settles_five_hundred_idle_jobs_without_per_job_polling() {
+        let env = env();
+        create(&env, "ses_parent", None).await;
+        for index in 0..500 {
+            let child_id = format!("ses_child_{index}");
+            let mut child = create(&env, &child_id, Some("ses_parent")).await;
+            child["outcome"] = json!("succeeded");
+            env.store.upsert_session(&child).unwrap();
+            env.jobs
+                .start_subagent(
+                    &env.sessions,
+                    StartSubagentInput {
+                        parent_id: "ses_parent".to_string(),
+                        child_id,
+                        agent: "general".to_string(),
+                        description: "bulk".to_string(),
+                        quiet: true,
+                        after_seq: Some(0),
+                        start_run: false,
+                    },
+                )
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let completed = env
+                .store
+                .list_jobs()
+                .unwrap()
+                .iter()
+                .filter(|job| str_field(job, "status") == Some("completed"))
+                .count();
+            if completed == 500 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "only {completed} of 500 jobs settled"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let watchers = lock(&env.jobs.inner).watchers.len();
+        assert_eq!(watchers, 0, "settled jobs leave no watcher behind");
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ fn options(dir: &std::path::Path, db: &std::path::Path) -> ServerOptions {
         port: 0,
         password: None,
         database: Some(db.to_path_buf()),
+        ephemeral: false,
         version: "test".to_string(),
         stdio: false,
     }

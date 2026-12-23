@@ -102,6 +102,7 @@ async fn config_get_patch_preserves_jsonc_comments_and_reloads() {
         port: 0,
         password: None,
         database: Some(db),
+        ephemeral: false,
         version: "test".to_string(),
         stdio: false,
     };
