@@ -16,9 +16,6 @@ use super::model::{
     ttl_color_role, visual_width,
 };
 
-/// Sidebar label kept in sync with the plugin's `package.json` version.
-pub const PLUGIN_VERSION: &str = "2.9.0-fork.lite.1";
-
 const PANEL_ID: &str = "usage.panel";
 const PANEL_TITLE_ID: &str = "usage.panel.title";
 const TOOLTIP_ID: &str = "usage.tooltip";
@@ -186,9 +183,6 @@ fn panel_title(open: bool, usage: &ComputedUsage, panel_width: i64, gutter: i64)
         Span::new(if open { "▼ " } else { "▶ " }).fg(muted_color()),
         Span::new(title).fg(palette_color(PaletteKey::Primary)).bold(),
     ];
-    if open && !PLUGIN_VERSION.is_empty() {
-        spans.push(Span::new(format!(" (v{PLUGIN_VERSION})")).fg(muted_color()));
-    }
     let summary = if open {
         None
     } else {
