@@ -275,14 +275,19 @@ fn truncate(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0usize;
     for character in text.chars() {
-        if format!("{out}{character}").width() + 1 > width {
+        let cells = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + cells + 1 > width {
             break;
         }
+        used += cells;
         out.push(character);
     }
-    format!("{}…", out.trim_end())
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
 }
 
 #[cfg(test)]

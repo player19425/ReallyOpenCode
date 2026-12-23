@@ -29,18 +29,21 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         };
         let changed = &cx.input.changed;
         let mut last = last.borrow_mut();
-        let fresh = changed.all || changed.local || last.first().is_none_or(|last| last.session != session);
+        let fresh = changed.all || last.first().is_none_or(|last| last.session != session);
         // A fresh read keeps the list it read at the tail, while the transcript is away from it.
-        let new = || Last { session: session.to_owned(), boundary: None, input: None, source: None };
+        let new = || Last { session: session.to_owned(), boundary: None, input: None, source: None, open: None };
         let last = recent(&mut last, |last| last.session == session, new);
-        if !last.update(cx.read, changed, fresh) && !fresh {
+        let open = unfolded(cx.read);
+        let list_changed = last.update(cx.read, changed, fresh);
+        if !list_changed && !fresh && last.open == Some(open) {
             return kept(ROOT);
         }
+        last.open = Some(open);
         let list = last.input.as_ref().map(parse_todos).unwrap_or_default();
         if list.is_empty() {
             return hidden(ROOT);
         }
-        view(&list, unfolded(cx.read)).with_id(ROOT)
+        view(&list, open).with_id(ROOT)
     });
     setup.surface(surface);
     Ok(())
@@ -52,6 +55,7 @@ struct Last {
     boundary: Option<String>,
     input: Option<Value>,
     source: Option<String>,
+    open: Option<bool>,
 }
 
 impl Last {

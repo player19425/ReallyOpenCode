@@ -93,11 +93,7 @@ pub async fn session_log(
         None
     };
     let stored = state.db().list_events(&session_id, after)?;
-    let watermark = state
-        .db()
-        .list_events(&session_id, 0)?
-        .last()
-        .map(|(seq, _)| *seq);
+    let watermark = Some(state.db().last_event_seq(&session_id)?).filter(|seq| *seq > 0);
 
     let marker = match watermark {
         Some(seq) => json!({

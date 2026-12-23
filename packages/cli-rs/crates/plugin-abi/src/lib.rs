@@ -2816,6 +2816,10 @@ pub trait Read {
     fn plugins(&self) -> Vec<PluginEntry> {
         Vec::new()
     }
+    /// Whether plugin `id` is active, without building the full plugin list (hot `prompt.footer` path).
+    fn plugin_active(&self, id: &str) -> bool {
+        self.plugins().iter().any(|plugin| plugin.id == id && plugin.status == PluginStatus::Active)
+    }
     /// The user's setting `name`, one of the host's named settings ([`SETTINGS`]), as the TUI config (`tui.json`)
     /// holds it; `None` when it holds none, and for a name the host does not name. The host also answers
     /// `session.footer_cost` with whether the user's setting shows the session's cost in the prompt footer. For the

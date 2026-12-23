@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS sessions_parent_idx ON sessions(parent_id);
 CREATE INDEX IF NOT EXISTS sessions_updated_idx ON sessions(updated);
+CREATE INDEX IF NOT EXISTS sessions_directory_updated_idx ON sessions(directory, updated DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_project_updated_idx ON sessions(project_id, updated DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_archived_updated_idx ON sessions(archived, updated DESC, id DESC);
+CREATE INDEX IF NOT EXISTS sessions_parent_updated_idx ON sessions(parent_id, archived, updated DESC, id DESC);
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -51,7 +55,7 @@ CREATE TABLE IF NOT EXISTS session_events (
   data TEXT NOT NULL,
   UNIQUE(session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS session_events_session_seq_idx ON session_events(session_id, seq);
+DROP INDEX IF EXISTS session_events_session_seq_idx;
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -90,8 +94,14 @@ impl Store {
         let conn =
             Connection::open(path).with_context(|| format!("open database {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // WAL with NORMAL durability avoids an fsync per commit while remaining crash-safe for the database.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(Duration::from_millis(5000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "cache_size", -65536)?;
+        conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
         Self::init(conn)
     }
 
@@ -159,13 +169,27 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_session(&self, id: &str) -> Result<Option<Value>> {
+    /// Updates only `time.updated` in place (no full session read/parse/rewrite).
+    pub fn touch_session(&self, id: &str, now: f64) -> Result<()> {
         let conn = self.lock();
-        let data: Option<String> = conn
-            .query_row("SELECT data FROM sessions WHERE id = ?1", [id], |row| {
+        conn.execute(
+            "UPDATE sessions
+                SET updated = ?1,
+                    data = json_set(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.time.updated', ?1)
+              WHERE id = ?2",
+            rusqlite::params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<Value>> {
+        let data: Option<String> = {
+            let conn = self.lock();
+            conn.query_row("SELECT data FROM sessions WHERE id = ?1", [id], |row| {
                 row.get(0)
             })
-            .optional()?;
+            .optional()?
+        };
         match data {
             Some(text) => Ok(Some(parse_json(&text)?)),
             None => Ok(None),
@@ -234,11 +258,12 @@ impl Store {
             args.push(rusqlite::types::Value::Integer(limit as i64));
         }
 
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows: Vec<String> = stmt
-            .query_map(params_from_iter(args), |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let rows: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(&sql)?;
+            stmt.query_map(params_from_iter(args), |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
         rows.iter().map(|text| parse_json(text)).collect()
     }
 
@@ -309,12 +334,14 @@ impl Store {
     }
 
     pub fn list_messages(&self, session_id: &str) -> Result<Vec<Value>> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare("SELECT data FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC")?;
-        let rows: Vec<String> = stmt
-            .query_map([session_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let rows: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT data FROM messages WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
+            )?;
+            stmt.query_map([session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
         rows.iter().map(|text| parse_json(text)).collect()
     }
 
@@ -343,12 +370,13 @@ impl Store {
     }
 
     pub fn list_inbox(&self, session_id: &str) -> Result<Vec<Value>> {
-        let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT data FROM inbox WHERE session_id = ?1 ORDER BY seq ASC, id ASC")?;
-        let rows: Vec<String> = stmt
-            .query_map([session_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let rows: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn
+                .prepare("SELECT data FROM inbox WHERE session_id = ?1 ORDER BY seq ASC, id ASC")?;
+            stmt.query_map([session_id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
         rows.iter().map(|text| parse_json(text)).collect()
     }
 
@@ -362,6 +390,61 @@ impl Store {
     }
 
     // ---- durable session events -----------------------------------------
+
+    /// Appends a durable event whose sequence is allocated inside the same transaction, returning the finished
+    /// event so callers publish exactly what was stored. Avoids scanning/parsing the whole event log per event.
+    pub fn append_durable_event(
+        &self,
+        session_id: &str,
+        event_type: &str,
+        data: Value,
+        version: i64,
+    ) -> Result<Value> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let seq = next_seq(&tx, "session_events", session_id)?;
+        let directory: Option<String> = tx
+            .query_row(
+                "SELECT directory FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let location = directory
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| serde_json::json!({ "directory": dir }));
+        let durable =
+            serde_json::json!({ "aggregateID": session_id, "seq": seq, "version": version });
+        let event = crate::events::EventBus::make_event(event_type, data, location, Some(durable));
+        let created = item_time(&event);
+        let text = serde_json::to_string(&event)?;
+        tx.execute(
+            "INSERT INTO session_events (session_id, seq, created, data) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![session_id, seq, created, text],
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    pub fn last_event_seq(&self, session_id: &str) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn session_directory(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT directory FROM sessions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
 
     pub fn append_event(&self, session_id: &str, event: &Value) -> Result<i64> {
         let created = item_time(event);
@@ -379,15 +462,16 @@ impl Store {
     }
 
     pub fn list_events(&self, session_id: &str, after: i64) -> Result<Vec<(i64, Value)>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT seq, data FROM session_events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
-        )?;
-        let rows: Vec<(i64, String)> = stmt
-            .query_map(rusqlite::params![session_id, after], |row| {
+        let rows: Vec<(i64, String)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT seq, data FROM session_events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+            )?;
+            stmt.query_map(rusqlite::params![session_id, after], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
-            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?
+        };
         rows.into_iter()
             .map(|(seq, text)| Ok((seq, parse_json(&text)?)))
             .collect()
@@ -396,12 +480,13 @@ impl Store {
     // ---- key/value -------------------------------------------------------
 
     pub fn kv_get(&self, key: &str) -> Result<Option<Value>> {
-        let conn = self.lock();
-        let value: Option<String> = conn
-            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
+        let value: Option<String> = {
+            let conn = self.lock();
+            conn.query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| {
                 row.get(0)
             })
-            .optional()?;
+            .optional()?
+        };
         match value {
             Some(text) => Ok(Some(parse_json(&text)?)),
             None => Ok(None),

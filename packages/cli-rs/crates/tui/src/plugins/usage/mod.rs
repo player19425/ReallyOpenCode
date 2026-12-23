@@ -16,8 +16,7 @@ pub mod view;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opencode_api::generated::{
@@ -25,19 +24,17 @@ use opencode_api::generated::{
 };
 use opencode_plugin::abi::interact::{Anchor, Button, Event, Handled, Overlay, PointerKind};
 use opencode_plugin::abi::v2::{Node, Place, Surface, View};
-use opencode_plugin::abi::{self, Action, Click, Command, Placement, Route, Span, Toast, Variant};
+use opencode_plugin::abi::{self, Action, Command, Placement, Route, Toast, Variant};
 use opencode_plugin::slot;
-use opencode_local::paths::Paths;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use self::config_io::{ConfigPaths, ConfigSource};
 use self::folds::Folds;
 use self::model::{
-    active_reported_tokens, assistant_messages, bound_active_context, build_subagent_rows,
-    cache_ttl_state_for_messages, compute_avg_token_speed, compute_usage, context_used_tokens,
-    empty_session_snapshot, has_reported_usage, prompt_token_total, snapshot_from_session,
-    AgentOutcome, CacheTtlState, ComputedUsage, PluginConfig, SessionSnapshot, StreamingNow,
-    StreamingPhase, SubAgentSummary, UsageInput,
+    AgentOutcome, CacheTtlState, ComputedUsage, PluginConfig, SessionSnapshot, StreamingNow, StreamingPhase,
+    SubAgentSummary, UsageInput, active_reported_tokens, assistant_messages, bound_active_context, build_subagent_rows,
+    compute_avg_token_speed, compute_usage, context_used_tokens, empty_session_snapshot, has_reported_usage,
+    prompt_token_total, snapshot_from_session,
 };
 use super::{hidden, kept};
 
@@ -53,10 +50,7 @@ const MENU: &str = "usage.menu";
 const MENU_WIDTH: u16 = 17;
 
 fn now_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as f64)
-        .unwrap_or(0.0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as f64).unwrap_or(0.0)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,11 +126,89 @@ enum OverlayState {
         provider_id: String,
         variant: Option<String>,
         width: u16,
-        height: u16,
     },
     Menu {
         session_id: String,
     },
+}
+
+struct TickerState {
+    deadline: Option<Instant>,
+    stop: bool,
+}
+
+/// Deadline-driven waker: only wakes the host for an open cache-TTL second or a deferred throttled
+/// update, and parks indefinitely otherwise (no 4 Hz idle wakeups).
+#[derive(Clone)]
+struct Ticker {
+    inner: Arc<(Mutex<TickerState>, Condvar)>,
+}
+
+impl Ticker {
+    fn new(waker: abi::Waker) -> Self {
+        let inner = Arc::new((Mutex::new(TickerState { deadline: None, stop: false }), Condvar::new()));
+        let thread_inner = inner.clone();
+        let _ = std::thread::Builder::new().name("usage-ticker".into()).spawn(move || {
+            let (lock, cv) = &*thread_inner;
+            let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+            loop {
+                if state.stop {
+                    break;
+                }
+                match state.deadline {
+                    None => {
+                        state = cv.wait(state).unwrap_or_else(|error| error.into_inner());
+                    }
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            state.deadline = None;
+                            drop(state);
+                            waker.wake();
+                            state = lock.lock().unwrap_or_else(|error| error.into_inner());
+                        } else {
+                            let (guard, _) =
+                                cv.wait_timeout(state, deadline - now).unwrap_or_else(|error| error.into_inner());
+                            state = guard;
+                        }
+                    }
+                }
+            }
+        });
+        Self { inner }
+    }
+
+    fn schedule(&self, deadline: Option<Instant>) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let changed = match (state.deadline, deadline) {
+            (None, None) => false,
+            (Some(current), Some(next)) if next < current => {
+                state.deadline = Some(next);
+                true
+            }
+            (Some(_), None) => {
+                state.deadline = None;
+                true
+            }
+            (None, Some(next)) => {
+                state.deadline = Some(next);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            cv.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
+        state.stop = true;
+        state.deadline = None;
+        cv.notify_all();
+    }
 }
 
 struct Shared {
@@ -144,7 +216,6 @@ struct Shared {
     paths: Option<ConfigPaths>,
     config_stamp: String,
     external_config: bool,
-    inline_options: Option<Value>,
     live: Live,
     agents_name: HashMap<String, String>,
     agents_system: HashMap<String, String>,
@@ -155,16 +226,25 @@ struct Shared {
     overlay: OverlayState,
     dirty: bool,
     last_compute: Option<Instant>,
+    last_stamp_check: Option<Instant>,
     ttl_active: bool,
     subs: HashMap<String, SubAgentSummary>,
-    /// Last computed usage, reused for cache-TTL ticks without rescanning the transcript or subagents.
+    /// Last computed usage, reused for cache-TTL ticks and size/local-only redraws.
     cached_usage: Option<ComputedUsage>,
     /// Last cache-active assistant's `(completed ms, provider, model)` for the one-second TTL refresh.
     ttl_anchor: Option<(f64, String, String)>,
     /// Cached descendant summaries; root streaming deltas do not invalidate them.
     sub_agents_cache: Vec<SubAgentSummary>,
     sub_agents_root: String,
+    /// Descendant session ids of the cached subagent list, to ignore unrelated tabs' events.
+    sub_ids: HashSet<String>,
+    /// Per-child derived metrics, reused unless that child's transcript changed.
+    child_cache: HashMap<String, SubAgentSummary>,
+    dirty_children: HashSet<String>,
+    children_all_dirty: bool,
     subs_dirty: bool,
+    last_folds: Folds,
+    ticker: Option<Ticker>,
     pending_toast: Option<String>,
 }
 
@@ -174,7 +254,10 @@ impl Shared {
     }
 }
 
-fn load_config(options: Option<&Value>, paths: Option<ConfigPaths>) -> (PluginConfig, Option<ConfigPaths>, String, bool, Option<Value>, Option<String>) {
+fn load_config(
+    options: Option<&Value>,
+    paths: Option<ConfigPaths>,
+) -> (PluginConfig, Option<ConfigPaths>, String, bool, Option<Value>, Option<String>) {
     let loaded = config_io::load_startup(options, paths);
     let inline = match &loaded.source {
         Some(ConfigSource::Inline(value)) => Some(value.clone()),
@@ -194,7 +277,10 @@ fn load_config(options: Option<&Value>, paths: Option<ConfigPaths>) -> (PluginCo
                 Some("Config could not be parsed; fix it to apply your changes.".to_owned()),
             ),
         },
-        None => (model::normalize_plugin_config(&Value::Null), loaded.error.map(|_| "Config could not be parsed; fix it to apply your changes.".to_owned())),
+        None => (
+            model::normalize_plugin_config(&Value::Null),
+            loaded.error.map(|_| "Config could not be parsed; fix it to apply your changes.".to_owned()),
+        ),
     };
     (config, loaded.paths, stamp, external, inline, error)
 }
@@ -212,19 +298,18 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
 
     let paths = config_io::config_paths();
     let options_value = setup.options().and_then(|text| serde_json::from_str::<Value>(text).ok());
-    let (config, config_paths, stamp, external, inline_options, error) =
-        load_config(options_value.as_ref(), paths);
+    let (config, config_paths, stamp, external, _inline_options, error) = load_config(options_value.as_ref(), paths);
     let placement = match config.display.sidebar_position {
         model::SidebarPosition::Top => Placement::prepend(slot::SIDEBAR_CONTENT),
         model::SidebarPosition::Bottom => Placement::append(slot::SIDEBAR_CONTENT),
     };
 
+    let ticker = setup.waker().map(Ticker::new);
     let shared = Rc::new(RefCell::new(Shared {
         config,
         paths: config_paths,
         config_stamp: stamp,
         external_config: external,
-        inline_options,
         live: Live::default(),
         agents_name: HashMap::new(),
         agents_system: HashMap::new(),
@@ -235,13 +320,20 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         overlay: OverlayState::None,
         dirty: false,
         last_compute: None,
+        last_stamp_check: None,
         ttl_active: false,
         subs: HashMap::new(),
         cached_usage: None,
         ttl_anchor: None,
         sub_agents_cache: Vec::new(),
         sub_agents_root: String::new(),
+        sub_ids: HashSet::new(),
+        child_cache: HashMap::new(),
+        dirty_children: HashSet::new(),
+        children_all_dirty: true,
         subs_dirty: true,
+        last_folds: Folds::default(),
+        ticker: ticker.clone(),
         pending_toast: error,
     }));
 
@@ -285,7 +377,11 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.command(Command::new("usage.menu.open"), {
         let shared = shared.clone();
         move |host, _| {
-            if let OverlayState::Menu { session_id } = shared.borrow().overlay.clone() {
+            let menu = match shared.borrow().overlay.clone() {
+                OverlayState::Menu { session_id } => Some(session_id),
+                _ => None,
+            };
+            if let Some(session_id) = menu {
                 host.close_overlay(MENU);
                 shared.borrow_mut().overlay = OverlayState::None;
                 host.navigate(Route::Session { id: session_id });
@@ -295,7 +391,11 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.command(Command::new("usage.menu.copy"), {
         let shared = shared.clone();
         move |host, _| {
-            if let OverlayState::Menu { session_id } = shared.borrow().overlay.clone() {
+            let menu = match shared.borrow().overlay.clone() {
+                OverlayState::Menu { session_id } => Some(session_id),
+                _ => None,
+            };
+            if let Some(session_id) = menu {
                 host.close_overlay(MENU);
                 shared.borrow_mut().overlay = OverlayState::None;
                 host.copy(&session_id, Some(Action::command("usage.copied")));
@@ -303,17 +403,9 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         }
     });
 
-    // Tick the host for cache-TTL seconds and deferred throttled renders.
-    if let Some(waker) = setup.waker() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
-        let _ = std::thread::Builder::new().name("usage-ticker".into()).spawn(move || {
-            while !stop_thread.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                waker.wake();
-            }
-        });
-        setup.on_dispose(move |_| stop.store(true, Ordering::Relaxed));
+    // Wake the host only when a cache-TTL second or deferred throttled update is due.
+    if let Some(ticker) = ticker {
+        setup.on_dispose(move |_| ticker.stop());
     }
 
     // Toast pending configuration errors and backfill agent prompts for the System context bucket.
@@ -408,10 +500,20 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             for event in events {
                 match event {
                     V2Event::SessionTextDelta(event) => {
-                        changed |= live_delta(&mut state, event.created, &event.data.session_id.0, event.data.delta.encode_utf16().count());
+                        changed |= live_delta(
+                            &mut state,
+                            event.created,
+                            &event.data.session_id.0,
+                            event.data.delta.encode_utf16().count(),
+                        );
                     }
                     V2Event::SessionReasoningDelta(event) => {
-                        changed |= live_delta(&mut state, event.created, &event.data.session_id.0, event.data.delta.encode_utf16().count());
+                        changed |= live_delta(
+                            &mut state,
+                            event.created,
+                            &event.data.session_id.0,
+                            event.data.delta.encode_utf16().count(),
+                        );
                     }
                     _ => {}
                 }
@@ -448,7 +550,8 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         move |host, event| {
             if let Event::Closed { surface } = event {
                 if surface == TOOLTIP {
-                    if matches!(shared.borrow().overlay, OverlayState::Tooltip { .. }) {
+                    let is_tooltip = matches!(shared.borrow().overlay, OverlayState::Tooltip { .. });
+                    if is_tooltip {
                         shared.borrow_mut().overlay = OverlayState::None;
                     }
                 }
@@ -492,7 +595,8 @@ fn live_delta(state: &mut Shared, created: f64, session_id: &str, characters: us
         return false;
     }
     live.last_stream_publish = created;
-    live.streaming = StreamingNow::new(if speed > 0.0 { StreamingPhase::Active } else { StreamingPhase::Warmup }, speed);
+    live.streaming =
+        StreamingNow::new(if speed > 0.0 { StreamingPhase::Active } else { StreamingPhase::Warmup }, speed);
     true
 }
 
@@ -549,7 +653,13 @@ fn handle_event(shared: &Rc<RefCell<Shared>>, host: &dyn abi::Host, event: &V2Ev
                 state.live.reset_streaming(StreamingPhase::Idle);
                 let id = event.data.assistant_message_id.0.clone();
                 if state.live.seen_steps.insert(id) {
-                    accumulate_step(&mut state, host, &event.data.session_id.0, event.data.cost, Some(&event.data.tokens));
+                    accumulate_step(
+                        &mut state,
+                        host,
+                        &event.data.session_id.0,
+                        event.data.cost,
+                        Some(&event.data.tokens),
+                    );
                 }
                 state.dirty = true;
             }
@@ -570,9 +680,15 @@ fn handle_event(shared: &Rc<RefCell<Shared>>, host: &dyn abi::Host, event: &V2Ev
                 state.dirty = true;
             }
         }
-        V2Event::SessionTextStarted(event) => first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0),
-        V2Event::SessionReasoningStarted(event) => first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0),
-        V2Event::SessionToolInputStarted(event) => first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0),
+        V2Event::SessionTextStarted(event) => {
+            first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0)
+        }
+        V2Event::SessionReasoningStarted(event) => {
+            first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0)
+        }
+        V2Event::SessionToolInputStarted(event) => {
+            first_output(&mut state, event.created, &event.data.session_id.0, &event.data.assistant_message_id.0)
+        }
         V2Event::SessionSkillActivated(event) => {
             if matches(&event.data.session_id.0) {
                 let message = SessionMessageSkill {
@@ -616,7 +732,13 @@ fn first_output(state: &mut Shared, created: f64, session_id: &str, message_id: 
     state.dirty = true;
 }
 
-fn accumulate_step(state: &mut Shared, host: &dyn abi::Host, session_id: &str, cost: f64, tokens: Option<&TokenUsageInfo>) {
+fn accumulate_step(
+    state: &mut Shared,
+    host: &dyn abi::Host,
+    session_id: &str,
+    cost: f64,
+    tokens: Option<&TokenUsageInfo>,
+) {
     if state.live.steps.retired {
         return;
     }
@@ -673,7 +795,8 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
                     drop(state);
                     shared.borrow_mut().overlay = OverlayState::Menu { session_id: id };
                     let popup = shared.borrow().config.display.agent_popup_style;
-                    let border = matches!(popup, model::AgentPopupStyle::Border | model::AgentPopupStyle::ContrastBorder);
+                    let border =
+                        matches!(popup, model::AgentPopupStyle::Border | model::AgentPopupStyle::ContrastBorder);
                     host.overlay(Overlay {
                         surface: MENU.to_owned(),
                         anchor: Anchor::Point { x: pointer.screen_x, y: pointer.screen_y.saturating_add(1) },
@@ -705,7 +828,15 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
                 let kind = if suffix == "id" { view::TooltipKind::Id } else { view::TooltipKind::Title };
                 let title = model::child_title(child);
                 let agent = model::sub_agent_name(child);
-                let (width, height) = tooltip_size(kind.clone(), &title, &agent, &child.id, &child.model, &child.variant, state.config.display.agent_popup_style);
+                let (width, height) = tooltip_size(
+                    kind.clone(),
+                    &title,
+                    &agent,
+                    &child.id,
+                    &child.model,
+                    &child.variant,
+                    state.config.display.agent_popup_style,
+                );
                 let data = OverlayState::Tooltip {
                     kind,
                     title,
@@ -715,7 +846,6 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
                     provider_id: child.provider_id.clone(),
                     variant: child.variant.clone(),
                     width,
-                    height,
                 };
                 let popup = state.config.display.agent_popup_style;
                 drop(state);
@@ -727,15 +857,21 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
                     height,
                 });
                 let _ = popup;
-            } else if let OverlayState::Tooltip { session_id, kind, .. } = shared.borrow().overlay.clone() {
-                let same = session_id == id
-                    && matches!(
-                        (&kind, suffix),
-                        (view::TooltipKind::Id, "id") | (view::TooltipKind::Title, "title" | "model")
-                    );
-                if same {
-                    shared.borrow_mut().overlay = OverlayState::None;
-                    host.close_overlay(TOOLTIP);
+            } else {
+                let tooltip = match shared.borrow().overlay.clone() {
+                    OverlayState::Tooltip { session_id, kind, .. } => Some((session_id, kind)),
+                    _ => None,
+                };
+                if let Some((session_id, kind)) = tooltip {
+                    let same = session_id == id
+                        && matches!(
+                            (&kind, suffix),
+                            (view::TooltipKind::Id, "id") | (view::TooltipKind::Title, "title" | "model")
+                        );
+                    if same {
+                        shared.borrow_mut().overlay = OverlayState::None;
+                        host.close_overlay(TOOLTIP);
+                    }
                 }
             }
             if let Some(waker) = waker {
@@ -761,14 +897,22 @@ fn handle_menu_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<Sh
     match event {
         Event::Pointer(pointer) if pointer.kind == PointerKind::Up && pointer.button == Some(Button::Left) => {
             if pointer.node == "usage.menu.open" {
-                if let OverlayState::Menu { session_id } = shared.borrow().overlay.clone() {
+                let menu = match shared.borrow().overlay.clone() {
+                    OverlayState::Menu { session_id } => Some(session_id),
+                    _ => None,
+                };
+                if let Some(session_id) = menu {
                     host.close_overlay(MENU);
                     shared.borrow_mut().overlay = OverlayState::None;
                     host.navigate(Route::Session { id: session_id });
                 }
                 Handled::Consume
             } else if pointer.node == "usage.menu.copy" {
-                if let OverlayState::Menu { session_id } = shared.borrow().overlay.clone() {
+                let menu = match shared.borrow().overlay.clone() {
+                    OverlayState::Menu { session_id } => Some(session_id),
+                    _ => None,
+                };
+                if let Some(session_id) = menu {
                     host.close_overlay(MENU);
                     shared.borrow_mut().overlay = OverlayState::None;
                     host.copy(&session_id, Some(Action::command("usage.copied")));
@@ -779,7 +923,8 @@ fn handle_menu_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<Sh
             }
         }
         Event::Closed { surface } if surface == MENU => {
-            if matches!(shared.borrow().overlay, OverlayState::Menu { .. }) {
+            let is_menu = matches!(shared.borrow().overlay, OverlayState::Menu { .. });
+            if is_menu {
                 shared.borrow_mut().overlay = OverlayState::None;
             }
             Handled::Pass
@@ -807,7 +952,8 @@ fn tooltip_size(
         ],
     };
     let border = matches!(style, model::AgentPopupStyle::Border | model::AgentPopupStyle::ContrastBorder);
-    let width = lines.iter().map(|line| model::visual_width(line)).max().unwrap_or(10).max(10) + if border { 2 } else { 2 };
+    let width =
+        lines.iter().map(|line| model::visual_width(line)).max().unwrap_or(10).max(10) + if border { 2 } else { 2 };
     let height = lines.len() as i32 + if border { 2 } else { 0 };
     (width.clamp(10, 80) as u16, height.clamp(2, 12) as u16)
 }
@@ -816,13 +962,13 @@ fn reload_external_config_if_changed(state: &mut Shared) -> bool {
     if !state.external_config {
         return false;
     }
-    let Some(paths) = state.paths.clone() else { return false };
-    let stamp = config_io::stamp(&paths);
+    let Some(paths) = state.paths.as_ref() else { return false };
+    let stamp = config_io::stamp(paths);
     if stamp == state.config_stamp {
         return false;
     }
     state.config_stamp = stamp;
-    let loaded = config_io::load_startup(None, Some(paths.clone()));
+    let loaded = config_io::load_external(paths);
     let mut changed = false;
     match loaded.source {
         Some(ConfigSource::File { text, .. }) => match model::parse_plugin_config(&text) {
@@ -849,13 +995,17 @@ fn reload_external_config_if_changed(state: &mut Shared) -> bool {
 }
 
 fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
-    let Some(session) = cx.input.slot.as_ref().and_then(|slot| slot.session_id.clone()).filter(|id| !id.is_empty()) else {
+    let Some(session) = cx.input.slot.as_ref().and_then(|slot| slot.session_id.clone()).filter(|id| !id.is_empty())
+    else {
         return hidden(ROOT);
     };
     let changed = &cx.input.changed;
     let now_instant = Instant::now();
+    let mut cached_render = false;
     let mut ttl_only = false;
-    let mut need_subs;
+    let mut keep_agents_cached = true;
+    let mut force_compute = false;
+    let need_subs;
     {
         let mut state = shared.borrow_mut();
         let switched = state.live.session_id != session;
@@ -865,48 +1015,103 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             state.last_compute = None;
             state.cached_usage = None;
             state.subs_dirty = true;
+            state.children_all_dirty = true;
+            state.child_cache.clear();
+            state.dirty_children.clear();
         }
-        let config_changed = changed.woken && reload_external_config_if_changed(&mut state);
+        let config_changed = if changed.woken {
+            let due = state
+                .last_stamp_check
+                .map(|at| now_instant.duration_since(at) >= Duration::from_millis(750))
+                .unwrap_or(true);
+            if due {
+                state.last_stamp_check = Some(now_instant);
+                reload_external_config_if_changed(&mut state)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if config_changed {
             state.dirty = true;
             state.subs_dirty = true;
+            state.children_all_dirty = true;
         }
-        if changed.all || changed.local || changed.size {
+        if changed.all {
             state.dirty = true;
-        }
-        if changed.local || changed.size {
             state.subs_dirty = true;
+            state.children_all_dirty = true;
         }
-        if !changed.locations.is_empty()
-            || changed.sessions.iter().any(|id| id != &session)
-            || changed.messages.iter().any(|(id, _)| id != &session)
-            || changed.lists.iter().any(|id| id != &session)
+        if changed.local {
+            // Fold toggles are a local storage change; when the fold set actually changed, cached fold-dependent
+            // rows (tools/skills/agents) are stale, so recompute immediately instead of redrawing the cache.
+            let folds_now = Folds::from_storage(cx.read.storage_get(folds::STORAGE_KEY).as_ref());
+            if folds_now != state.last_folds {
+                state.last_folds = folds_now;
+                state.dirty = true;
+                force_compute = true;
+            }
+        }
+        // Only invalidate descendants when a changed session/message belongs to this family, not for activity in
+        // unrelated tabs. `changed.size`/`changed.local` alone redraw from the cached computation.
+        let mut family_changed = switched || config_changed || state.sub_agents_root != session;
+        if family_changed {
+            state.children_all_dirty = true;
+        }
+        if !changed.locations.is_empty() || (!state.sub_ids.is_empty() && changed.lists.iter().any(|id| id != &session))
         {
+            state.children_all_dirty = true;
+            family_changed = true;
+        }
+        for id in changed.sessions.iter() {
+            if id != &session && state.sub_ids.contains(id) {
+                state.dirty_children.insert(id.clone());
+                family_changed = true;
+            }
+        }
+        for (id, _) in changed.messages.iter() {
+            if id != &session && state.sub_ids.contains(id) {
+                state.dirty_children.insert(id.clone());
+                family_changed = true;
+            }
+        }
+        if family_changed {
             state.subs_dirty = true;
         }
         need_subs = state.subs_dirty || switched || config_changed || state.sub_agents_root != session;
+        if need_subs {
+            state.dirty = true;
+        }
         let throttle = state.config.display.update_throttle_ms.max(0.0) as u64;
-        let elapsed = state.last_compute.map(|at| now_instant.duration_since(at).as_millis() as u64).unwrap_or(u64::MAX);
+        let elapsed =
+            state.last_compute.map(|at| now_instant.duration_since(at).as_millis() as u64).unwrap_or(u64::MAX);
         if !state.dirty && !switched && !config_changed {
-            // Only an open cache-TTL second can refresh without a data change; reuse the cached computation and
-            // skip rescanning transcript and subagents.
-            if state.ttl_active && elapsed >= 1000 && state.cached_usage.is_some() {
+            if state.ttl_active && elapsed >= 1000 && state.cached_usage.is_some() && !changed.local && !changed.size {
                 ttl_only = true;
                 state.last_compute = Some(now_instant);
+            } else if (changed.size || changed.local) && state.cached_usage.is_some() && !need_subs {
+                cached_render = true;
+                keep_agents_cached = !changed.size;
             } else {
+                let deadline = if state.ttl_active && state.cached_usage.is_some() {
+                    state.last_compute.map(|at| at + Duration::from_secs(1))
+                } else {
+                    None
+                };
+                if let Some(ticker) = &state.ticker {
+                    ticker.schedule(deadline);
+                }
                 return kept(ROOT);
             }
         }
-        if !ttl_only {
-            if state.dirty
-                && elapsed < throttle
-                && !changed.all
-                && !changed.local
-                && !changed.size
-                && !switched
-                && throttle > 0
-            {
+        if !ttl_only && !cached_render {
+            if state.dirty && elapsed < throttle && !changed.all && !switched && !force_compute && throttle > 0 {
                 // Defer heavy recompute; the ticker wakes us when the window passes.
+                let deadline = state.last_compute.map(|at| at + Duration::from_millis(throttle));
+                if let Some(ticker) = &state.ticker {
+                    ticker.schedule(deadline);
+                }
                 return kept(ROOT);
             }
             state.dirty = false;
@@ -914,16 +1119,19 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
         }
     }
 
-    if ttl_only {
+    if ttl_only || cached_render {
         let (usage, folds, config, cache_ttl) = {
             let mut state = shared.borrow_mut();
             let usage = state.cached_usage.take();
             let folds = Folds::from_storage(cx.read.storage_get(folds::STORAGE_KEY).as_ref());
             let config = state.config();
-            let cache_ttl = state.ttl_anchor.as_ref().map(|(completed, provider, model)| {
+            let cache_ttl = state.ttl_anchor.as_ref().and_then(|(completed, provider, model)| {
+                if !(config.cache_ttl.enabled && folds.panel && config.display.sections.cache) {
+                    return None;
+                }
                 let elapsed = now_ms() - completed;
                 let ttl_ms = model::get_ttl(provider, model, &config.cache_ttl);
-                CacheTtlState { elapsed_ms: elapsed, ttl_ms, status: model::ttl_status(elapsed, ttl_ms) }
+                Some(CacheTtlState { elapsed_ms: elapsed, ttl_ms, status: model::ttl_status(elapsed, ttl_ms) })
             });
             (usage, folds, config, cache_ttl)
         };
@@ -935,11 +1143,20 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             cache_ttl: cache_ttl.as_ref(),
             width,
             session_id: &session,
-            ttl_only: true,
-            keep_agents: true,
+            ttl_only,
+            keep_agents: ttl_only || keep_agents_cached,
         });
+        let next = if cache_ttl.is_some() { Some(now_instant + Duration::from_secs(1)) } else { None };
+        {
+            let mut state = shared.borrow_mut();
+            state.cached_usage = Some(usage);
+            state.ttl_active = cache_ttl.is_some();
+            state.last_folds = folds;
+            if let Some(ticker) = &state.ticker {
+                ticker.schedule(next);
+            }
+        }
         let _ = config;
-        shared.borrow_mut().cached_usage = Some(usage);
         return node.with_id(ROOT);
     }
 
@@ -966,17 +1183,21 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
     // them, which keeps a streaming parent with hundreds of subagents cheap.
     let cached_subs = {
         let state = shared.borrow();
-        if !need_subs && state.sub_agents_root == session {
-            Some(state.sub_agents_cache.clone())
-        } else {
-            None
-        }
+        if !need_subs && state.sub_agents_root == session { Some(state.sub_agents_cache.clone()) } else { None }
     };
     let mut subs_rebuilt = false;
     let sub_agents: Vec<SubAgentSummary> = if let Some(cached) = cached_subs {
         cached
     } else {
         subs_rebuilt = true;
+        let (mut old_cache, all_dirty, dirty_children) = {
+            let mut state = shared.borrow_mut();
+            (
+                std::mem::take(&mut state.child_cache),
+                state.children_all_dirty,
+                std::mem::take(&mut state.dirty_children),
+            )
+        };
         let mut rows_sessions: Vec<SessionInfo> = Vec::new();
         let mut statuses: HashMap<String, abi::SessionStatus> = HashMap::new();
         let family = cx.read.family(&session);
@@ -998,10 +1219,41 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
         }
         let tree_rows = build_subagent_rows(&rows_sessions, config.display.subagent_max_depth);
         let mut built: Vec<SubAgentSummary> = Vec::with_capacity(tree_rows.len());
+        let mut new_cache: HashMap<String, SubAgentSummary> = HashMap::with_capacity(tree_rows.len());
         {
             let state = shared.borrow();
             for row in tree_rows {
                 let child = &row.session;
+                let id = child.id.0.clone();
+                let snapshot = snapshot_from_session(child);
+                let running = statuses.get(&id).is_some_and(|status| *status == abi::SessionStatus::Running);
+                let agent_id = child.agent.as_ref().map(|agent| agent.0.clone());
+                let agent_name = agent_id.as_ref().and_then(|agent| state.agents_name.get(agent).cloned());
+                // Reuse the previous transcript-derived metrics unless this child's transcript changed. Session
+                // metadata (title, status, cost, tokens, model) is refreshed cheaply from the snapshot.
+                if let Some(mut cached) = (!all_dirty).then(|| old_cache.remove(&id)).flatten() {
+                    if !dirty_children.contains(&id) {
+                        cached.name_prefix = row.name_prefix;
+                        cached.detail_prefix = row.detail_prefix;
+                        cached.parent_id = child.parent_id.as_ref().map(|parent| parent.0.clone());
+                        cached.title = child.title.clone();
+                        cached.agent_id = agent_id;
+                        cached.agent_name = agent_name;
+                        cached.model = snapshot.model;
+                        cached.provider_id = snapshot.provider_id;
+                        cached.variant = snapshot.variant;
+                        cached.running = running;
+                        cached.cost = snapshot.cost;
+                        cached.input = snapshot.input;
+                        cached.output = snapshot.output;
+                        cached.reasoning = snapshot.reasoning;
+                        cached.cache_read = snapshot.cache_read;
+                        cached.cache_write = snapshot.cache_write;
+                        new_cache.insert(id, cached.clone());
+                        built.push(cached);
+                        continue;
+                    }
+                }
                 let mut context_used = 0.0;
                 let mut prompt_tokens = 0.0;
                 let mut speed = 0.0;
@@ -1020,16 +1272,12 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
                         _ => None,
                     });
                 });
-                let snapshot = snapshot_from_session(child);
                 let outcome =
                     live_outcome.or_else(|| child.outcome.as_ref().and_then(AgentOutcome::from_session_outcome));
-                let running = statuses.get(&child.id.0).is_some_and(|status| *status == abi::SessionStatus::Running);
-                let agent_id = child.agent.as_ref().map(|agent| agent.0.clone());
-                let agent_name = agent_id.as_ref().and_then(|id| state.agents_name.get(id).cloned());
-                built.push(SubAgentSummary {
+                let summary = SubAgentSummary {
                     name_prefix: row.name_prefix,
                     detail_prefix: row.detail_prefix,
-                    id: child.id.0.clone(),
+                    id: id.clone(),
                     parent_id: child.parent_id.as_ref().map(|parent| parent.0.clone()),
                     title: child.title.clone(),
                     agent_id,
@@ -1048,8 +1296,15 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
                     speed: Some(speed),
                     context_used: Some(context_used),
                     prompt_tokens: Some(prompt_tokens),
-                });
+                };
+                new_cache.insert(id, summary.clone());
+                built.push(summary);
             }
+        }
+        {
+            let mut state = shared.borrow_mut();
+            state.child_cache = new_cache;
+            state.children_all_dirty = false;
         }
         built
     };
@@ -1060,10 +1315,14 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
     let mut ttl_anchor: Option<(f64, String, String)> = None;
     let mut context_len = 0usize;
     let live = prior_live;
-    let agents_system = shared.borrow().agents_system.clone();
+    let root_agent = root_info.as_ref().and_then(|info| info.agent.as_ref()).map(|agent| agent.0.clone());
+    let root_system_prompt =
+        root_agent.as_ref().and_then(|agent| shared.borrow().agents_system.get(agent).cloned()).unwrap_or_default();
     cx.read.messages(&session, &mut |messages| {
-        let mut combined: Vec<SessionMessageInfo> = messages.to_vec();
-        if !live.observed_skills.is_empty() {
+        let merged;
+        let source: &[SessionMessageInfo] = if live.observed_skills.is_empty() {
+            messages
+        } else {
             let cached: HashSet<(String, i64)> = messages
                 .iter()
                 .filter_map(|message| match message {
@@ -1071,19 +1330,26 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
                     _ => None,
                 })
                 .collect();
-            let mut observed: Vec<SessionMessageInfo> = live
-                .observed_skills
-                .values()
-                .filter(|message| match message {
-                    SessionMessageInfo::Skill(skill) => !cached.contains(&(skill.skill.0.clone(), skill.time.created as i64)),
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            combined.append(&mut observed);
-            combined.sort_by(|a, b| model::message_created(a).partial_cmp(&model::message_created(b)).unwrap_or(std::cmp::Ordering::Equal));
-        }
-        let active = bound_active_context(&combined, root_info.as_ref());
+            let mut combined: Vec<SessionMessageInfo> = Vec::with_capacity(messages.len() + live.observed_skills.len());
+            combined.extend_from_slice(messages);
+            combined.extend(
+                live.observed_skills
+                    .values()
+                    .filter(|message| match message {
+                        SessionMessageInfo::Skill(skill) => {
+                            !cached.contains(&(skill.skill.0.clone(), skill.time.created as i64))
+                        }
+                        _ => false,
+                    })
+                    .cloned(),
+            );
+            combined.sort_by(|a, b| {
+                model::message_created(a).partial_cmp(&model::message_created(b)).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            merged = combined;
+            &merged
+        };
+        let active = bound_active_context(source, root_info.as_ref());
         context_len = active.len();
         let live_tokens = None;
         let context_used = context_used_tokens(active, live_tokens);
@@ -1115,12 +1381,6 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
                 main.variant = cached.variant.clone();
             }
         }
-        let system_prompt = root_info
-            .as_ref()
-            .and_then(|info| info.agent.as_ref())
-            .and_then(|agent| agents_system.get(&agent.0))
-            .cloned()
-            .unwrap_or_default();
         let retry_count = model::retry_count_from_messages(active, live.retry);
         let input = UsageInput {
             context: active,
@@ -1131,7 +1391,7 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             models,
             first_output_time: &live.first_output_time,
             ttft_ms: &live.ttft_ms,
-            system_prompt_text: &system_prompt,
+            system_prompt_text: &root_system_prompt,
             config: &config,
             panel_open,
             sections: &config.display.sections,
@@ -1149,7 +1409,11 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
                     .map(|completed| (completed, message.model.provider_id.0.clone(), message.model.id.clone()))
             });
             if usage.has_data || !active.is_empty() || usage.streaming_now.phase != StreamingPhase::Idle {
-                cache_ttl = cache_ttl_state_for_messages(active, &config.cache_ttl, now_ms());
+                cache_ttl = ttl_anchor.as_ref().and_then(|(completed, provider, model)| {
+                    let elapsed = now_ms() - completed;
+                    let ttl_ms = model::get_ttl(provider, model, &config.cache_ttl);
+                    Some(CacheTtlState { elapsed_ms: elapsed, ttl_ms, status: model::ttl_status(elapsed, ttl_ms) })
+                });
             }
         }
         computed = Some(usage);
@@ -1158,13 +1422,20 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
 
     {
         let mut state = shared.borrow_mut();
-        state.ttl_active = cache_ttl.is_some() && config.cache_ttl.enabled && panel_open && config.display.sections.cache;
+        state.ttl_active =
+            cache_ttl.is_some() && config.cache_ttl.enabled && panel_open && config.display.sections.cache;
         state.ttl_anchor = ttl_anchor;
+        state.last_folds = folds;
         if subs_rebuilt {
             state.sub_agents_cache = sub_agents.clone();
             state.sub_agents_root = session.clone();
+            state.sub_ids = sub_agents.iter().map(|sub| sub.id.clone()).collect();
             state.subs_dirty = false;
             state.subs = sub_agents.iter().map(|sub| (sub.id.clone(), sub.clone())).collect();
+        }
+        let next = if state.ttl_active { state.last_compute.map(|at| at + Duration::from_secs(1)) } else { None };
+        if let Some(ticker) = &state.ticker {
+            ticker.schedule(next);
         }
         let _ = context_len;
     }
@@ -1189,7 +1460,9 @@ fn root_info_location(info: &SessionInfo) -> abi::LocationRef {
 
 fn render_tooltip(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
     let state = shared.borrow();
-    let OverlayState::Tooltip { kind, title, agent, session_id, model, provider_id, variant, width, .. } = &state.overlay else {
+    let OverlayState::Tooltip { kind, title, agent, session_id, model, provider_id, variant, width, .. } =
+        &state.overlay
+    else {
         return hidden(TOOLTIP);
     };
     let node = view::tooltip(&view::TooltipInput {

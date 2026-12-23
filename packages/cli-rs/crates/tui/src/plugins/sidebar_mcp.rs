@@ -1,5 +1,9 @@
 //! Foldable MCP status list for the session's location.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use opencode_api::generated::{McpServer, McpServerStatus};
 use opencode_plugin::abi::v2::{Node, Place, Surface};
 use opencode_plugin::abi::{self, Click, Command, Layout, Placement, Span, Wrap};
@@ -20,7 +24,8 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.command(Command::new(FOLD), |host, _| {
         host.storage_merge("view", serde_json::Map::from_iter([("open".to_owned(), json!(!unfolded(host)))]));
     });
-    setup.surface(Surface::new("mcp", Place::Slot(Placement::append(slot::SIDEBAR_CONTENT)), |cx| {
+    let last: Rc<RefCell<Option<(String, bool, Option<Arc<[McpServer]>>, bool)>>> = Rc::default();
+    setup.surface(Surface::new("mcp", Place::Slot(Placement::append(slot::SIDEBAR_CONTENT)), move |cx| {
         let Some(session) = cx.input.slot.as_ref().and_then(|slot| slot.session_id.as_deref()) else {
             return hidden(ROOT);
         };
@@ -33,11 +38,30 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             .read
             .session(session)
             .map(|session| abi::LocationRef { directory: session.info.location.directory.0, workspace: None });
-        let list = cx.read.mcp_servers(location.as_ref()).unwrap_or_default();
-        if list.is_empty() {
+        let list = cx.read.mcp_servers(location.as_ref());
+        let open = unfolded(cx.read);
+        let hidden_now = list.as_ref().is_none_or(|list| list.is_empty());
+        {
+            let mut cached = last.borrow_mut();
+            let same = cached.as_ref().is_some_and(|(id, cached_open, cached_list, was_hidden)| {
+                id == session
+                    && *cached_open == open
+                    && *was_hidden == hidden_now
+                    && match (cached_list, &list) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if same {
+                return if hidden_now { hidden(ROOT) } else { kept(ROOT) };
+            }
+            *cached = Some((session.to_owned(), open, list.clone(), hidden_now));
+        }
+        if hidden_now {
             return hidden(ROOT);
         }
-        view(&list, unfolded(cx.read)).with_id(ROOT)
+        view(list.as_deref().unwrap_or(&[]), open).with_id(ROOT)
     }));
     Ok(())
 }

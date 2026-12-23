@@ -506,11 +506,7 @@ pub fn parse_duration(raw: &str) -> Option<f64> {
     }
     // Unitless value: interpreted as seconds.
     let number = parse_number(text)?;
-    if number.is_finite() && number > 0.0 {
-        Some(number.floor() * 1000.0)
-    } else {
-        None
-    }
+    if number.is_finite() && number > 0.0 { Some(number.floor() * 1000.0) } else { None }
 }
 
 fn parse_duration_pattern(text: &str) -> Option<(f64, String)> {
@@ -650,11 +646,34 @@ fn to_fixed(value: f64, decimals: u32) -> String {
         }
         return format!("0.{}", "0".repeat(digits_after));
     }
-    let precision = 800usize.max(digits_after + 30);
-    let exact = format!("{:.*}", precision, magnitude);
-    let (int_part, frac_part) = exact.split_once('.').unwrap_or((exact.as_str(), ""));
-    let mut bytes: Vec<u8> = int_part.bytes().chain(frac_part.bytes()).collect();
-    let keep = int_part.len() + digits_after;
+    // Only `digits_after + 1` fractional digits matter for the half-up decision; a small guard suffix
+    // separates the true binary value from a decimal tie without formatting the 800-digit expansion on
+    // every call. The wide path remains as a fallback for values that land exactly on the boundary.
+    let guard = 6usize;
+    let mut precision = digits_after + guard;
+    let (mut bytes, keep) = loop {
+        let exact = format!("{:.*}", precision, magnitude);
+        let (int_part, frac_part) = exact.split_once('.').unwrap_or((exact.as_str(), ""));
+        if digits_after + 2 > frac_part.len() && precision < 900 {
+            precision += 16;
+            continue;
+        }
+        let keep = int_part.len() + digits_after;
+        let mut bytes: Vec<u8> = Vec::with_capacity(int_part.len() + frac_part.len() + 2);
+        bytes.extend_from_slice(int_part.as_bytes());
+        bytes.extend_from_slice(frac_part.as_bytes());
+        // A discarded digit 5 followed only by zeros may be a decimal tie rounded up by the guard precision;
+        // fall back to the exact wide expansion so values like 1.005 round down as JavaScript's toFixed does.
+        let ambiguous = precision < 800
+            && keep < bytes.len()
+            && bytes[keep] == b'5'
+            && bytes[keep + 1..].iter().all(|byte| *byte == b'0');
+        if ambiguous {
+            precision = 800;
+            continue;
+        }
+        break (bytes, keep);
+    };
     let mut carry = false;
     if keep < bytes.len() && bytes[keep] >= b'5' {
         carry = true;
@@ -673,14 +692,11 @@ fn to_fixed(value: f64, decimals: u32) -> String {
         bytes.insert(0, b'1');
     }
     let total = if carry { keep + 1 } else { keep };
-    let text: String = bytes[..total].iter().map(|byte| *byte as char).collect();
+    bytes.truncate(total);
+    let text = String::from_utf8(bytes).unwrap_or_default();
     let int_length = total - digits_after;
     let (integer, fraction) = text.split_at(int_length);
-    if digits_after == 0 {
-        format!("{sign}{integer}")
-    } else {
-        format!("{sign}{integer}.{fraction}")
-    }
+    if digits_after == 0 { format!("{sign}{integer}") } else { format!("{sign}{integer}.{fraction}") }
 }
 
 /// Formats API-reported USD cost: `<$min` below the floor, and an empty string for zero
@@ -701,11 +717,7 @@ pub fn format_cost(amount: f64, show_zero: bool, config: &CostDisplayConfig) -> 
 /// Formats a derived USD cost estimate.
 pub fn format_estimated_cost(amount: f64, config: &CostDisplayConfig) -> String {
     let value = format_cost(amount, false, config);
-    if value.is_empty() {
-        String::new()
-    } else {
-        format!("~{value}")
-    }
+    if value.is_empty() { String::new() } else { format!("~{value}") }
 }
 
 /// Per-million USD rate formatter, e.g. `$3.00`.
@@ -730,11 +742,7 @@ pub fn format_token_count(n: f64) -> String {
         }
         out.push(digit);
     }
-    if negative {
-        format!("-{out}")
-    } else {
-        out
-    }
+    if negative { format!("-{out}") } else { out }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -777,11 +785,7 @@ pub fn format_trend_label(delta_percent: f64) -> String {
     } else {
         "-"
     };
-    if t != 0.0 {
-        format!("{arrow}{}%", to_fixed(t.abs(), 1))
-    } else {
-        arrow.to_owned()
-    }
+    if t != 0.0 { format!("{arrow}{}%", to_fixed(t.abs(), 1)) } else { arrow.to_owned() }
 }
 
 /// One decimal place, e.g. 98.8%
@@ -947,34 +951,15 @@ pub fn fit_visual_label(
         return Some(ellipsis.to_owned());
     }
     let boundaries: Vec<usize> = s.grapheme_indices(true).map(|(index, _)| index).collect();
-    let retained = |count: usize| -> String {
-        match keep {
-            Keep::Start => {
-                let end = if count >= boundaries.len() { s.len() } else { boundaries[count] };
-                s[..end].to_owned()
-            }
-            Keep::End => {
-                if count == 0 {
-                    return String::new();
-                }
-                if count == boundaries.len() {
-                    return s.to_owned();
-                }
-                if count > boundaries.len() {
-                    return String::new();
-                }
-                s[boundaries[boundaries.len() - count]..].to_owned()
-            }
-        }
-    };
-    if min_retained_graphemes >= boundaries.len() || measure(&retained(min_retained_graphemes)) > budget {
+    let retained = |count: usize| -> &str { retained_slice(s, &boundaries, count, keep) };
+    if min_retained_graphemes >= boundaries.len() || measure(retained(min_retained_graphemes)) > budget {
         return None;
     }
     let mut left = min_retained_graphemes;
     let mut right = boundaries.len();
     while left + 1 < right {
         let middle = (left + right) / 2;
-        if measure(&retained(middle)) <= budget {
+        if measure(retained(middle)) <= budget {
             left = middle;
         } else {
             right = middle;
@@ -987,8 +972,87 @@ pub fn fit_visual_label(
     }
 }
 
+fn retained_slice<'a>(s: &'a str, boundaries: &[usize], count: usize, keep: Keep) -> &'a str {
+    match keep {
+        Keep::Start => {
+            let end = if count >= boundaries.len() { s.len() } else { boundaries[count] };
+            &s[..end]
+        }
+        Keep::End => {
+            if count == 0 {
+                return "";
+            }
+            if count == boundaries.len() {
+                return s;
+            }
+            if count > boundaries.len() {
+                return "";
+            }
+            &s[boundaries[boundaries.len() - count]..]
+        }
+    }
+}
+
 pub fn fit_visual_label_visual(s: &str, max_cols: i64, keep: Keep, min_retained_graphemes: usize) -> Option<String> {
-    fit_visual_label(s, max_cols, keep, min_retained_graphemes, &|text| visual_width(text))
+    if s.is_empty() || visual_width(s) <= max_cols {
+        return Some(s.to_owned());
+    }
+    let ellipsis = "…";
+    let budget = max_cols - visual_width(ellipsis);
+    if budget < 0 {
+        return None;
+    }
+    if budget == 0 && min_retained_graphemes == 0 {
+        return Some(ellipsis.to_owned());
+    }
+    // One prefix-width table avoids allocating and rescanning a probe string per binary-search step.
+    let mut boundaries = Vec::new();
+    let mut widths = Vec::new();
+    let mut total = 0i64;
+    for (index, grapheme) in s.grapheme_indices(true) {
+        boundaries.push(index);
+        widths.push(total);
+        total += visual_width(grapheme);
+    }
+    let count = boundaries.len();
+    let retained_width = |retained: usize| -> i64 {
+        match keep {
+            Keep::Start => {
+                if retained >= count {
+                    total
+                } else {
+                    widths[retained]
+                }
+            }
+            Keep::End => {
+                if retained >= count {
+                    total
+                } else if retained == 0 {
+                    0
+                } else {
+                    total - widths[count - retained]
+                }
+            }
+        }
+    };
+    if min_retained_graphemes >= count || retained_width(min_retained_graphemes) > budget {
+        return None;
+    }
+    let mut left = min_retained_graphemes;
+    let mut right = count;
+    while left + 1 < right {
+        let middle = (left + right) / 2;
+        if retained_width(middle) <= budget {
+            left = middle;
+        } else {
+            right = middle;
+        }
+    }
+    let text = retained_slice(s, &boundaries, left, keep);
+    match keep {
+        Keep::Start => Some(format!("{text}{ellipsis}")),
+        Keep::End => Some(format!("{ellipsis}{text}")),
+    }
 }
 
 pub fn truncate_visual(s: &str, max_cols: i64) -> String {
@@ -1363,11 +1427,7 @@ fn stable_hash(s: &str) -> u32 {
 fn saturation(channels: [f64; 3]) -> f64 {
     let max = channels.iter().fold(0.0_f64, |a, b| a.max(*b)) / 255.0;
     let min = channels.iter().fold(255.0_f64, |a, b| a.min(*b)) / 255.0;
-    if max == min {
-        0.0
-    } else {
-        (max - min) / if max + min <= 1.0 { max + min } else { 2.0 - max - min }
-    }
+    if max == min { 0.0 } else { (max - min) / if max + min <= 1.0 { max + min } else { 2.0 - max - min } }
 }
 
 /// Tone a vendor brand hex for the panel without changing OpenCode semantic colors.
@@ -1588,21 +1648,13 @@ pub fn aggregate_sub_agents(subs: &[SubAgentSummary]) -> SessionSnapshot {
 
 pub fn cache_hit_ratio(cache_read: f64, input: f64) -> f64 {
     let total = cache_read + input;
-    if total > 0.0 {
-        cache_read / total
-    } else {
-        0.0
-    }
+    if total > 0.0 { cache_read / total } else { 0.0 }
 }
 
 pub fn per_message_hit_percent(message: &SessionMessageAssistant) -> Option<f64> {
     let tokens = message.tokens.as_ref()?;
     let total = tokens.cache.read + tokens.input;
-    if total > 0.0 {
-        Some((tokens.cache.read / total) * 100.0)
-    } else {
-        None
-    }
+    if total > 0.0 { Some((tokens.cache.read / total) * 100.0) } else { None }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -2278,11 +2330,7 @@ pub fn generation_duration_ms(timing: &MessageTiming, first_output_time: Option<
 
 pub fn live_ttft_ms(step_started: Option<f64>, first_output: f64) -> Option<f64> {
     let step_started = step_started?;
-    if first_output >= step_started {
-        Some(first_output - step_started)
-    } else {
-        None
-    }
+    if first_output >= step_started { Some(first_output - step_started) } else { None }
 }
 
 pub fn is_first_output_event(event_type: &str) -> bool {
@@ -2322,11 +2370,7 @@ pub fn compute_avg_token_speed(
         total_tokens += output + reasoning;
         total_ms += duration;
     }
-    if total_ms > 0.0 {
-        (total_tokens / total_ms) * 1000.0
-    } else {
-        0.0
-    }
+    if total_ms > 0.0 { (total_tokens / total_ms) * 1000.0 } else { 0.0 }
 }
 
 pub fn format_token_speed(tps: f64) -> TextParts {
@@ -3641,11 +3685,7 @@ pub fn sub_agent_row_view(
     let title_fit = fit_agent_title(&title, label_columns, visual_width(&tokens_text), &|text| visual_width(text));
     let base_model = {
         let name = display_model_name(&sub.model);
-        if name.is_empty() {
-            "Unknown model".to_owned()
-        } else {
-            name
-        }
+        if name.is_empty() { "Unknown model".to_owned() } else { name }
     };
     let variant = display_variant(sub.variant.as_deref());
     let session_id = if display.agent_detail.session_id { session_id_tail(&sub.id, 5) } else { String::new() };
@@ -3682,11 +3722,7 @@ pub fn context_summary(fill: &ContextFill, color: Ink) -> Option<Vec<SummaryPart
 
 pub fn cost_summary(amount: f64, config: &CostDisplayConfig, show_zero: bool, color: Ink) -> Option<Vec<SummaryPart>> {
     let text = format_cost(amount, show_zero, config);
-    if text.is_empty() {
-        None
-    } else {
-        Some(vec![SummaryPart::text(text, color)])
-    }
+    if text.is_empty() { None } else { Some(vec![SummaryPart::text(text, color)]) }
 }
 
 /// Prefixes a spinner and the running count while any work is in progress.
@@ -4047,16 +4083,22 @@ pub fn compute_usage(input: &UsageInput<'_>) -> ComputedUsage {
         None
     };
 
-    // Tools
+    // Tools: rows are only rendered while the Tools section is open and expanded.
     let tools = count_tool_usage(input.context, tools_unit);
-    let (tool_rows, tool_counter_width, tool_size_width) = build_tool_rows(&tools);
+    let (tool_rows, tool_counter_width, tool_size_width) =
+        if tools_unit.is_some() { build_tool_rows(&tools) } else { (Vec::new(), 0, 0) };
     let tools_header_suffix = if tools.is_empty() { None } else { Some(format!(" ({})", tools.len())) };
     let tools_summary_calls = tools.iter().map(|tool| tool.count).sum();
     let tools_summary_running = tools.iter().map(|tool| tool.running).sum();
 
-    // Skills
+    // Skills: sizes are still needed for the collapsed summary even while the section is folded.
     let skills = compute_skill_usage(input.context, skills_unit);
-    let (skill_rows, skill_multiplier_width, skill_size_width) = build_skill_rows(&skills);
+    let (skill_rows, skill_multiplier_width, skill_size_width) =
+        if skills_unit.is_some() && fold_open(input.folds, "skills", false) {
+            build_skill_rows(&skills)
+        } else {
+            (Vec::new(), 0, 0)
+        };
     let skills_header_suffix = if skills.is_empty() { None } else { Some(format!(" ({})", skills.len())) };
 
     // Speed
@@ -4117,7 +4159,11 @@ pub fn compute_usage(input: &UsageInput<'_>) -> ComputedUsage {
     let sub_cost_display = format_cost(total_sub_cost, false, &cost_config);
     let sub_total = aggregate_sub_agents(&subs);
     let sub_token_rows = token_detail_rows(&sub_total);
-    let sub_rows = subs.iter().map(|sub| sub_agent_row_view(sub, styles, &cost_config, gauge)).collect();
+    let sub_rows = if input.panel_open && sections.agents && fold_open(input.folds, "agents", true) {
+        subs.iter().map(|sub| sub_agent_row_view(sub, styles, &cost_config, gauge)).collect()
+    } else {
+        Vec::new()
+    };
     let subs_header_suffix = if subs.is_empty() { None } else { Some(format!(" ({})", subs.len())) };
 
     ComputedUsage {
@@ -4692,7 +4738,8 @@ mod tests {
         let after = message(
             json!({ "id": "after", "type": "assistant", "agent": "a", "model": { "id": "m", "providerID": "p" }, "content": [], "time": { "created": 3 } }),
         );
-        let active = bound_active_context(&[before, completed, after], None);
+        let list = [before, completed, after];
+        let active = bound_active_context(&list, None);
         assert_eq!(active.iter().map(SessionMessageInfo::id).collect::<Vec<_>>(), vec!["compact", "after"]);
         let mut root = session("root", None, 1.0);
         root.revert = Some(serde_json::from_value(json!({ "messageID": "b" })).unwrap());
@@ -5083,9 +5130,9 @@ mod tests {
         let mut expected: Vec<String> = chain.iter().take(5).map(|s| s.id.0.clone()).collect();
         expected.extend(chain.iter().skip(5).rev().map(|s| s.id.0.clone()));
         assert_eq!(capped.iter().map(|row| row.session.id.0.clone()).collect::<Vec<_>>(), expected);
-        assert!(capped
-            .iter()
-            .all(|row| row.name_prefix.chars().count() <= 10 && row.detail_prefix.chars().count() <= 12));
+        assert!(
+            capped.iter().all(|row| row.name_prefix.chars().count() <= 10 && row.detail_prefix.chars().count() <= 12)
+        );
         for unlimited in [None, Some(-1), Some(-5)] {
             let full = build_subagent_rows(&chain, unlimited);
             assert_eq!(
@@ -5134,7 +5181,7 @@ mod tests {
         assert_eq!(format_elapsed(3_600_000.0), "1h 0m");
         let state = CacheTtlState { elapsed_ms: 65_000.0, ttl_ms: 300_000.0, status: ttl_status(65_000.0, 300_000.0) };
         assert_eq!(format_cache_ttl(&state), "● 1m 5s");
-        assert_eq!(ttl_color_role(state.status.level).palette().token(), PaletteKey::Success.token());
+        assert_eq!(ttl_color_role(state.status.level), PaletteKey::Success);
         let now = 1_000_000.0;
         let cached = message(json!({
             "id": "assistant", "type": "assistant", "agent": "build",
@@ -5366,8 +5413,10 @@ mod tests {
             ),
             "160"
         );
-        assert!(context_summary(&ContextFill { used: 0.0, limit: 200_000.0, pct: 0.0 }, Ink::token(PaletteKey::Text))
-            .is_none());
+        assert!(
+            context_summary(&ContextFill { used: 0.0, limit: 200_000.0, pct: 0.0 }, Ink::token(PaletteKey::Text))
+                .is_none()
+        );
         let rest = vec![SummaryPart::text("18 calls", Ink::token(PaletteKey::Muted))];
         let running =
             activity_summary(2, Some(rest.clone()), Ink::token(PaletteKey::Text), Ink::token(PaletteKey::Muted));
@@ -5445,14 +5494,16 @@ mod tests {
             ),
             "Last: 30 tok/s"
         );
-        assert!(speed_summary(
-            &StreamingNow::new(StreamingPhase::Idle, 0.0),
-            0.0,
-            "Last:",
-            Ink::token(PaletteKey::Success),
-            Ink::token(PaletteKey::Muted)
-        )
-        .is_none());
+        assert!(
+            speed_summary(
+                &StreamingNow::new(StreamingPhase::Idle, 0.0),
+                0.0,
+                "Last:",
+                Ink::token(PaletteKey::Success),
+                Ink::token(PaletteKey::Muted)
+            )
+            .is_none()
+        );
         let snapshot = SessionSnapshot {
             model: String::new(),
             provider_id: String::new(),
@@ -5491,14 +5542,16 @@ mod tests {
             ),
             "<$0.01"
         );
-        assert!(session_summary(
-            &SessionSnapshot { input: 0.0, output: 0.0, cache_read: 0.0, ..snapshot },
-            &cfg2,
-            Ink::token(PaletteKey::Success),
-            Ink::token(PaletteKey::Muted),
-            "tok"
-        )
-        .is_none());
+        assert!(
+            session_summary(
+                &SessionSnapshot { input: 0.0, output: 0.0, cache_read: 0.0, ..snapshot },
+                &cfg2,
+                Ink::token(PaletteKey::Success),
+                Ink::token(PaletteKey::Muted),
+                "tok"
+            )
+            .is_none()
+        );
         assert!(ttl_summary(None).is_none());
         assert_eq!(
             text(

@@ -41,10 +41,12 @@ pub(crate) struct Images {
 /// How the footer draws its context ring: `{ "placeholders": [w, h] }` or `{ "pixels": [w, h] }` with the cell's size in
 /// pixels, or `"quarters"` where no image shows.
 pub(crate) fn context_ring(tui: &Tui) -> Value {
-    let first = tui.frame.ring.told.borrow().is_none();
+    if let Some(told) = tui.frame.ring.told.borrow().as_ref() {
+        return told.clone();
+    }
     let answer = answer(tui);
     *tui.frame.ring.told.borrow_mut() = Some(answer.clone());
-    if first && tui.frame.ring.poll_timer.get().is_none() {
+    if tui.frame.ring.poll_timer.get().is_none() {
         poll(tui, 20);
     }
     answer
@@ -145,7 +147,11 @@ fn current_placeholders(tui: &Tui) -> (Option<KittyTarget>, bool) {
 /// Has the footer (and Quiet's live line, when active) update if the answer changed; whether either did.
 fn retell(tui: &Tui) -> bool {
     let told = tui.frame.ring.told.borrow().clone();
-    let footer = told.is_some_and(|told| told != answer(tui));
+    let now = answer(tui);
+    let footer = told.is_some_and(|told| told != now);
+    if footer {
+        *tui.frame.ring.told.borrow_mut() = Some(now);
+    }
     let activity = tui.frame.ring.told_activity.get().is_some_and(|prev| {
         let now = current_placeholders(tui);
         if prev != now {

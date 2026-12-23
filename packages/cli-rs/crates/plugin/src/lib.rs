@@ -2974,6 +2974,14 @@ impl Registry {
     }
 
     /// Every plugin and skipped entry, for the plugin manager.
+    /// Whether plugin `id` is loaded and not failed, without building the plugin entry list or monitor reports.
+    pub fn has_active(&self, id: &str) -> bool {
+        let plugins = self.plugins.borrow();
+        plugins.iter().any(|plugin| {
+            plugin.definition.id == id && plugin.active.is_some() && plugin.definition.failure().is_none()
+        })
+    }
+
     pub fn entries(&self) -> Vec<Entry> {
         let plugins = self.plugins.borrow();
         let active = plugins.iter().map(|plugin| {

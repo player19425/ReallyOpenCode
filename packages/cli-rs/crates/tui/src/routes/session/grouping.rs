@@ -338,6 +338,9 @@ pub fn nest(specs: Vec<Spec>, index: Messages<'_>) -> Vec<Node> {
 /// of their group, keeping the order otherwise, and records the waiting rows of exploration, activity and agent
 /// groups, so a blocked `subagent` call shows outside a closed `→ Launched` line.
 pub fn partition_pending(specs: &mut [Spec], pending: &HashSet<&str>, index: Messages<'_>) {
+    if pending.is_empty() {
+        return;
+    }
     let blocked = |spec: &Spec| {
         matches!(spec, Spec::Part { message, part: part @ Part::Tool(_) }
             if tool(index, *message, part).is_some_and(|tool| pending.contains(tool.id.as_str())))
@@ -554,7 +557,7 @@ pub fn activity_summary(items: &[Activity<'_>], instructions: usize, closed: boo
         let active = item.active(closed);
         match item {
             Activity::Thought(_, part) => {
-                if !active && !reasoning::content(part).is_empty() {
+                if !active && !reasoning::shown(part).is_empty() {
                     add("thought");
                 }
             }
@@ -829,7 +832,7 @@ impl GroupView {
             .entries()
             .into_iter()
             .filter_map(|spec| thought(cx, spec))
-            .filter(|(_, part)| !reasoning::content(part).is_empty())
+            .filter(|(_, part)| !reasoning::shown(part).is_empty())
             .collect();
         if thoughts.is_empty() {
             return (None, None);
@@ -839,7 +842,7 @@ impl GroupView {
         }
         let mut latest = self.0.latest.borrow_mut();
         if let Some((message, part)) = thoughts.last() {
-            match reasoning::summary(&reasoning::content(part)) {
+            match reasoning::summary(reasoning::shown(part).as_ref()) {
                 Some(title) => *latest = Some(title),
                 None if part.time.as_ref().and_then(|time| time.completed).is_some()
                     || message.time.completed.is_some() =>
@@ -1405,12 +1408,13 @@ impl Thought {
     }
 
     fn update(&self, message: &SessionMessageAssistant, part: &SessionMessageAssistantReasoning, conceal: bool) {
-        let content = reasoning::content(part);
+        let content = reasoning::shown(part);
         self.root.visible(!content.is_empty());
         self.markdown.conceal(conceal);
-        if *self.content.borrow() != content {
-            self.markdown.set_markdown(content.as_str());
-            *self.content.borrow_mut() = content;
+        let changed = self.content.borrow().as_str() != content.as_ref();
+        if changed {
+            self.markdown.set_markdown(content.as_ref());
+            *self.content.borrow_mut() = content.into_owned();
         }
         let streaming =
             part.time.as_ref().and_then(|time| time.completed).is_none() && message.time.completed.is_none();

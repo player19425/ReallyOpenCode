@@ -59,6 +59,7 @@ fn endpoint(background: Color) -> f64 {
     if contrast(Color::rgb(255, 255, 255), background) > contrast(Color::rgb(0, 0, 0), background) { 1.0 } else { 0.0 }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Ramp {
     base: Oklch,
     resting: Color,

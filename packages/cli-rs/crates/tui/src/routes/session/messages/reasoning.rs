@@ -242,13 +242,9 @@ fn colors(theme: &Theme) -> opentui::widget::MarkdownColors {
     opentui::widget::MarkdownColors { text: theme.text.muted, ..opencode_tui_ui::markdown::colors(theme) }
 }
 
-/// `reasoningContent`: the text without OpenRouter's first `[REDACTED]` placeholder, trimmed.
-pub(crate) fn content(part: &SessionMessageAssistantReasoning) -> String {
-    shown(part).into_owned()
-}
-
-/// [`content`], borrowed from the part unless it holds the placeholder.
-fn shown(part: &SessionMessageAssistantReasoning) -> std::borrow::Cow<'_, str> {
+/// `reasoningContent`: the text without OpenRouter's first `[REDACTED]` placeholder, trimmed; borrowed from the
+/// part unless it holds the placeholder.
+pub(crate) fn shown(part: &SessionMessageAssistantReasoning) -> std::borrow::Cow<'_, str> {
     match part.text.contains("[REDACTED]") {
         true => part.text.replacen("[REDACTED]", "", 1).trim().to_owned().into(),
         false => part.text.trim().into(),

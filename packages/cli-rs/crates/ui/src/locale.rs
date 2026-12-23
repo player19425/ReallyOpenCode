@@ -24,6 +24,9 @@ pub fn duration(input: f64) -> String {
 /// `stringWidth`: the cells `text` takes, grapheme by grapheme, so it agrees with [`truncate_width`]'s cuts. (A whole
 /// string can measure less: `unicode-width` draws lam-alef, `لا`, as one cell; Bun and the terminal take two.)
 pub fn string_width(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.bytes().filter(|byte| (0x20..0x7f).contains(byte)).count();
+    }
     text.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
 
@@ -32,13 +35,50 @@ pub fn truncate_width(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    if string_width(text) <= width {
-        return text.to_owned();
+    if text.is_ascii() {
+        let cells = text.bytes().filter(|byte| (0x20..0x7f).contains(byte)).count();
+        if cells <= width {
+            return text.to_owned();
+        }
+        if width == 1 {
+            return "…".to_owned();
+        }
+        let budget = width - 1;
+        let mut used = 0usize;
+        let mut end = 0usize;
+        for (index, byte) in text.bytes().enumerate() {
+            if !(0x20..0x7f).contains(&byte) {
+                end = index + 1;
+                continue;
+            }
+            if used == budget {
+                end = index;
+                break;
+            }
+            used += 1;
+            end = index + 1;
+        }
+        let mut out = String::with_capacity(end + 3);
+        out.push_str(&text[..end]);
+        out.push('…');
+        return out;
     }
-    if width == 1 {
-        return "…".to_owned();
+    let mut used = 0usize;
+    let mut fit_end = 0usize;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let cells = grapheme.width();
+        if used + cells > width {
+            let mut out = String::with_capacity(fit_end + 3);
+            out.push_str(&text[..fit_end]);
+            out.push('…');
+            return out;
+        }
+        used += cells;
+        if used <= width - 1 {
+            fit_end = index + grapheme.len();
+        }
     }
-    format!("{}…", take_width(text, width - 1))
+    text.to_owned()
 }
 
 /// `Locale.takeWidth`: the graphemes of `text` that fit in `width` cells.

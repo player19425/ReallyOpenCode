@@ -411,7 +411,10 @@ pub(crate) fn tabs_toggle_available(tui: &Tui) -> bool {
 /// The sidebar of `session` was laid out: shown or not, and docked or not.
 pub(crate) fn sidebar_placed(tui: &Tui, session: &SessionID, shown: bool, docked: bool) {
     let Some(state) = tui.frame.session().filter(|state| state.session == *session) else { return };
-    state.sidebar_place.set((shown, docked));
+    let placed = (shown, docked);
+    if state.sidebar_place.replace(placed) == placed {
+        return;
+    }
     ring::layered(tui);
     sync_sidebar_edge(tui);
 }

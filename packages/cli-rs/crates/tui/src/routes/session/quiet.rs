@@ -215,19 +215,20 @@ fn compaction(index: Messages<'_>, key: MessageKey) -> bool {
 
 /// `clauses` joined by ` · ` in `room` cells. Those that do not fit go, the last first, except the ones to `keep`.
 fn join(mut clauses: Vec<(Cow<'static, str>, bool)>, room: usize) -> String {
-    let total = |clauses: &[(Cow<'static, str>, bool)]| {
-        clauses.iter().map(|(text, _)| string_width(text) + 3).sum::<usize>().saturating_sub(3)
-    };
-    while total(&clauses) > room && clauses.len() > 1 {
+    let mut widths: Vec<usize> = clauses.iter().map(|(text, _)| string_width(text)).collect();
+    let mut total = widths.iter().map(|width| width + 3).sum::<usize>().saturating_sub(3);
+    while total > room && clauses.len() > 1 {
         let last = clauses.iter().rposition(|(_, keep)| !keep).unwrap_or(clauses.len() - 1);
-        drop(clauses.remove(last));
+        clauses.remove(last);
+        let width = widths.remove(last);
+        total = total.saturating_sub(width + 3);
     }
     let mut out = String::new();
-    for (index, (text, _)) in clauses.into_iter().enumerate() {
+    for (index, ((text, _), width)) in clauses.into_iter().zip(widths).enumerate() {
         if index > 0 {
             out.push_str(" · ");
         }
-        if string_width(&text) <= room {
+        if width <= room {
             out.push_str(&text);
         } else {
             out.push_str(&truncate_width(&text, room));

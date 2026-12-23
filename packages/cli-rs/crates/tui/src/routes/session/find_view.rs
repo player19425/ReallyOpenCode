@@ -11,8 +11,8 @@ use opentui::syntax::SyntaxTheme;
 use opentui::widget::{CodeBlock, InlineContext, InlineSpan, Input, Markdown, MarkdownColors, WeakWidget};
 
 use super::find::{
-    FindList, FindMatch, FindPart, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, find_matches, find_pattern,
-    find_ranges, paint_inline_spans, paint_spans, wrapped_row,
+    FindList, FindMatch, FindPart, FindPartId, FindPartKey, FindPattern, PLAIN_FENCE_LANG, count_find_matches,
+    find_matches, find_pattern, find_ranges, paint_inline_spans, paint_spans, wrapped_row,
 };
 use super::messages::list::{Context, Transcript};
 use super::scroll::{self, after_layout};
@@ -606,7 +606,7 @@ impl FindInner {
                 let mut counts: Vec<Option<usize>> = Vec::with_capacity(parts.len());
                 for part in &parts {
                     if !part.markdown {
-                        counts.push(Some(find_ranges(&part.text, Some(pattern)).len()));
+                        counts.push(Some(count_find_matches(&part.text, pattern)));
                         continue;
                     }
                     let text = digest(&part.text);
@@ -942,20 +942,6 @@ impl FindMarkdown {
         let has_links = hyperlinks(cx.app);
         let my_current = active.current_occurrence(&part_key);
         let fresh_empty = markdown.with_markdown(str::is_empty);
-        let pre_parsed = if !self.active.get() && !fresh_empty {
-            let parsed = Rc::new(active.parse_markdown(cx.tui, source, cx.conceal));
-            let any_match = parsed.blocks.iter().any(|block| {
-                !matches!(block, ShownBlock::Code { kind: CodeBlockKind::Drawn, .. })
-                    && !find_ranges(block.text(), Some(&active.pattern)).is_empty()
-            });
-            if !any_match {
-                active.counted(part_key, source, cx.conceal, has_links, false, 0);
-                return;
-            }
-            Some(parsed)
-        } else {
-            None
-        };
         let state = {
             let mut slot = self.inner.borrow_mut();
             slot.get_or_insert_with(|| {
@@ -986,6 +972,34 @@ impl FindMarkdown {
                 }))
             })
             .clone()
+        };
+        let pre_parsed = if !self.active.get() && !fresh_empty {
+            let parsed = Rc::new(active.parse_markdown(cx.tui, source, cx.conceal));
+            let any_match = parsed.blocks.iter().any(|block| {
+                !matches!(block, ShownBlock::Code { kind: CodeBlockKind::Drawn, .. })
+                    && !find_ranges(block.text(), Some(&active.pattern)).is_empty()
+            });
+            if !any_match {
+                // Remember the parsed source and pattern so later updates with no match return before parsing.
+                {
+                    let mut inner = state.borrow_mut();
+                    inner.pattern = Some(active.pattern.clone());
+                    inner.current = my_current.clone();
+                    inner.last_source = source.to_owned();
+                    inner.last_conceal = cx.conceal;
+                    inner.last_hyperlinks = has_links;
+                    inner.last_colors = colors;
+                    inner.last_width = cx.content;
+                    inner.last_parse_epoch = active.parse_epoch;
+                    inner.last_parsed = Some(parsed);
+                }
+                self.active.set(true);
+                active.counted(part_key, source, cx.conceal, has_links, false, 0);
+                return;
+            }
+            Some(parsed)
+        } else {
+            None
         };
         let was_active = self.active.replace(true);
         let unchanged = {
@@ -1361,7 +1375,7 @@ fn scan_cached_blocks(blocks: &[CachedBlock], pattern: &FindPattern) -> (bool, u
     let mut has_claimed_match = false;
     let mut total = 0usize;
     for block in blocks {
-        let count = find_ranges(&block.text, Some(pattern)).len();
+        let count = count_find_matches(&block.text, pattern);
         if block.claimed && count > 0 {
             has_claimed_match = true;
         }
@@ -1396,12 +1410,12 @@ fn prepare_pass(inner: &mut FindMarkdownInner, parsed: &ParsedMarkdown, pattern:
     for block in &parsed.blocks {
         match block {
             ShownBlock::Prose { top_index, text } => {
-                let count = find_ranges(text, Some(pattern)).len();
+                let count = count_find_matches(text, pattern);
                 inner.prose_plan.push_back((*top_index, cursor));
                 cursor += count;
             }
             ShownBlock::TableCell { top_index, row, total_rows, text } => {
-                let count = find_ranges(text, Some(pattern)).len();
+                let count = count_find_matches(text, pattern);
                 inner.table_plan.push_back((*top_index, *row, *total_rows, cursor));
                 cursor += count;
             }
@@ -1415,7 +1429,7 @@ fn prepare_pass(inner: &mut FindMarkdownInner, parsed: &ParsedMarkdown, pattern:
                 code_index += 1;
                 inner.code_plan.push_back(cursor);
                 if !drawn {
-                    cursor += find_ranges(text, Some(pattern)).len();
+                    cursor += count_find_matches(text, pattern);
                 }
             }
         }

@@ -148,15 +148,24 @@ impl Output {
     /// Appends the finished read.
     pub(crate) fn finish(&mut self, (chunks, cursor, skipped): Pages) -> Finished {
         let changed = !chunks.is_empty() || skipped && !self.truncated;
+        // Keep the raw text and append chunks directly; ANSI stripping happens once at render. Stripping the
+        // cumulative buffer per chunk made long output quadratic.
         for chunk in chunks {
-            let next = strip_ansi_sequences(&format!("{}{chunk}", self.text));
-            let tail = text_boundary::tail(&next, LIMIT);
-            self.text = if tail.len() < next.len() {
+            self.text.push_str(&chunk);
+            if self.text.len() > LIMIT * 2 {
+                let tail = text_boundary::tail(&self.text, LIMIT);
+                if tail.len() < self.text.len() {
+                    self.text = tail.to_owned();
+                    self.truncated = true;
+                }
+            }
+        }
+        if self.text.len() > LIMIT {
+            let tail = text_boundary::tail(&self.text, LIMIT);
+            if tail.len() < self.text.len() {
+                self.text = tail.to_owned();
                 self.truncated = true;
-                tail.to_owned()
-            } else {
-                next
-            };
+            }
         }
         self.truncated |= skipped;
         self.cursor = cursor;
@@ -358,8 +367,12 @@ impl Inner {
         let width = props.width;
         let max_chars = MAX_LINES * 20.max(width.saturating_sub(8 + if spins { 2 } else { 0 }));
         let input = format!("{}{}", if spins { "" } else { "$ " }, props.command);
-        let collapsed = collapse_shell_output(&input, &output, MAX_LINES, max_chars);
-        let (input, output) = if expanded { (input, output) } else { (collapsed.input, collapsed.output) };
+        let (input, output) = if expanded {
+            (input, output)
+        } else {
+            let collapsed = collapse_shell_output(&input, &output, MAX_LINES, max_chars);
+            (collapsed.input, collapsed.output)
+        };
         // A shell message always has an ID, so its output can always open.
         self.expandable.set(true);
         self.paint_background();

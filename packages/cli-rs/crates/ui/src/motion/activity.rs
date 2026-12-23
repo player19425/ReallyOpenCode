@@ -261,6 +261,45 @@ pub struct ActivityColors {
     pub warning: Color,
 }
 
+struct CachedRamps {
+    colors: ActivityColors,
+    neutral: Rc<Ramp>,
+    amber: Rc<Ramp>,
+    neutral_full: Color,
+    amber_half: Color,
+    amber_full: Color,
+    light: bool,
+}
+
+thread_local! {
+    /// The Oklab ramps and contrast solves depend only on the theme colors; cache the last set for animation frames.
+    static RAMP_CACHE: RefCell<Option<Rc<CachedRamps>>> = const { RefCell::new(None) };
+}
+
+fn cached_ramps(colors: ActivityColors) -> Rc<CachedRamps> {
+    RAMP_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached.colors == colors
+        {
+            return cached.clone();
+        }
+        let neutral = Ramp::quiet(colors.ink, colors.text, colors.background, None);
+        let amber = Ramp::quiet(colors.ink, colors.text, colors.background, Some(colors.warning));
+        let cached = Rc::new(CachedRamps {
+            colors,
+            neutral_full: neutral.at(1.0),
+            amber_half: amber.at(0.5),
+            amber_full: amber.at(1.0),
+            light: neutral.light(),
+            neutral: Rc::new(neutral),
+            amber: Rc::new(amber),
+        });
+        *slot = Some(cached.clone());
+        cached
+    })
+}
+
 impl ActivityColors {
     pub fn new(theme: &Theme, background: Color) -> Self {
         Self { ink: theme.text.base, text: theme.text.muted, background, warning: theme.text.feedback.warning.base }
@@ -268,9 +307,8 @@ impl ActivityColors {
 
     /// `(neutral_dot, amber_dot, light_background)` after the 4.5:1 contrast floor.
     pub fn palette(self) -> (Color, Color, bool) {
-        let neutral = Ramp::quiet(self.ink, self.text, self.background, None);
-        let amber = Ramp::quiet(self.ink, self.text, self.background, Some(self.warning));
-        (neutral.at(1.0), amber.at(0.5), neutral.light())
+        let cached = cached_ramps(self);
+        (cached.neutral_full, cached.amber_half, cached.light)
     }
 }
 
@@ -501,12 +539,16 @@ impl ActivityFrame<'_> {
         if self.resting() {
             return 0;
         }
-        let ramp =
-            Ramp::quiet(colors.ink, colors.text, colors.background, self.state.warning().then_some(colors.warning));
+        let cached = cached_ramps(colors);
+        let (ramp, dot): (&Ramp, Color) = if self.state.warning() {
+            (&cached.amber, cached.amber_full)
+        } else {
+            (&cached.neutral, cached.neutral_full)
+        };
         if let Some(id) = sprites.and_then(|sprites| sprites.activity(self, colors)) {
             painter.text(x, y, PLACEHOLDER_CELL, Style::new().fg(placeholder_color(id)));
         } else {
-            let ink = mix(colors.background, ramp.at(1.0), self.opacity);
+            let ink = mix(colors.background, dot, self.opacity);
             painter.text(x, y, self.state.fallback_glyph(self.now), Style::new().fg(ink));
         }
         let label = label.trim_end();

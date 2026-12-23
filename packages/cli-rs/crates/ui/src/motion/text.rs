@@ -39,20 +39,24 @@ pub(super) fn paint_shaded(
     target: Color,
     strength: impl Fn(u32, u32) -> f32,
 ) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
     // A transparent background blends an alpha color into the cell, as a TS `<text>` does.
     painter.text(0, 0, text, Style::new().fg(fg).bg(Color::TRANSPARENT));
-    let end = painter.text_width(text.trim_end());
+    let end = UnicodeWidthStr::width(text.trim_end()) as u32;
     let [r, g, b, _] = channels(target).map(|channel| channel as f32);
     let mut matrix = ColorMatrix {
         rows: [[0.0, 0.0, 0.0, r], [0.0, 0.0, 0.0, g], [0.0, 0.0, 0.0, b], [0.0, 0.0, 0.0, 1.0]],
         strength: 0.0,
         channels: Channels::Foreground,
     };
-    // Trailing cells of a wide glyph keep the strength of its first cell.
-    let mut heads = Vec::new();
-    for glyph in text.chars() {
+    // Trailing cells of a wide glyph keep the strength of its first cell. Measure locally once per grapheme
+    // instead of calling the native text shaper per character on every animation frame.
+    let mut heads = Vec::with_capacity(end as usize);
+    for glyph in text.graphemes(true) {
         let head = heads.len() as u32;
-        let width = painter.text_width(glyph.encode_utf8(&mut [0; 4]));
+        let width = UnicodeWidthStr::width(glyph) as u32;
         heads.extend((0..width).map(|_| head));
     }
     for column in 0..painter.width() {

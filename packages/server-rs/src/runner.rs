@@ -796,9 +796,8 @@ async fn stream_step(
                 }
                 let raw = tool_raw.entry(ev.id.clone()).or_default();
                 raw.push_str(&ev.text);
-                let raw = raw.to_string();
                 if let Some(idx) = tool_index(assistant, &ev.id) {
-                    set_streaming_input(assistant, idx, raw);
+                    append_streaming_input(assistant, idx, &ev.text);
                 }
                 emit_non_durable(
                     svc,
@@ -828,7 +827,7 @@ async fn stream_step(
                     );
                 }
                 if let Some(idx) = tool_index(assistant, &ev.id) {
-                    set_streaming_input(assistant, idx, raw);
+                    set_streaming_input(assistant, idx, &raw);
                 }
                 persist_message(svc, session_id, assistant);
                 last_persist = now_ms();
@@ -1512,43 +1511,26 @@ fn fail_execution(
 
 /// Emit a durable session event: persisted in `session_events` with sequence metadata, then published.
 fn emit_durable(svc: &SessionService, session_id: &str, event_type: &str, data: Value) -> Value {
-    let seq = svc
+    match svc
         .db
-        .list_events(session_id, 0)
-        .ok()
-        .and_then(|events| events.last().map(|(seq, _)| *seq))
-        .unwrap_or(0)
-        + 1;
-    let location = svc
-        .db
-        .get_session(session_id)
-        .ok()
-        .flatten()
-        .and_then(|session| {
-            session
-                .pointer("/location/directory")
-                .and_then(Value::as_str)
-                .map(|dir| json!({ "directory": dir }))
-        });
-    let durable = json!({ "aggregateID": session_id, "seq": seq, "version": 1 });
-    let event = EventBus::make_event(event_type, data.clone(), location, Some(durable));
-    match svc.db.append_event(session_id, &event) {
-        Ok(actual) => {
-            if actual != seq {
-                let corrected = EventBus::make_event(
-                    event_type,
-                    data,
-                    event.get("location").cloned(),
-                    Some(json!({ "aggregateID": session_id, "seq": actual, "version": 1 })),
-                );
-                svc.events.publish(corrected.clone());
-                return corrected;
-            }
+        .append_durable_event(session_id, event_type, data.clone(), 1)
+    {
+        Ok(event) => {
             svc.events.publish(event.clone());
             event
         }
         Err(err) => {
             tracing::warn!(session = %session_id, event = %event_type, error = %err, "failed to append durable event");
+            let seq = svc.db.last_event_seq(session_id).unwrap_or(0) + 1;
+            let location = svc
+                .db
+                .session_directory(session_id)
+                .ok()
+                .flatten()
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| json!({ "directory": dir }));
+            let durable = json!({ "aggregateID": session_id, "seq": seq, "version": 1 });
+            let event = EventBus::make_event(event_type, data, location, Some(durable));
             svc.events.publish(event.clone());
             event
         }
@@ -1938,15 +1920,12 @@ fn item_text(message: &Value, idx: usize) -> String {
 
 fn append_item_text(message: &mut Value, idx: usize, delta: &str) {
     if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
-        if let Some(item) = content.get_mut(idx) {
-            let mut next = item
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_default();
-            next.push_str(delta);
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("text".into(), json!(next));
+        if let Some(item) = content.get_mut(idx).and_then(Value::as_object_mut) {
+            match item.get_mut("text") {
+                Some(Value::String(text)) => text.push_str(delta),
+                _ => {
+                    item.insert("text".into(), Value::String(delta.to_owned()));
+                }
             }
         }
     }
@@ -1962,12 +1941,37 @@ fn set_item_text(message: &mut Value, idx: usize, text: &str) {
     }
 }
 
-fn set_streaming_input(message: &mut Value, idx: usize, raw: String) {
+fn append_streaming_input(message: &mut Value, idx: usize, delta: &str) {
     if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
         if let Some(item) = content.get_mut(idx) {
             if item.pointer("/state/status").and_then(Value::as_str) == Some("streaming") {
                 if let Some(state) = item.get_mut("state").and_then(Value::as_object_mut) {
-                    state.insert("input".into(), json!(raw));
+                    match state.get_mut("input") {
+                        Some(Value::String(input)) => input.push_str(delta),
+                        _ => {
+                            state.insert("input".into(), Value::String(delta.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn set_streaming_input(message: &mut Value, idx: usize, raw: &str) {
+    if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+        if let Some(item) = content.get_mut(idx) {
+            if item.pointer("/state/status").and_then(Value::as_str) == Some("streaming") {
+                if let Some(state) = item.get_mut("state").and_then(Value::as_object_mut) {
+                    match state.get_mut("input") {
+                        Some(Value::String(input)) => {
+                            input.clear();
+                            input.push_str(raw);
+                        }
+                        _ => {
+                            state.insert("input".into(), Value::String(raw.to_owned()));
+                        }
+                    }
                 }
             }
         }

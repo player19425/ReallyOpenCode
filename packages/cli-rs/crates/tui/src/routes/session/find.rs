@@ -139,6 +139,11 @@ pub fn find_ranges(text: &str, pattern: Option<&FindPattern>) -> Vec<FindRange> 
     pattern.regex.find_iter(text).map(|found| FindRange { start: found.start(), end: found.end() }).collect()
 }
 
+/// Number of non-overlapping occurrences without allocating the range list.
+pub fn count_find_matches(text: &str, pattern: &FindPattern) -> usize {
+    pattern.regex.find_iter(text).count()
+}
+
 /// Searchable text in transcript order: prompts, assistant text, and compaction summaries, not
 /// reasoning or tool output.
 pub fn find_parts(specs: &[Spec], lookup: Messages<'_>) -> Vec<FindPart> {
@@ -222,22 +227,22 @@ pub fn paint_spans(
     }
     let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
     let mut offset = 0usize;
+    let mut cursor = 0usize;
     for span in spans {
         let start = offset;
         let len = span.content.len();
         offset += len;
-        let covering: Vec<(usize, FindRange)> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, range)| range.start < offset && range.end > start)
-            .map(|(index, range)| (index, *range))
-            .collect();
-        if covering.is_empty() {
+        while cursor < ranges.len() && ranges[cursor].end <= start {
+            cursor += 1;
+        }
+        if cursor >= ranges.len() || ranges[cursor].start >= offset {
             out.push(span);
             continue;
         }
         let mut pos = start;
-        for (index, range) in covering {
+        let mut index = cursor;
+        while index < ranges.len() && ranges[index].start < offset {
+            let range = ranges[index];
             let cut_start = range.start.max(start);
             let cut_end = range.end.min(offset);
             if cut_start > pos {
@@ -255,6 +260,7 @@ pub fn paint_spans(
                 out.push(piece);
             }
             pos = cut_end;
+            index += 1;
         }
         if pos < offset {
             out.push(slice_span(&span, pos - start, len));
@@ -277,22 +283,22 @@ pub fn paint_inline_spans(
     }
     let mut out = Vec::with_capacity(spans.len() + ranges.len() * 2);
     let mut offset = 0usize;
+    let mut cursor = 0usize;
     for span in spans {
         let start = offset;
         let len = span.span.content.len();
         offset += len;
-        let covering: Vec<(usize, FindRange)> = ranges
-            .iter()
-            .enumerate()
-            .filter(|(_, range)| range.start < offset && range.end > start)
-            .map(|(index, range)| (index, *range))
-            .collect();
-        if covering.is_empty() {
+        while cursor < ranges.len() && ranges[cursor].end <= start {
+            cursor += 1;
+        }
+        if cursor >= ranges.len() || ranges[cursor].start >= offset {
             out.push(span);
             continue;
         }
         let mut pos = start;
-        for (index, range) in covering {
+        let mut index = cursor;
+        while index < ranges.len() && ranges[index].start < offset {
+            let range = ranges[index];
             let cut_start = range.start.max(start);
             let cut_end = range.end.min(offset);
             if cut_start > pos {
@@ -310,6 +316,7 @@ pub fn paint_inline_spans(
                 out.push(piece);
             }
             pos = cut_end;
+            index += 1;
         }
         if pos < offset {
             out.push(slice_inline_span(&span, pos - start, len));

@@ -9,11 +9,11 @@ use opencode_plugin::abi::{Border, Click, Color, Edges, Layout, Rgba, Sides, Spa
 
 use super::folds::Folds;
 use super::model::{
-    AgentPopupStyle, CacheTtlState, ComputedUsage, DisplayValue, HEADER_PREFIX, Ink, PANEL_GUTTER, PaletteKey,
-    SPINNER_PLACEHOLDER, STRINGS, StreamingTone, SubAgentRowView, SummaryPart, TITLE_TOKEN_GAP, TextParts,
-    TokenDetailRow, DEFAULT_PANEL_WIDTH, column_padding, display_variant, fit_row_label, format_cache_ttl,
-    justify_row, metric_row_gap, model_row_color, pad_before_title_summary, sep_after_prefix, separator_line,
-    summary_text, summary_width, ttl_color_role, visual_width,
+    AgentPopupStyle, CacheTtlState, ComputedUsage, DEFAULT_PANEL_WIDTH, DisplayValue, HEADER_PREFIX, Ink, PANEL_GUTTER,
+    PaletteKey, SPINNER_PLACEHOLDER, STRINGS, StreamingTone, SubAgentRowView, SummaryPart, TITLE_TOKEN_GAP, TextParts,
+    TokenDetailRow, column_padding, display_variant, fit_row_label, format_cache_ttl, justify_row, metric_row_gap,
+    model_row_color, pad_before_title_summary, sep_after_prefix, separator_line, summary_text, summary_width,
+    ttl_color_role, visual_width,
 };
 
 /// Sidebar label kept in sync with the plugin's `package.json` version.
@@ -127,11 +127,7 @@ impl<'a> ValueParts<'a> {
     }
 
     fn from_display(display: &'a DisplayValue) -> Self {
-        Self {
-            value: &display.value,
-            suffix: &display.suffix,
-            trailing: &display.trailing_padding,
-        }
+        Self { value: &display.value, suffix: &display.suffix, trailing: &display.trailing_padding }
     }
 
     fn text(&self) -> String {
@@ -171,12 +167,8 @@ fn summary_nodes(summary: &[SummaryPart]) -> Vec<Node> {
     summary
         .iter()
         .map(|part| match part {
-            SummaryPart::Text { text, color } => {
-                Node::text([Span::new(text.clone()).fg(ink_color(color))])
-            }
-            SummaryPart::Spinner { color } => {
-                Node::text([Span::new(SPINNER_PLACEHOLDER).fg(ink_color(color))])
-            }
+            SummaryPart::Text { text, color } => Node::text([Span::new(text.clone()).fg(ink_color(color))]),
+            SummaryPart::Spinner { color } => Node::text([Span::new(SPINNER_PLACEHOLDER).fg(ink_color(color))]),
         })
         .map(|node| node.wrap(Wrap::None).layout(Layout::default().shrink(false)))
         .collect()
@@ -252,11 +244,7 @@ fn section(
             header_children.extend(summary_nodes(parts));
         }
         _ => {
-            let filler = if inset > 0 {
-                String::new()
-            } else {
-                format!(" {}", sep_after_prefix(&prefix, gauge))
-            };
+            let filler = if inset > 0 { String::new() } else { format!(" {}", sep_after_prefix(&prefix, gauge)) };
             if !filler.is_empty() {
                 left.push(Span::new(filler).fg(muted_color()));
             }
@@ -345,14 +333,7 @@ fn context_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
     }
     for row in &usage.context_rows {
         let display = row.display_value();
-        rows.push(metric_row(
-            row.label,
-            ValueParts::from_display(&display),
-            gauge,
-            true,
-            muted.clone(),
-            muted.clone(),
-        ));
+        rows.push(metric_row(row.label, ValueParts::from_display(&display), gauge, true, muted.clone(), muted.clone()));
     }
     rows
 }
@@ -399,14 +380,7 @@ fn model_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
     let text = text_color();
     let mut rows = Vec::new();
     if let Some(name) = &usage.model_display_name {
-        rows.push(metric_row(
-            "Name:",
-            ValueParts::text_only(name),
-            gauge,
-            false,
-            muted.clone(),
-            text.clone(),
-        ));
+        rows.push(metric_row("Name:", ValueParts::text_only(name), gauge, false, muted.clone(), text.clone()));
     }
     if !usage.model_short.is_empty() {
         let label = STRINGS.model;
@@ -444,14 +418,7 @@ fn model_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
         ));
     }
     if let Some(limits) = usage.model_limits.as_deref() {
-        rows.push(metric_row(
-            "Limits:",
-            ValueParts::text_only(limits),
-            gauge,
-            false,
-            muted.clone(),
-            muted.clone(),
-        ));
+        rows.push(metric_row("Limits:", ValueParts::text_only(limits), gauge, false, muted.clone(), muted.clone()));
     }
     if let Some(next) = &usage.next_tier {
         rows.push(metric_row(
@@ -473,9 +440,7 @@ fn model_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
             let gap = (gauge - visual_width("  ") - visual_width(&row.label) - visual_width(&row.value)).max(1);
             let line = format!("  {}{}{}", row.label, " ".repeat(gap as usize), row.value);
             rows.push(
-                Node::text([Span::new(line).fg(muted.clone())])
-                    .wrap(Wrap::None)
-                    .layout(Layout::default().min_width(0)),
+                Node::text([Span::new(line).fg(muted.clone())]).wrap(Wrap::None).layout(Layout::default().min_width(0)),
             );
         }
     }
@@ -545,11 +510,7 @@ fn speed_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
     let success = success_color();
     let warning = warning_color();
     let mut rows = Vec::new();
-    let now_color = if usage.now_display.tone == StreamingTone::Live {
-        success.clone()
-    } else {
-        muted.clone()
-    };
+    let now_color = if usage.now_display.tone == StreamingTone::Live { success.clone() } else { muted.clone() };
     rows.push(metric_row(
         STRINGS.now,
         ValueParts { value: &usage.now_display.value, suffix: &usage.now_display.suffix, trailing: "" },
@@ -595,14 +556,7 @@ fn speed_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
     ));
     if usage.retry_count > 0 {
         let value = usage.retry_count.to_string();
-        rows.push(metric_row(
-            "Retries",
-            ValueParts::text_only(&value),
-            gauge,
-            false,
-            warning.clone(),
-            warning,
-        ));
+        rows.push(metric_row("Retries", ValueParts::text_only(&value), gauge, false, warning.clone(), warning));
     }
     rows
 }
@@ -631,7 +585,14 @@ fn agents_body(usage: &ComputedUsage, gauge: i64) -> Vec<Node> {
             success,
         ));
     }
-    let children: Vec<Node> = usage.sub_rows_at(gauge).iter().map(agent_row).collect();
+    let recomputed;
+    let sub_rows = if gauge == usage.gauge && (usage.subs.is_empty() || usage.sub_rows.len() == usage.subs.len()) {
+        &usage.sub_rows
+    } else {
+        recomputed = usage.sub_rows_at(gauge);
+        &recomputed
+    };
+    let children: Vec<Node> = sub_rows.iter().map(agent_row).collect();
     rows.push(Node::column(children).layout(Layout::default().shrink(false).min_width(0)));
     rows
 }
@@ -684,23 +645,14 @@ fn agent_row(row: &SubAgentRowView) -> Node {
         if !row.tokens.suffix.is_empty() {
             spans.push(Span::new(row.tokens.suffix.clone()).fg(muted.clone()).dim());
         }
-        top_children.push(
-            Node::text(spans).wrap(Wrap::None).layout(Layout::default().shrink(false).margin(Edges {
-                left: TITLE_TOKEN_GAP as i16,
-                ..Edges::default()
-            })),
-        );
+        top_children.push(Node::text(spans).wrap(Wrap::None).layout(
+            Layout::default().shrink(false).margin(Edges { left: TITLE_TOKEN_GAP as i16, ..Edges::default() }),
+        ));
     }
     let top = Node::row(top_children)
         .with_id(format!("usage.agent.{id}.top"))
         .interact(Interact { pointer: true, ..Interact::default() })
-        .layout(
-            Layout::default()
-                .width(Width::Percent(100.0))
-                .height(Width::Cells(1))
-                .shrink(false)
-                .min_width(0),
-        );
+        .layout(Layout::default().width(Width::Percent(100.0)).height(Width::Cells(1)).shrink(false).min_width(0));
 
     let mut detail_children = Vec::new();
     detail_children.push(
@@ -726,10 +678,9 @@ fn agent_row(row: &SubAgentRowView) -> Node {
             spans.push(Span::new(speed.suffix.clone()).fg(muted.clone()).dim());
         }
         detail_children.push(
-            Node::text(spans).wrap(Wrap::None).layout(Layout::default().shrink(false).margin(Edges {
-                left: 1,
-                ..Edges::default()
-            })),
+            Node::text(spans)
+                .wrap(Wrap::None)
+                .layout(Layout::default().shrink(false).margin(Edges { left: 1, ..Edges::default() })),
         );
     }
     if !row.detail_fit.id.is_empty() {
@@ -742,42 +693,24 @@ fn agent_row(row: &SubAgentRowView) -> Node {
                 .on_click(copy)
                 .wrap(Wrap::None)
                 .unselectable()
-                .layout(Layout::default().shrink(false).margin(Edges {
-                    left: 1,
-                    ..Edges::default()
-                })),
+                .layout(Layout::default().shrink(false).margin(Edges { left: 1, ..Edges::default() })),
         );
     }
     if !row.detail_fit.cost.is_empty() {
         detail_children.push(
             Node::text([Span::new(row.detail_fit.cost.clone()).fg(muted.clone())])
                 .wrap(Wrap::None)
-                .layout(Layout::default().shrink(false).margin(Edges {
-                    left: 1,
-                    ..Edges::default()
-                })),
+                .layout(Layout::default().shrink(false).margin(Edges { left: 1, ..Edges::default() })),
         );
     }
     let detail = Node::row(detail_children)
         .with_id(format!("usage.agent.{id}.detail"))
         .interact(Interact { pointer: true, ..Interact::default() })
-        .layout(
-            Layout::default()
-                .width(Width::Percent(100.0))
-                .height(Width::Cells(1))
-                .shrink(false)
-                .min_width(0),
-        );
+        .layout(Layout::default().width(Width::Percent(100.0)).height(Width::Cells(1)).shrink(false).min_width(0));
 
     Node::column(vec![top, detail])
         .with_id(format!("usage.agent.{id}"))
-        .layout(
-            Layout::default()
-                .width(Width::Percent(100.0))
-                .height(Width::Cells(2))
-                .shrink(false)
-                .min_width(0),
-        )
+        .layout(Layout::default().width(Width::Percent(100.0)).height(Width::Cells(2)).shrink(false).min_width(0))
 }
 
 /// Render the complete usage panel (title row, collapsed summaries, and open sections).
@@ -809,60 +742,29 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
                 );
             }
             let open = folds.model;
-            let summary = (!open).then(|| {
-                usage.summary_model(summary_columns(STRINGS.sec_model, None, gauge, inset))
-            });
+            let summary = (!open).then(|| usage.summary_model(summary_columns(STRINGS.sec_model, None, gauge, inset)));
             let section_body = if open { model_body(usage, gauge) } else { Vec::new() };
-            children.push(section(
-                "model",
-                open,
-                STRINGS.sec_model,
-                None,
-                summary,
-                gauge,
-                inset,
-                section_body,
-            ));
+            children.push(section("model", open, STRINGS.sec_model, None, summary, gauge, inset, section_body));
         }
         children
     } else {
         let mut children = Vec::new();
         if usage.sections.cache {
             let open = folds.cache;
-            let summary = (!open).then(|| {
-                usage.summary_cache(summary_columns(STRINGS.sec_cache, None, gauge, inset), input.cache_ttl)
-            });
+            let summary = (!open)
+                .then(|| usage.summary_cache(summary_columns(STRINGS.sec_cache, None, gauge, inset), input.cache_ttl));
             let section_body = if open { cache_body(usage, input.cache_ttl, gauge) } else { Vec::new() };
-            children.push(section(
-                "cache",
-                open,
-                STRINGS.sec_cache,
-                None,
-                summary,
-                gauge,
-                inset,
-                section_body,
-            ));
+            children.push(section("cache", open, STRINGS.sec_cache, None, summary, gauge, inset, section_body));
         }
         if usage.sections.usage {
             if input.ttl_only {
                 children.push(Node::keep("usage.section.usage"));
             } else {
                 let open = folds.usage;
-                let summary = (!open).then(|| {
-                    usage.summary_session(summary_columns(STRINGS.sec_usage, None, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_session(summary_columns(STRINGS.sec_usage, None, gauge, inset)));
                 let section_body = if open { session_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "usage",
-                    open,
-                    STRINGS.sec_usage,
-                    None,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("usage", open, STRINGS.sec_usage, None, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.context {
@@ -870,20 +772,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
                 children.push(Node::keep("usage.section.context"));
             } else {
                 let open = folds.context;
-                let summary = (!open).then(|| {
-                    usage.summary_context(summary_columns(STRINGS.sec_context, None, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_context(summary_columns(STRINGS.sec_context, None, gauge, inset)));
                 let section_body = if open { context_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "context",
-                    open,
-                    STRINGS.sec_context,
-                    None,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("context", open, STRINGS.sec_context, None, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.tools && !usage.tools.is_empty() {
@@ -892,20 +784,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
             } else {
                 let suffix = usage.tools_header_suffix.as_deref();
                 let open = folds.tools;
-                let summary = (!open).then(|| {
-                    usage.summary_tools(summary_columns(STRINGS.sec_tools, suffix, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_tools(summary_columns(STRINGS.sec_tools, suffix, gauge, inset)));
                 let section_body = if open { tools_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "tools",
-                    open,
-                    STRINGS.sec_tools,
-                    suffix,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("tools", open, STRINGS.sec_tools, suffix, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.skills && !usage.skills.is_empty() {
@@ -914,20 +796,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
             } else {
                 let suffix = usage.skills_header_suffix.as_deref();
                 let open = folds.skills;
-                let summary = (!open).then(|| {
-                    usage.summary_skills(summary_columns(STRINGS.sec_skills, suffix, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_skills(summary_columns(STRINGS.sec_skills, suffix, gauge, inset)));
                 let section_body = if open { skills_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "skills",
-                    open,
-                    STRINGS.sec_skills,
-                    suffix,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("skills", open, STRINGS.sec_skills, suffix, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.speed {
@@ -935,20 +807,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
                 children.push(Node::keep("usage.section.speed"));
             } else {
                 let open = folds.speed;
-                let summary = (!open).then(|| {
-                    usage.summary_speed(summary_columns(STRINGS.sec_speed, None, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_speed(summary_columns(STRINGS.sec_speed, None, gauge, inset)));
                 let section_body = if open { speed_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "speed",
-                    open,
-                    STRINGS.sec_speed,
-                    None,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("speed", open, STRINGS.sec_speed, None, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.model && !usage.model_short.is_empty() {
@@ -956,20 +818,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
                 children.push(Node::keep("usage.section.model"));
             } else {
                 let open = folds.model;
-                let summary = (!open).then(|| {
-                    usage.summary_model(summary_columns(STRINGS.sec_model, None, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_model(summary_columns(STRINGS.sec_model, None, gauge, inset)));
                 let section_body = if open { model_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "model",
-                    open,
-                    STRINGS.sec_model,
-                    None,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("model", open, STRINGS.sec_model, None, summary, gauge, inset, section_body));
             }
         }
         if usage.sections.agents && !usage.subs.is_empty() {
@@ -978,20 +830,10 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
             } else {
                 let suffix = usage.subs_header_suffix.as_deref();
                 let open = folds.agents;
-                let summary = (!open).then(|| {
-                    usage.summary_agents(summary_columns(STRINGS.sec_agents, suffix, gauge, inset))
-                });
+                let summary =
+                    (!open).then(|| usage.summary_agents(summary_columns(STRINGS.sec_agents, suffix, gauge, inset)));
                 let section_body = if open { agents_body(usage, gauge) } else { Vec::new() };
-                children.push(section(
-                    "agents",
-                    open,
-                    STRINGS.sec_agents,
-                    suffix,
-                    summary,
-                    gauge,
-                    inset,
-                    section_body,
-                ));
+                children.push(section("agents", open, STRINGS.sec_agents, suffix, summary, gauge, inset, section_body));
             }
         }
         children
@@ -1020,49 +862,29 @@ pub fn panel(input: &ViewInput<'_>) -> Node {
         if panel_open {
             outer.push(Node::column(body).gap(1));
         }
-        Node::column(outer)
-            .with_id(PANEL_ID)
-            .layout(Layout::default().width(Width::Percent(100.0)).min_width(0))
+        Node::column(outer).with_id(PANEL_ID).layout(Layout::default().width(Width::Percent(100.0)).min_width(0))
     }
 }
 
 fn detail_line(label: &str, value: &str, value_color: Color, label_color: Color) -> Node {
-    Node::text(vec![Span::new(label).fg(label_color), Span::new(value).fg(value_color)])
-        .wrap(Wrap::Word)
-        .unselectable()
+    Node::text(vec![Span::new(label).fg(label_color), Span::new(value).fg(value_color)]).wrap(Wrap::Word).unselectable()
 }
 
 /// Render the sub-agent tooltip overlay.
 pub fn tooltip(input: &TooltipInput<'_>) -> v2::Node {
     let contrast = matches!(input.popup_style, AgentPopupStyle::Contrast | AgentPopupStyle::ContrastBorder);
     let bordered = matches!(input.popup_style, AgentPopupStyle::Border | AgentPopupStyle::ContrastBorder);
-    let background: Color =
-        Color::from(if contrast { "background.raised.high" } else { "background.raised.base" });
+    let background: Color = Color::from(if contrast { "background.raised.high" } else { "background.raised.base" });
     let muted = muted_color();
     let text = text_color();
     let mut rows = Vec::new();
     match &input.kind {
         TooltipKind::Id => {
-            rows.push(
-                Node::text([Span::new("Session ID:")])
-                    .fg(muted.clone())
-                    .wrap(Wrap::Word)
-                    .unselectable(),
-            );
-            rows.push(
-                Node::text([Span::new(input.session_id)])
-                    .fg(text.clone())
-                    .wrap(Wrap::Word)
-                    .unselectable(),
-            );
+            rows.push(Node::text([Span::new("Session ID:")]).fg(muted.clone()).wrap(Wrap::Word).unselectable());
+            rows.push(Node::text([Span::new(input.session_id)]).fg(text.clone()).wrap(Wrap::Word).unselectable());
         }
         TooltipKind::Title => {
-            rows.push(
-                Node::text([Span::new(input.title)])
-                    .fg(text.clone())
-                    .wrap(Wrap::Word)
-                    .unselectable(),
-            );
+            rows.push(Node::text([Span::new(input.title)]).fg(text.clone()).wrap(Wrap::Word).unselectable());
             rows.push(detail_line("Agent: ", input.agent, text.clone(), muted.clone()));
             rows.push(detail_line("Session ID: ", input.session_id, text.clone(), muted.clone()));
             let raw_model = input.model;
@@ -1079,12 +901,7 @@ pub fn tooltip(input: &TooltipInput<'_>) -> v2::Node {
         .bg(background)
         .padding(padding.0, padding.1)
         .clip()
-        .layout(
-            Layout::default()
-                .width(Width::Cells(width))
-                .max_width(Width::Cells(width))
-                .min_width(0),
-        );
+        .layout(Layout::default().width(Width::Cells(width)).max_width(Width::Cells(width)).min_width(0));
     if bordered {
         node = node.border(Border::new().color(border_color()));
     }
@@ -1095,41 +912,24 @@ pub fn tooltip(input: &TooltipInput<'_>) -> v2::Node {
 pub fn menu(popup_style: AgentPopupStyle, width: u16) -> v2::Node {
     let contrast = matches!(popup_style, AgentPopupStyle::Contrast | AgentPopupStyle::ContrastBorder);
     let border_style = matches!(popup_style, AgentPopupStyle::Border | AgentPopupStyle::ContrastBorder);
-    let background: Color =
-        Color::from(if contrast { "background.raised.high" } else { "background.raised.base" });
-    let highlight: Color =
-        Color::from(if contrast { "background.raised.max" } else { "background.raised.high" });
+    let background: Color = Color::from(if contrast { "background.raised.high" } else { "background.raised.base" });
+    let highlight: Color = Color::from(if contrast { "background.raised.max" } else { "background.raised.high" });
     let available = if width == 0 { MENU_WIDTH } else { width };
     let right_inset = if border_style && available >= MENU_WIDTH - 1 { 1 } else { 0 };
     let menu_width = MENU_WIDTH.min(available.saturating_sub(right_inset)).max(1);
     let frame = border_style && right_inset > 0 && menu_width == MENU_WIDTH;
     let row_padding: u16 = if frame || menu_width < MENU_WIDTH { 0 } else { 1 };
     let row = |label: &str, id: &str| {
-        Node::column(vec![
-            Node::text([Span::new(label)]).fg(text_color()).wrap(Wrap::None).unselectable(),
-        ])
-        .with_id(id)
-        .padding_sides(Edges {
-            left: row_padding as i16,
-            right: row_padding as i16,
-            top: 0,
-            bottom: 0,
-        })
-        .interact(Interact { pointer: true, hover: Some(highlight.clone()), ..Interact::default() })
-        .layout(Layout::default().height(Width::Cells(1)).shrink(false).min_width(0))
+        Node::column(vec![Node::text([Span::new(label)]).fg(text_color()).wrap(Wrap::None).unselectable()])
+            .with_id(id)
+            .padding_sides(Edges { left: row_padding as i16, right: row_padding as i16, top: 0, bottom: 0 })
+            .interact(Interact { pointer: true, hover: Some(highlight.clone()), ..Interact::default() })
+            .layout(Layout::default().height(Width::Cells(1)).shrink(false).min_width(0))
     };
-    let mut node = Node::column(vec![
-        row("Open", MENU_OPEN_ID),
-        row("Copy Session ID", MENU_COPY_ID),
-    ])
-    .with_id(MENU_ID)
-    .bg(background)
-    .layout(
-        Layout::default()
-            .width(Width::Cells(menu_width))
-            .max_width(Width::Cells(menu_width))
-            .min_width(0),
-    );
+    let mut node = Node::column(vec![row("Open", MENU_OPEN_ID), row("Copy Session ID", MENU_COPY_ID)])
+        .with_id(MENU_ID)
+        .bg(background)
+        .layout(Layout::default().width(Width::Cells(menu_width)).max_width(Width::Cells(menu_width)).min_width(0));
     if frame {
         node = node.border(Border::new().color(border_color()));
     }
@@ -1152,10 +952,7 @@ mod tests {
 
     #[test]
     fn hex_ink_parses_to_rgba() {
-        assert_eq!(
-            ink_color(&Ink::hex("#4d6bfe")),
-            Color::from(Rgba::new(0x4d, 0x6b, 0xfe, 0xff))
-        );
+        assert_eq!(ink_color(&Ink::hex("#4d6bfe")), Color::from(Rgba::new(0x4d, 0x6b, 0xfe, 0xff)));
         assert_eq!(ink_color(&Ink::hex("not-a-color")), text_color());
     }
 }

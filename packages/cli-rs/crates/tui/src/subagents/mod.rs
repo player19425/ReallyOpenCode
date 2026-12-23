@@ -181,10 +181,20 @@ impl<'a> Family<'a> {
         let working = subtree.iter().filter(|member| self.working(state, member)).count();
         let mut inside: HashSet<&str> = subtree.into_iter().chain([id]).collect();
         let known = inside.len();
-        // A subagent an unloaded one started is inside too, so each one placed may place another.
-        let mut unplaced = self.unplaced.clone();
-        while let Some(at) = unplaced.iter().position(|(_, starter)| inside.contains(starter)) {
-            inside.insert(unplaced.swap_remove(at).0);
+        // A subagent an unloaded one started is inside too, so each one placed may place another. Index by starter
+        // once (linear) instead of scanning the whole unplaced list per placement (quadratic on large families).
+        let mut by_starter: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, starter) in &self.unplaced {
+            by_starter.entry(*starter).or_default().push(*child);
+        }
+        let mut queue: Vec<&str> = inside.iter().copied().collect();
+        while let Some(current) = queue.pop() {
+            let Some(children) = by_starter.get(current) else { continue };
+            for child in children {
+                if inside.insert(*child) {
+                    queue.push(*child);
+                }
+            }
         }
         working + inside.len() - known
     }

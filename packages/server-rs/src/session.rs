@@ -1050,9 +1050,7 @@ impl SessionService {
     }
 
     fn touch_session(&self, id: &str, now: f64) -> ApiResult<()> {
-        let mut session = self.load_session(id)?;
-        set_time_field(&mut session, "updated", json!(now));
-        self.db.upsert_session(&session)?;
+        self.db.touch_session(id, now)?;
         Ok(())
     }
 
@@ -1064,27 +1062,9 @@ impl SessionService {
         data: Value,
         version: i64,
     ) -> ApiResult<Value> {
-        let seq = self
+        let event = self
             .db
-            .list_events(session_id, 0)?
-            .last()
-            .map(|(seq, _)| *seq)
-            .unwrap_or(0)
-            + 1;
-        let location = self
-            .db
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .and_then(|session| {
-                session
-                    .pointer("/location/directory")
-                    .and_then(Value::as_str)
-                    .map(|dir| json!({ "directory": dir }))
-            });
-        let durable = json!({ "aggregateID": session_id, "seq": seq, "version": version });
-        let event = EventBus::make_event(event_type, data, location, Some(durable));
-        self.db.append_event(session_id, &event)?;
+            .append_durable_event(session_id, event_type, data, version)?;
         self.events.publish(event.clone());
         Ok(event)
     }

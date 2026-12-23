@@ -23,10 +23,26 @@ const AUTO_USAGE_SHARE: f64 = 0.80;
 /// Rough token estimate for a stored message list: a quarter of the JSON text plus per-message
 /// overhead.
 pub(crate) fn estimate_context_tokens(messages: &[Value]) -> usize {
-    let chars: usize = messages
-        .iter()
-        .map(|message| message.to_string().chars().count())
-        .sum();
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // Count Unicode scalar values without materializing the serialized JSON.
+            self.0 += buf.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut chars = 0usize;
+    for message in messages {
+        let mut counter = Counter(0);
+        if serde_json::to_writer(&mut counter, message).is_ok() {
+            chars += counter.0;
+        } else {
+            chars += message.to_string().chars().count();
+        }
+    }
     chars / 4 + messages.len() * 8
 }
 
@@ -129,12 +145,13 @@ pub(crate) fn should_auto_compact(
         return false;
     };
     let limit = limit as f64;
-    if estimate_context_tokens(messages) as f64 > limit * AUTO_ESTIMATE_SHARE {
-        return true;
-    }
-    last_usage_input
+    if last_usage_input
         .filter(|usage| usage.is_finite() && *usage > 0.0)
         .is_some_and(|usage| usage > limit * AUTO_USAGE_SHARE)
+    {
+        return true;
+    }
+    estimate_context_tokens(messages) as f64 > limit * AUTO_ESTIMATE_SHARE
 }
 
 fn starts_with_tool_result(message: Option<&Value>) -> bool {

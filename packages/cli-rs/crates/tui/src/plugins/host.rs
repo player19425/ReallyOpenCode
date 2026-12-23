@@ -1095,6 +1095,10 @@ impl abi::Read for Reader<'_> {
         self.tui.plugins.entries().into_iter().map(entry).collect()
     }
 
+    fn plugin_active(&self, id: &str) -> bool {
+        self.tui.plugins.has_active(id)
+    }
+
     fn setting(&self, name: &str) -> Option<Value> {
         // The setting that shows the session's cost in the prompt footer. A constant, so the event-name scan
         // (`api-types/tests/event_names.rs`) does not read the comparison as an event.
@@ -1117,7 +1121,8 @@ impl abi::Read for Reader<'_> {
             if self.built_in != Some(super::prompt_footer::ID) {
                 return None;
             }
-            return Some(Value::Bool(crate::routes::session::grouping::quiet(&self.tui.settings.info())));
+            let resolved = self.tui.settings.config();
+            return Some(Value::Bool(crate::routes::session::grouping::quiet(&resolved.info)));
         }
         // Whether the reader scrolled a session's transcript up from Quiet's live line, `session.away.<id>`, where the
         // footer shows its pill again. Only the built-in footer gets it.
@@ -1165,9 +1170,29 @@ impl abi::Read for Reader<'_> {
             let id = crate::frame::ring::image(self.tui, percent.parse().ok()?, abi::Rgba::parse(color)?)?;
             return Some(Value::from(id));
         }
-        let path = setting_path(name)?;
-        let config = self.tui.settings.info().to_value();
-        path.iter().try_fold(&config, |value, key| value.get(key)).filter(|value| !value.is_null()).cloned()
+        if abi::SETTINGS.contains(&name) {
+            // Read the named setting straight from the borrowed config: no whole-Info clone or JSON tree.
+            let resolved = self.tui.settings.config();
+            let info = &resolved.info;
+            return match name {
+                "prompt.hints" => info.prompt.as_ref().and_then(|prompt| prompt.hints).map(Value::Bool),
+                "diffs.fullscreen" => info.diffs.as_ref().and_then(|diffs| diffs.fullscreen).map(Value::Bool),
+                "diffs.tree" => info.diffs.as_ref().and_then(|diffs| diffs.tree).map(Value::Bool),
+                "diffs.single" => info.diffs.as_ref().and_then(|diffs| diffs.single).map(Value::Bool),
+                "diffs.source" => info
+                    .diffs
+                    .as_ref()
+                    .and_then(|diffs| diffs.source.as_ref())
+                    .and_then(|value| serde_json::to_value(value).ok()),
+                "diffs.view" => info
+                    .diffs
+                    .as_ref()
+                    .and_then(|diffs| diffs.view.as_ref())
+                    .and_then(|value| serde_json::to_value(value).ok()),
+                _ => None,
+            };
+        }
+        None
     }
 
     fn image_size(&self, bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1417,7 +1442,7 @@ fn is_usage_target(target: &str) -> bool {
         || name.starts_with("opencode-tui-usage@")
         || name.ends_with("/opencode-tui-usage")
         || name == super::usage::ID
-} 
+}
 
 pub fn host(tui: &Rc<Tui>) -> Rc<dyn Host> {
     tui.clone()

@@ -108,6 +108,12 @@ pub fn load_startup(options: Option<&Value>, paths: Option<ConfigPaths>) -> Load
     let Some(paths) = paths else {
         return LoadResult::default();
     };
+    load_external(&paths)
+}
+
+/// Reload of the external config files only: never re-reads `cli.json` or acquires its lock, since the entry
+/// was already resolved at startup.
+pub fn load_external(paths: &ConfigPaths) -> LoadResult {
     let mut preferred_error = None;
     if paths.preferred.exists() {
         match std::fs::read_to_string(&paths.preferred) {
@@ -115,7 +121,7 @@ pub fn load_startup(options: Option<&Value>, paths: Option<ConfigPaths>) -> Load
                 return LoadResult {
                     source: Some(ConfigSource::File { path: paths.preferred.clone(), text }),
                     error: None,
-                    paths: Some(paths),
+                    paths: Some(paths.clone()),
                 };
             }
             Err(error) => {
@@ -132,7 +138,7 @@ pub fn load_startup(options: Option<&Value>, paths: Option<ConfigPaths>) -> Load
                 return LoadResult {
                     source: Some(ConfigSource::File { path: fallback.clone(), text }),
                     error: preferred_error,
-                    paths: Some(paths),
+                    paths: Some(paths.clone()),
                 };
             }
             Err(error) => {
@@ -140,7 +146,7 @@ pub fn load_startup(options: Option<&Value>, paths: Option<ConfigPaths>) -> Load
             }
         }
     }
-    LoadResult { source: None, error: preferred_error, paths: Some(paths) }
+    LoadResult { source: None, error: preferred_error, paths: Some(paths.clone()) }
 }
 
 /// The raw startup text for a source, for callers that normalize with a parser.

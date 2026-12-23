@@ -147,6 +147,8 @@ struct Footer {
     away: String,
     /// What the host answers Quiet's settled running label under, `session.quiet_status.<id>`.
     status_key: String,
+    /// Shortcut labels cached across changes that do not alter the keymap.
+    keys: Option<Keys>,
     shown: Option<Model>,
 }
 
@@ -256,6 +258,11 @@ impl Footer {
         if fresh || changed.local {
             self.hints = read.setting("prompt.hints").and_then(|value| value.as_bool()) != Some(false);
             self.quiet = read.setting(QUIET) == Some(serde_json::Value::Bool(true));
+            self.keys =
+                Some(Keys { agents: read.shortcut("agent.cycle"), commands: read.shortcut("command.palette.show") });
+        } else if self.keys.is_none() {
+            self.keys =
+                Some(Keys { agents: read.shortcut("agent.cycle"), commands: read.shortcut("command.palette.show") });
         }
         // A session's parent never changes, so its info is read once it is there.
         if self.child.is_none() {
@@ -289,8 +296,7 @@ impl Footer {
             shells: last.map_or(0, |last| last.shells),
             goal: input.session_id.as_deref().and_then(|session| goals.goal(session)),
             usage: self.printed,
-            // A key read costs, and the footer reads them with each change batch.
-            keys: Keys { agents: read.shortcut("agent.cycle"), commands: read.shortcut("command.palette.show") },
+            keys: self.keys.clone().unwrap_or_default(),
             // A read-only child's strip keeps only its numbers; its keys sit beside them.
             hints: self.hints && !child,
             quiet,
@@ -311,10 +317,7 @@ impl Footer {
             interactive: read.interactive(),
             home: input.session_id.is_none(),
             sidebar: input.session_id.as_ref().is_some_and(|session| sidebars.borrow().contains(session))
-                && read
-                    .plugins()
-                    .iter()
-                    .any(|plugin| plugin.id == CONTEXT && plugin.status == abi::PluginStatus::Active),
+                && read.plugin_active(CONTEXT),
             cost: read.setting(COST) == Some(serde_json::Value::Bool(true)),
             hovered,
             glyphs: match Glyphs::read(read) {
