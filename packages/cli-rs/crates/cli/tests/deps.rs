@@ -100,7 +100,7 @@ const LAYERS: [&[Crate]; 6] = [
         ("mini", &["api", "local", "store", "tui-ui", "util"], &[]),
         (
             "tui",
-            &["api", "drive", "local", "plugin", "store", "tui-ui", "util"],
+            &["api", "drive", "local", "plugin", "service", "store", "tui-ui", "util"],
             &["latex", "mermaid", "parity", "plugin-abi"],
         ),
     ],

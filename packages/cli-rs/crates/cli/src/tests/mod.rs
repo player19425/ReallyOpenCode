@@ -22,6 +22,29 @@ fn service_set_keeps_the_value_out_of_the_logged_arguments() {
     }
 }
 
+#[test]
+fn server_password_and_pairing_code_stay_out_of_logged_arguments() {
+    let cases: [(&[&str], &[&str]); 4] = [
+        (
+            &["server", "add", "prod", "--password", "not-in-log"],
+            &["server", "add", "prod", "--password", "<redacted>"],
+        ),
+        (&["server", "add", "prod", "--password=not-in-log"], &["server", "add", "prod", "<redacted>"]),
+        (
+            &["server", "pair", "https://x.test/auth/connect/CODE", "--name", "prod"],
+            &["server", "pair", "<redacted>", "--name", "prod"],
+        ),
+        (
+            &["connect", "CODE", "--url", "http://127.0.0.1:4096"],
+            &["connect", "<redacted>", "--url", "http://127.0.0.1:4096"],
+        ),
+    ];
+    for (args, logged) in cases {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        assert_eq!(crate::logged_args(&args), logged);
+    }
+}
+
 /// The first line where `expected` and `actual` differ, with its neighbors, for a readable failure.
 fn lines_diff(expected: &str, actual: &str) -> String {
     let expected: Vec<&str> = expected.split('\n').collect();

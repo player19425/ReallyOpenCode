@@ -41,7 +41,14 @@ fn typescript_view(help: &str) -> String {
             flags.chain(subs)
         })
         .collect();
-    help.split_inclusive('\n').filter(|line| !own.iter().any(|own| strip(line).starts_with(own.as_str()))).collect()
+    help.split_inclusive('\n')
+        .filter(|line| {
+            let line = strip(line);
+            !own.iter().any(|own| {
+                line.strip_prefix(own.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\n']))
+            })
+        })
+        .collect()
 }
 
 #[test]

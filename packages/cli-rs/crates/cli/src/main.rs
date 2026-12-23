@@ -11,6 +11,7 @@ mod prompt;
 mod signals;
 mod telemetry;
 mod wizard;
+mod worker;
 
 #[cfg(test)]
 mod tests;
@@ -84,13 +85,55 @@ fn main() -> ExitCode {
     exit(result)
 }
 
-/// `service set <key> <value>` and `service set env <name> <value>` carry secrets such as the password or a provider
-/// key; the logged arguments keep the values out. Flags and their values may come first, so the pair is found anywhere.
+/// `service set` carries secrets such as the password or a provider key; `server add --password` and `server pair` /
+/// `connect` carry passwords and one-time codes. The logged arguments keep those values out.
 fn logged_args(args: &[String]) -> Vec<&str> {
     let set = args.windows(2).position(|pair| pair[0] == "service" && pair[1] == "set");
-    let kept =
+    let service_kept =
         set.map_or(args.len(), |set| set + if args.get(set + 2).is_some_and(|arg| arg == "env") { 4 } else { 3 });
-    args.iter().enumerate().map(|(index, arg)| if index < kept { arg.as_str() } else { "<redacted>" }).collect()
+    let pair_at = args
+        .windows(2)
+        .position(|pair| pair[0] == "server" && pair[1] == "pair")
+        .map(|index| index + 2)
+        .or_else(|| args.iter().position(|arg| arg == "connect").map(|index| index + 1));
+    let mut redacted = vec![false; args.len()];
+    for index in service_kept..args.len() {
+        redacted[index] = true;
+    }
+    if let Some(pair_at) = pair_at {
+        let mut index = pair_at;
+        let mut positional = false;
+        while index < args.len() {
+            let arg = args[index].as_str();
+            if arg == "--name" || arg == "--url" {
+                index += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                index += 1;
+                continue;
+            }
+            if !positional {
+                redacted[index] = true;
+                positional = true;
+            }
+            index += 1;
+        }
+    }
+    let mut after_password = false;
+    for (index, arg) in args.iter().enumerate() {
+        if after_password {
+            redacted[index] = true;
+            after_password = false;
+            continue;
+        }
+        if arg == "--password" {
+            after_password = true;
+        } else if arg.starts_with("--password=") {
+            redacted[index] = true;
+        }
+    }
+    args.iter().enumerate().map(|(index, arg)| if redacted[index] { "<redacted>" } else { arg.as_str() }).collect()
 }
 
 fn exit(result: error::Result<()>) -> ExitCode {

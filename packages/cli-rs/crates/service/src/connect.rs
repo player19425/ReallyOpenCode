@@ -6,6 +6,7 @@ use opencode_api::transport::Transport;
 use opencode_local::channel::Channels;
 use opencode_local::paths::Paths;
 use opencode_local::registration;
+use opencode_local::servers::{self, Profile, ProfileKind};
 use opencode_local::service_config::{self, ServiceConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,7 +115,7 @@ impl Env {
 }
 
 /// A server the client can use.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Connection {
     pub endpoint: Endpoint,
     /// The version the server reported.
@@ -122,6 +123,8 @@ pub struct Connection {
     pub source: Source,
     /// A warning already printed for an explicit server. A discovered service's version mismatch is only logged.
     pub warning: Option<String>,
+    /// The server profile this connection used, when it came from one.
+    pub profile: Option<Profile>,
 }
 
 /// Where the server came from.
@@ -182,17 +185,23 @@ pub async fn resolve(
     if options.server.is_some() && options.standalone {
         return Err(Error::new("--server and --standalone cannot be combined"));
     }
+    if options.standalone {
+        return start_standalone(env).await;
+    }
     if let Some(url) = &options.server {
+        if let Some(connection) = profile_connection(transport.clone(), paths, env, options, url).await? {
+            return Ok(connection);
+        }
         let endpoint = Endpoint::new(url, env.password.clone());
         let version = server_version(transport, &endpoint).await?;
         let warning = mismatch(env, &endpoint, &version, options);
         if let Some(warning) = &warning {
             eprintln!("{warning}");
         }
-        return Ok(Connection { endpoint, version, source: Source::Server, warning });
+        return Ok(Connection { endpoint, version, source: Source::Server, warning, profile: None });
     }
-    if options.standalone {
-        return start_standalone(env).await;
+    if let Some(connection) = active_profile_connection(transport.clone(), paths, env, options).await? {
+        return Ok(connection);
     }
     let channels = Channels::from_vars(|name| match name {
         "OPENCODE_CHANNEL" => env.channel.clone().map(Into::into),
@@ -246,7 +255,72 @@ pub async fn resolve(
         version,
         source: Source::Service { channel: found.channel, file: found.file, pid },
         warning: None,
+        profile: None,
     })
+}
+
+// A profile name/id, or an active profile, replaces the ordinary service path. A raw URL falls back to the
+// existing explicit `--server` path.
+async fn profile_connection(
+    transport: Arc<dyn Transport>,
+    paths: &Paths,
+    env: &Env,
+    options: &Options,
+    value: &str,
+) -> Result<Option<Connection>, Error> {
+    let resolved = servers::resolve_arg(paths, value).map_err(profile_error)?;
+    let Some((url, credential, profile)) = resolved.filter(|(_, _, profile)| !profile.id.is_empty()) else {
+        return Ok(None);
+    };
+    connect_profile(transport, paths, env, options, url, credential, profile).await.map(Some)
+}
+
+async fn active_profile_connection(
+    transport: Arc<dyn Transport>,
+    paths: &Paths,
+    env: &Env,
+    options: &Options,
+) -> Result<Option<Connection>, Error> {
+    let Some(profile) = servers::active(paths).map_err(profile_error)? else { return Ok(None) };
+    let secret = servers::secret(paths, &profile.id).map_err(profile_error)?;
+    let credential = secret.and_then(|secret| secret.value().map(str::to_owned));
+    connect_profile(transport, paths, env, options, profile.url.clone(), credential, profile).await.map(Some)
+}
+
+async fn connect_profile(
+    transport: Arc<dyn Transport>,
+    paths: &Paths,
+    env: &Env,
+    options: &Options,
+    remote_url: String,
+    credential: Option<String>,
+    profile: Profile,
+) -> Result<Connection, Error> {
+    let url = if profile.kind == ProfileKind::Ssh {
+        let tunnel = crate::tunnel::ensure_tunnel(paths, &profile)
+            .map_err(|error| Error::new(format!("SSH tunnel for \"{}\" failed: {error}", profile.name)))?;
+        local_url(&remote_url, tunnel.local_port)?
+    } else {
+        remote_url
+    };
+    let endpoint = Endpoint::new(url, credential.or_else(|| env.password.clone()));
+    let version = server_version(transport, &endpoint).await?;
+    let warning = mismatch(env, &endpoint, &version, options);
+    if let Some(warning) = &warning {
+        eprintln!("{warning}");
+    }
+    Ok(Connection { endpoint, version, source: Source::Server, warning, profile: Some(profile) })
+}
+
+fn local_url(remote: &str, local_port: u16) -> Result<String, Error> {
+    let parsed = opencode_api::js::parse_url(remote).map_err(|error| Error::new(format!("{remote}: {error}")))?;
+    let path = parsed.path().trim_end_matches('/');
+    let query = parsed.query().filter(|query| !query.is_empty()).map(|query| format!("?{query}")).unwrap_or_default();
+    Ok(format!("{}://127.0.0.1:{local_port}{path}{query}", parsed.scheme()))
+}
+
+fn profile_error(error: servers::Error) -> Error {
+    Error::new(format!("Failed to read server profiles: {error}"))
 }
 
 /// Rediscovers the registered service after disconnecting, starting one quietly if necessary.
@@ -381,6 +455,7 @@ async fn start_standalone(env: &Env) -> Result<Connection, Error> {
         version: String::new(),
         source: Source::Standalone(Arc::new(server)),
         warning: None,
+        profile: None,
     })
 }
 
@@ -483,8 +558,13 @@ mod tests {
     // Expected (js-host-runtime): a service's executable is its process's, as Linux tells it; `--server` has none.
     #[test]
     fn a_services_executable_is_its_processs() {
-        let connection =
-            |source| Connection { endpoint: Endpoint::new(URL, None), version: String::new(), source, warning: None };
+        let connection = |source| Connection {
+            endpoint: Endpoint::new(URL, None),
+            version: String::new(),
+            source,
+            warning: None,
+            profile: None,
+        };
         assert_eq!(connection(Source::Server).executable(), None);
         let service = Source::Service { channel: "oc-x".to_owned(), file: PathBuf::new(), pid: std::process::id() };
         let found = connection(service).executable();
@@ -680,6 +760,48 @@ mod tests {
         let text = message(result);
         assert!(text.starts_with("Failed to start server: /nonexistent/opencode-ts: "), "{text}");
         assert!(!kept);
+    }
+
+    #[tokio::test]
+    async fn an_active_profile_or_explicit_profile_name_connects_with_its_secret() {
+        use opencode_local::servers::{self, Profile, ProfileKind, Secret};
+
+        let dir = opencode_util::temp::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let profile = Profile {
+            id: String::new(),
+            name: "prod".into(),
+            url: "https://example.com".into(),
+            kind: ProfileKind::Direct,
+            ssh: None,
+            remote_port: None,
+            local_port: None,
+            directory: None,
+            storage_key: String::new(),
+            last_info: None,
+        };
+        let saved = servers::upsert(&paths, profile, Some(Secret::token("tok"))).unwrap();
+        let info_url = "https://example.com/api/info";
+        let token = opencode_api::client::Auth::password("tok").token();
+        let server = Arc::new(Server::default().reply(info_url, Reply::json(200, HEALTH)));
+        let transport: Arc<dyn Transport> = server.clone();
+        // Active profile applies when no --server is given.
+        servers::set_active(&paths, Some("prod")).unwrap();
+        let options = |server: Option<&str>| Options {
+            server: server.map(str::to_owned),
+            client_version: "2.0.0".into(),
+            ..options(server)
+        };
+        let connection = resolve(transport.clone(), &paths, &Env::default(), &options(None)).await.unwrap();
+        assert_eq!(connection.endpoint.url, "https://example.com");
+        assert_eq!(connection.profile.as_ref().unwrap().id, saved.id);
+        assert_eq!(server.requests()[0].1.as_deref(), Some(format!("Basic {token}").as_str()));
+        // An explicit profile name works too, and `server use local` clears the active profile.
+        let explicit = resolve(transport.clone(), &paths, &Env::default(), &options(Some("prod"))).await.unwrap();
+        assert_eq!(explicit.profile.unwrap().name, "prod");
+        servers::set_active(&paths, Some("local")).unwrap();
+        let error = resolve(transport, &paths, &missing_ts(), &options(None)).await.unwrap_err();
+        assert!(error.message.starts_with("Failed to start server:"), "{}", error.message);
     }
 
     #[tokio::test]

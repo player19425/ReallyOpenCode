@@ -14,9 +14,10 @@ use crate::state::AppState;
 
 /// Build the complete API router. Every route is wrapped with optional Basic authentication and permissive CORS.
 pub fn router(state: AppState) -> Router {
-    let api = Router::new()
+    let protected = Router::new()
         // Server & location
         .route("/api/info", get(handlers::server_info))
+        .route("/api/pair", post(handlers::server_pair))
         .route("/api/event", get(event::subscribe))
         .route("/api/location", get(handlers::location_get))
         .route("/api/location/reload", post(handlers::location_reload))
@@ -41,6 +42,22 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/integration/{integrationID}",
             get(handlers::integration_get),
+        )
+        .route(
+            "/api/integration/{integrationID}/connect/key",
+            post(handlers::integration_connect_key),
+        )
+        .route(
+            "/api/credential",
+            get(handlers::credential_list).post(handlers::credential_create),
+        )
+        .route(
+            "/api/credential/{credentialID}",
+            patch(handlers::credential_update).delete(handlers::credential_remove),
+        )
+        .route(
+            "/api/credential/{credentialID}/activate",
+            post(handlers::credential_activate),
         )
         .route("/api/mcp", get(handlers::mcp_list))
         .route("/api/mcp/resource", get(handlers::mcp_resources))
@@ -148,6 +165,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/session/{sessionID}/revert/commit",
             post(handlers::session_no_content),
+        )
+        .route("/api/experimental/worker", get(handlers::worker_list))
+        .route("/api/experimental/worker/poll", post(handlers::worker_poll))
+        .route(
+            "/api/experimental/worker/result",
+            post(handlers::worker_result),
         )
         .route("/api/experimental/job", get(handlers::job_list))
         .route(
@@ -257,9 +280,11 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
-        ))
+        ));
+    let public = Router::new().route("/auth/connect/{code}", get(handlers::server_connect));
+    protected
+        .merge(public)
         .layer(CorsLayer::permissive())
         .fallback(handlers::not_found)
-        .with_state(state);
-    api
+        .with_state(state)
 }

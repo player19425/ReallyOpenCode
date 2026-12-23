@@ -9,10 +9,8 @@ use std::time::Duration;
 use opencode_api::client::Client;
 use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 use opencode_local::model_pref::Model;
-use opencode_local::storage::Storage;
 use opencode_parity::fixtures_dir;
 use opencode_store::{Data, Options as StoreOptions};
-use opencode_tui::dialogs::go_upsell::{self, Offer};
 use opencode_tui::dialogs::model;
 use opencode_tui::dialogs::{agent, usage, usage_model, variant};
 use opencode_tui::local::{Files, Local};
@@ -301,45 +299,6 @@ fn a_vendor_limit_names_its_vendors_and_its_price_floor() {
     let named =
         kit.app.wait_until(WAIT, || words().contains("Anthropic, OpenAI, and xAI models over $1,234.50 per 1M"));
     assert!(named, "{}", kit.app.text());
-}
-
-#[test]
-fn go_upsell_matches_typescript_when_compact() {
-    let kit = kit(80, 20);
-    go_upsell::show(&kit.local, Offer { can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) });
-    kit.wait_for("subscribe");
-    support::wait_fixture(&kit.app, "E.16/go-upsell");
-}
-
-#[test]
-fn go_upsell_art_moves_while_animations_run() {
-    let kit = kit(90, 34);
-    go_upsell::show(&kit.local, Offer { can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) });
-    kit.wait_for("subscribe");
-    let first = opencode_parity::Fixture::from_capture(&kit.app.render());
-    kit.app.advance(Duration::from_millis(500));
-    let later = opencode_parity::Fixture::from_capture(&kit.app.render());
-    assert!(!opencode_parity::compare(&first, &later).is_equal());
-}
-
-#[test]
-fn go_upsell_art_matches_typescript_when_still() {
-    let kit = kit(90, 34);
-    opencode_tui_ui::motion::set_running(&kit.app, false);
-    go_upsell::show(&kit.local, Offer { can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) });
-    kit.wait_for("subscribe");
-    support::wait_fixture(&kit.app, "E.16/go-upsell-art");
-    // Without truecolor the reference uses full blocks for the logo; this renderer keeps its half blocks.
-    let fixtures = opencode_parity::fixtures_dir();
-    let expected = opencode_parity::Fixture::load(fixtures.join("E.16/go-upsell-art-256.json")).unwrap();
-    let comparison = opencode_parity::compare(&expected, &opencode_parity::Fixture::from_capture(&kit.app.render()));
-    assert!(fixtures.join("../deviations/DLG07-go-upsell-art.md").exists());
-    assert_eq!(comparison.differences.len(), 7, "{comparison}");
-    assert!(
-        comparison.differences.iter().all(|&(x, y)| expected.cell(x, y).is_some_and(|cell| cell.symbol == "█")),
-        "{comparison}"
-    );
-    opencode_tui_ui::motion::set_running(&kit.app, true);
 }
 
 #[test]
@@ -651,33 +610,6 @@ fn model_json_is_shared_with_the_typescript_client() {
     let reloaded = h.app.wait_until(WAIT, || local.recent().first() == Some(&Model::new("openai", "gpt-5-mini")));
     assert!(reloaded, "the watcher never reloaded: {:?}", local.recent());
     assert_eq!(local.favorite().len(), 2);
-}
-
-#[test]
-fn go_upsell_is_offered_once_a_day_and_remembers_dont_show() {
-    let h = mount();
-    let local = h.tui.local.clone();
-    let storage = Storage::new(&h.state, "test").unwrap();
-    let offer = || Offer { can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) };
-    let now = 1_800_000_000_000.0;
-    go_upsell::offer(&local, offer(), now);
-    h.wait_for("Free limit reached");
-    let stored = storage.load("go-upsell", &json!({})).unwrap();
-    assert_eq!(stored, json!({ "lastSeenAt": now as i64 }));
-    h.app.press("left");
-    h.app.press("return");
-    assert!(!h.tui.dialogs.is_open());
-    go_upsell::offer(&local, offer(), now + 1000.0);
-    h.app.wait_until(Duration::from_millis(200), || false);
-    assert!(!h.tui.dialogs.is_open());
-    go_upsell::offer(&local, offer(), now + 86_400_000.0);
-    h.wait_for("Free limit reached");
-    h.app.press("left");
-    h.app.press("left");
-    h.app.press("return");
-    let saved = h.app.wait_until(WAIT, || storage.load("go-upsell", &json!({})).unwrap()["dontShow"] == true);
-    assert!(saved, "{}", storage.load("go-upsell", &json!({})).unwrap());
-    assert_no_writes(&h.fixture);
 }
 
 #[test]
@@ -1099,22 +1031,6 @@ fn opens_the_free_models_list_without_a_connection_or_a_configured_provider() {
     }));
     model::show(&local, None);
     h.wait_for("Free models");
-}
-
-#[test]
-fn a_closed_go_upsell_is_freed() {
-    let h = mount();
-    let offer = Offer { can_continue: Rc::new(|| true), on_subscribe: Rc::new(|| {}) };
-    go_upsell::offer(&h.tui.local, offer, 1_800_000_000_000.0);
-    h.wait_for("Free limit reached");
-    let marker = Rc::new(());
-    assert!(support::mark(&h.app, h.tui.dialogs.host(), 2, &marker) > 0);
-    let (x, y) = h.find("dismiss");
-    h.app.hover(x, y);
-    h.app.click(x, y);
-    assert!(!h.tui.dialogs.is_open());
-    h.app.render();
-    assert_eq!(Rc::strong_count(&marker), 1);
 }
 
 fn assert_no_writes(fixture: &Server) {

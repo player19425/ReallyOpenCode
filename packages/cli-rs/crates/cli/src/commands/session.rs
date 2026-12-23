@@ -43,7 +43,14 @@ fn caught(result: error::Result<()>) -> error::Result<()> {
 fn list(context: &Context, args: &SessionListArgs) -> error::Result<()> {
     let sessions = block_on(async {
         let server = connect(context).await?;
-        let location = location(&server.client, &cwd()?).await?;
+        let directory = match server.remote_profile() {
+            Some(profile) => match profile.directory.as_deref().filter(|dir| !dir.is_empty()) {
+                Some(directory) => directory.to_owned(),
+                None => server.client.location_get(&LocationGetInput { location: None }).await?.directory.0,
+            },
+            None => cwd()?,
+        };
+        let location = location(&server.client, &directory).await?;
         let input = SessionListInput {
             limit: Some(args.max_count.map_or(100, i64::from)),
             order: Some(SessionListInputOrder::Desc),

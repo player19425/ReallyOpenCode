@@ -769,8 +769,19 @@ fn server_url(value: &str) -> Result<String, &'static str> {
 }
 
 // A bare host gets https://, except a loopback one: guessing http:// for a remote host would send the password in
-// cleartext. Looks for "://", as "localhost:4096" parses as a URL with the scheme "localhost".
+// cleartext. Looks for "://", as "localhost:4096" parses as a URL with the scheme "localhost". A name that matches a
+// saved server profile stays as typed.
 fn server_host(value: &str) -> Result<String, &'static str> {
+    if !value.contains("://") && opencode_local::servers::profile_exists_in_env(value) {
+        return Ok(value.into());
+    }
+    server_host_with(value, |_| false)
+}
+
+pub(crate) fn server_host_with(value: &str, is_profile: impl Fn(&str) -> bool) -> Result<String, &'static str> {
+    if !value.contains("://") && is_profile(value) {
+        return Ok(value.into());
+    }
     let error = "Expected an http(s) server URL or a host such as example.com";
     let parse = |url: &str| {
         opencode_api::js::parse_url(url).map_err(|parse| match parse {

@@ -529,6 +529,63 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
                 Param::Flag(boolean("wait", "Wait until each machine reconnects on the new version")),
             ]),
         ]),
+        Spec::new("server", "Manage remote server profiles").own().commands(&[
+            Spec::new("add", "Add a remote server profile").own().params(&[
+                Param::Arg(arg("name", "Profile name")),
+                Param::Flag(string("url", "Server URL")),
+                Param::Flag(boolean("password-stdin", "Read the server password from stdin")),
+                Param::Flag(string(
+                    "password",
+                    "Server password (prefer --password-stdin or OPENCODE_SERVER_PASSWORD)",
+                )),
+                Param::Flag(string("ssh", "Connect through SSH as user@host[:port]")),
+                Param::Flag(string("ssh-key", "SSH identity file")),
+                Param::Flag(
+                    int("remote-port", "Port on the remote host to forward")
+                        .check(Check::Between(1, 65_535)),
+                ),
+                Param::Flag(string("directory", "Default directory on the server")),
+                Param::Flag(boolean("insecure-http", "Allow plain HTTP to a non-loopback host")),
+            ]),
+            Spec::new("pair", "Pair with a server using a connect link or code").own().params(&[
+                Param::Arg(arg("link-or-code", "Pairing link or verification code")),
+                Param::Flag(string("name", "Profile name")),
+                Param::Flag(string("url", "Base server URL (required for a plain code)")),
+                Param::Flag(boolean("insecure-http", "Allow plain HTTP to a non-loopback host")),
+            ]),
+            Spec::new("list", "List remote server profiles").own(),
+            Spec::new("use", "Select the active remote server profile").own().params(&[Param::Arg(arg(
+                "target",
+                "Profile name, or \"local\" for the background service",
+            ))]),
+            Spec::new("remove", "Remove a remote server profile").own().params(&[Param::Arg(arg(
+                "name",
+                "Profile name",
+            ))]),
+            Spec::new("status", "Show remote server profile status").own().params(&[Param::Arg(optional(
+                "name",
+                "Profile name (defaults to the active profile)",
+            ))]),
+            Spec::new("disconnect", "Stop the SSH tunnel for a remote server profile")
+                .own()
+                .params(&[Param::Arg(arg("name", "Profile name"))]),
+        ]),
+        Spec::new("connect", "Pair with a server using a connect link or code").own().params(&[
+            Param::Arg(arg("link-or-code", "Pairing link or verification code")),
+            Param::Flag(string("name", "Profile name")),
+            Param::Flag(string("url", "Base server URL (required for a plain code)")),
+            Param::Flag(boolean("insecure-http", "Allow plain HTTP to a non-loopback host")),
+        ]),
+        Spec::new("sync", "Sync configuration with a remote server").own().commands(&[
+            Spec::new("config", "Sync global opencode config with a remote server").own().params(&[
+                Param::Flag(string("server", "Server profile name")),
+                Param::Flag(boolean("push", "Push local config to the remote")),
+                Param::Flag(boolean("pull", "Pull remote config to local")),
+                Param::Flag(boolean("dry-run", "Show what would change without writing")),
+                Param::Flag(boolean("force", "Overwrite conflicts")),
+                Param::Flag(boolean("skills", "Also sync the skills directory")),
+            ]),
+        ]),
         Spec::new("pair", "Print one-time links to connect a browser or app").params(&[
             Param::Flag(string("url", "Use an external HTTP(S) server URL in pairing links").check(Check::ServerUrl)),
             Param::Flag(boolean(
@@ -540,6 +597,23 @@ pub static ROOT: Spec = Spec::new("opencode", "OpenCode command line interface")
                 "Accept exposing the server to the internet when --remote enables remote access for the first time (required without an interactive terminal)",
             ).alias(&["y"])),
         ]),
+        Spec::new("worker", "Run a PC worker that executes tools for a remote server")
+            .own()
+            .params(&[
+                Param::Flag(string("server", "Server profile name or URL")),
+                Param::Flag(string("root", "Local directory on this PC mapped from --remote-root")),
+                Param::Flag(string("remote-root", "Directory on the server mapped to --root")),
+                Param::Flag(string("name", "Display name for this PC worker")),
+                Param::Flag(string(
+                    "password",
+                    "Server password (prefer OPENCODE_SERVER_PASSWORD)",
+                )),
+                Param::Flag(boolean("once", "Poll once, handle at most one call, and exit")),
+                Param::Flag(
+                    int("wait-ms", "Long-poll wait in milliseconds")
+                        .check(Check::Between(0, 20_000)),
+                ),
+            ]),
         Spec::new("serve", "Start the v2 API and web server").params(&[
             Param::Flag(string("hostname", "")),
             Param::Flag(int("port", "").check(Check::Between(0, 65_535))),
@@ -676,6 +750,9 @@ pub enum Command {
     Reload,
     Machine(MachineArgs),
     Pair(PairArgs),
+    Server(ServerArgs),
+    Sync(SyncArgs),
+    Worker(WorkerArgs),
     Serve(ServeArgs),
 }
 
@@ -993,6 +1070,94 @@ pub struct PairArgs {
 }
 
 #[derive(Debug)]
+pub struct ServerArgs {
+    pub command: Option<ServerCommand>,
+}
+
+#[derive(Debug)]
+pub enum ServerCommand {
+    Add(ServerAddArgs),
+    Pair(ServerPairArgs),
+    List,
+    Use(ServerUseArgs),
+    Remove(ServerRemoveArgs),
+    Status(ServerStatusArgs),
+    Disconnect(ServerDisconnectArgs),
+}
+
+#[derive(Debug)]
+pub struct ServerAddArgs {
+    pub name: String,
+    pub url: Option<String>,
+    pub password_stdin: bool,
+    pub password: Option<String>,
+    pub ssh: Option<String>,
+    pub ssh_key: Option<String>,
+    pub remote_port: Option<u16>,
+    pub directory: Option<String>,
+    pub insecure_http: bool,
+}
+
+#[derive(Debug)]
+pub struct ServerPairArgs {
+    pub link_or_code: String,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub insecure_http: bool,
+}
+
+#[derive(Debug)]
+pub struct ServerUseArgs {
+    pub target: String,
+}
+
+#[derive(Debug)]
+pub struct ServerRemoveArgs {
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub struct ServerStatusArgs {
+    pub name: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ServerDisconnectArgs {
+    pub name: String,
+}
+
+#[derive(Debug)]
+pub struct SyncArgs {
+    pub command: Option<SyncCommand>,
+}
+
+#[derive(Debug)]
+pub enum SyncCommand {
+    Config(SyncConfigArgs),
+}
+
+#[derive(Debug)]
+pub struct SyncConfigArgs {
+    pub server: Option<String>,
+    pub push: bool,
+    pub pull: bool,
+    pub dry_run: bool,
+    pub force: bool,
+    pub skills: bool,
+}
+
+#[derive(Debug)]
+pub struct WorkerArgs {
+    pub server: Option<String>,
+    pub root: Option<String>,
+    pub remote_root: Option<String>,
+    pub name: Option<String>,
+    pub password: Option<String>,
+    pub once: bool,
+    pub wait_ms: Option<u32>,
+}
+
+#[derive(Debug)]
 pub struct ServeArgs;
 
 impl GlobalArgs {
@@ -1199,8 +1364,63 @@ fn command(path: &[&str], v: &mut Values) -> Option<Command> {
             },
         }),
         ["pair"] => Command::Pair(PairArgs { url: v.string("url"), remote: v.flag("remote"), yes: v.flag("yes") }),
+        ["server", rest @ ..] => Command::Server(ServerArgs {
+            command: match rest {
+                [] => None,
+                ["add"] => Some(ServerCommand::Add(ServerAddArgs {
+                    name: v.text("name"),
+                    url: v.string("url"),
+                    password_stdin: v.flag("password-stdin"),
+                    password: v.string("password"),
+                    ssh: v.string("ssh"),
+                    ssh_key: v.string("ssh-key"),
+                    remote_port: v.int("remote-port").map(saturate),
+                    directory: v.string("directory"),
+                    insecure_http: v.flag("insecure-http"),
+                })),
+                ["pair"] => Some(ServerCommand::Pair(server_pair_args(v))),
+                ["list"] => Some(ServerCommand::List),
+                ["use"] => Some(ServerCommand::Use(ServerUseArgs { target: v.text("target") })),
+                ["remove"] => Some(ServerCommand::Remove(ServerRemoveArgs { name: v.text("name") })),
+                ["status"] => Some(ServerCommand::Status(ServerStatusArgs { name: v.string("name") })),
+                ["disconnect"] => Some(ServerCommand::Disconnect(ServerDisconnectArgs { name: v.text("name") })),
+                _ => None,
+            },
+        }),
+        ["connect"] => Command::Server(ServerArgs { command: Some(ServerCommand::Pair(server_pair_args(v))) }),
+        ["sync", rest @ ..] => Command::Sync(SyncArgs {
+            command: match rest {
+                ["config"] => Some(SyncCommand::Config(SyncConfigArgs {
+                    server: v.string("server"),
+                    push: v.flag("push"),
+                    pull: v.flag("pull"),
+                    dry_run: v.flag("dry-run"),
+                    force: v.flag("force"),
+                    skills: v.flag("skills"),
+                })),
+                _ => None,
+            },
+        }),
+        ["worker"] => Command::Worker(WorkerArgs {
+            server: v.string("server"),
+            root: v.string("root"),
+            remote_root: v.string("remote-root"),
+            name: v.string("name"),
+            password: v.string("password"),
+            once: v.flag("once"),
+            wait_ms: v.int("wait-ms").map(saturate),
+        }),
         _ => Command::Serve(ServeArgs),
     })
+}
+
+fn server_pair_args(v: &mut Values) -> ServerPairArgs {
+    ServerPairArgs {
+        link_or_code: v.text("link-or-code"),
+        name: v.string("name"),
+        url: v.string("url"),
+        insecure_http: v.flag("insecure-http"),
+    }
 }
 
 fn login(values: &mut Values) -> AuthLoginArgs {

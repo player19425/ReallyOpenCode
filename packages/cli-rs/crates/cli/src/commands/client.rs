@@ -63,6 +63,11 @@ impl Connected {
     pub fn is_standalone(&self) -> bool {
         matches!(self._connection.source, connect::Source::Standalone(_))
     }
+
+    /// The saved remote profile this connection resolved to, when it came from one.
+    pub fn remote_profile(&self) -> Option<&opencode_local::servers::Profile> {
+        self._connection.profile.as_ref()
+    }
 }
 
 async fn connect_in(
@@ -152,11 +157,12 @@ process.exit(0)
                 if !up {
                     return Err("connection refused".to_owned());
                 }
-                let body = r#"{"version":"2.0.0","pid":9,"urls":[],"paths":{"tmp":"/tmp"}}"#;
+                let body =
+                    format!(r#"{{"version":"2.0.0","pid":{},"urls":[],"paths":{{"tmp":"/tmp"}}}}"#, std::process::id());
                 Ok(opencode_api::transport::Response {
                     status: 200,
                     headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                    body: Box::pin(futures_util::stream::iter([Ok(body.as_bytes().to_vec().into())])),
+                    body: Box::pin(futures_util::stream::iter([Ok(body.into_bytes().into())])),
                 })
             })
         }
@@ -175,7 +181,7 @@ process.exit(0)
         .unwrap();
         std::fs::create_dir_all(&paths.state).unwrap();
         let register = |port: u16| {
-            let entry = format!(r#"{{"url":"http://127.0.0.1:{port}","pid":9,"password":"pw"}}"#);
+            let entry = format!(r#"{{"url":"http://127.0.0.1:{port}","pid":{},"password":"pw"}}"#, std::process::id());
             std::fs::write(paths.state.join("service-oc-x.json"), entry).unwrap();
         };
         register(4096);

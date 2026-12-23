@@ -300,6 +300,7 @@ mod tests {
             version: String::new(),
             source: Source::Server,
             warning: None,
+            profile: None,
         };
         let (_dir, paths) = home();
         let client = client(server.clone(), &connection, &paths, &Env::default()).unwrap();
@@ -328,6 +329,7 @@ mod tests {
             version: String::new(),
             source: Source::Service { channel: "oc-x".to_owned(), file, pid: 9 },
             warning: None,
+            profile: None,
         };
         let Err(ApiError::Transport(message)) = client(server.clone(), &connection, &paths, &Env::default()) else {
             panic!("a non-ASCII host connected");

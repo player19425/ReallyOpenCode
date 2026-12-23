@@ -22,6 +22,7 @@ use crate::providers::Providers;
 use crate::store::{SessionFilter, Store};
 use crate::tools::ToolRegistry;
 use crate::util::{new_id, now_ms};
+use crate::worker::WorkerRegistry;
 
 /// Tracks an in-flight runner task for one session.
 #[derive(Debug, Clone)]
@@ -39,6 +40,7 @@ pub struct SessionService {
     pub(crate) providers: Providers,
     pub(crate) tools: ToolRegistry,
     pub(crate) permissions: PermissionService,
+    pub(crate) workers: WorkerRegistry,
     pub(crate) active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     /// Identity of this server process recorded in durable execution claims.
     pub(crate) instance: Arc<String>,
@@ -108,9 +110,20 @@ impl SessionService {
             providers,
             tools,
             permissions,
+            workers: WorkerRegistry::new(),
             active: Arc::new(Mutex::new(HashMap::new())),
             instance: Arc::new(format!("{}-{}", std::process::id(), new_id("srv"))),
         }
+    }
+
+    /// Use the process-wide PC worker registry.
+    pub fn with_workers(mut self, workers: WorkerRegistry) -> Self {
+        self.workers = workers;
+        self
+    }
+
+    pub fn workers(&self) -> &WorkerRegistry {
+        &self.workers
     }
 
     /// Identity of this server process recorded in durable execution claims.

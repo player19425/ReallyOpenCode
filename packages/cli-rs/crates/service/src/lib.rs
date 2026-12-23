@@ -12,6 +12,7 @@ pub mod spawn;
 pub mod standalone;
 pub mod stop;
 pub mod ts_command;
+pub mod tunnel;
 
 #[cfg(test)]
 mod testing;

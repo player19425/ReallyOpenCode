@@ -84,7 +84,39 @@ CREATE TABLE IF NOT EXISTS execution_claims (
   start_seq INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS credential (
+  id TEXT PRIMARY KEY,
+  integration_id TEXT,
+  label TEXT NOT NULL,
+  value TEXT NOT NULL,
+  connector_id TEXT,
+  method_id TEXT,
+  active INTEGER NOT NULL DEFAULT 0,
+  time_created REAL NOT NULL,
+  time_updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS credential_integration_idx ON credential(integration_id);
 "#;
+
+/// One stored integration credential row.
+#[derive(Debug, Clone)]
+pub struct CredentialRow {
+    pub id: String,
+    pub integration_id: String,
+    pub label: String,
+    pub value: Value,
+    pub active: bool,
+    pub time_created: f64,
+    pub time_updated: f64,
+}
+
+/// Outcome of removing a credential (used to publish `credential.switched`).
+#[derive(Debug, Clone)]
+pub struct RemovedCredential {
+    pub integration_id: Option<String>,
+    pub switched: bool,
+    pub replacement_id: Option<String>,
+}
 
 /// Filters for [`Store::list_sessions`].
 #[derive(Debug, Clone, Default)]
@@ -786,6 +818,254 @@ impl Store {
             .collect())
     }
 
+    // ---- credentials -----------------------------------------------------
+
+    pub fn credential_count(&self) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("SELECT COUNT(*) FROM credential", [], |row| row.get(0))?)
+    }
+
+    pub fn list_credentials(&self) -> Result<Vec<CredentialRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, integration_id, label, value, active, time_created, time_updated
+               FROM credential
+              ORDER BY active ASC, time_created ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], credential_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, integration_id, label, value, active, time_created, time_updated) = row?;
+            let Some(integration_id) = integration_id.filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            out.push(CredentialRow {
+                id,
+                integration_id,
+                label,
+                value: parse_json(&value)?,
+                active,
+                time_created,
+                time_updated,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_credential(&self, id: &str) -> Result<Option<CredentialRow>> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, integration_id, label, value, active, time_created, time_updated
+                   FROM credential WHERE id = ?1",
+                [id],
+                credential_from_row,
+            )
+            .optional()?;
+        let Some((id, integration_id, label, value, active, time_created, time_updated)) = row
+        else {
+            return Ok(None);
+        };
+        let Some(integration_id) = integration_id.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(CredentialRow {
+            id,
+            integration_id,
+            label,
+            value: parse_json(&value)?,
+            active,
+            time_created,
+            time_updated,
+        }))
+    }
+
+    /// Creates a credential, applying the active-selection semantics in one transaction.
+    pub fn create_credential(
+        &self,
+        id: &str,
+        integration_id: &str,
+        label: &str,
+        value: &Value,
+        activate: Option<bool>,
+    ) -> Result<CredentialRow> {
+        let now = now_ms();
+        let value_text = serde_json::to_string(value)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let current: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT id, active FROM credential
+                  WHERE integration_id = ?1
+                  ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [integration_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let activate = activate != Some(false) || current.is_none();
+        if activate {
+            tx.execute(
+                "UPDATE credential SET active = 0 WHERE integration_id = ?1",
+                [integration_id],
+            )?;
+        } else if let Some((current_id, current_active)) = current {
+            if !current_active {
+                tx.execute(
+                    "UPDATE credential SET active = 1 WHERE id = ?1",
+                    [&current_id],
+                )?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO credential
+                (id, integration_id, label, value, connector_id, method_id, active, time_created, time_updated)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?6)",
+            rusqlite::params![
+                id,
+                integration_id,
+                label,
+                value_text,
+                if activate { 1i64 } else { 0i64 },
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(CredentialRow {
+            id: id.to_string(),
+            integration_id: integration_id.to_string(),
+            label: label.to_string(),
+            value: value.clone(),
+            active: activate,
+            time_created: now,
+            time_updated: now,
+        })
+    }
+
+    pub fn update_credential_label(&self, id: &str, label: &str) -> Result<bool> {
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE credential SET label = ?1, time_updated = ?2 WHERE id = ?3 AND label <> ?1",
+            rusqlite::params![label, now_ms(), id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Activates a credential. Returns `Some((integrationID, changed))` when it exists.
+    pub fn activate_credential(&self, id: &str) -> Result<Option<(String, bool)>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row: Option<(Option<String>,)> = tx
+            .query_row(
+                "SELECT integration_id FROM credential WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .optional()?;
+        let Some((Some(integration_id),)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if integration_id.is_empty() {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let current: Option<(String,)> = tx
+            .query_row(
+                "SELECT id FROM credential
+                  WHERE integration_id = ?1
+                  ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                [&integration_id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .optional()?;
+        let changed = current.as_ref().map(|(current,)| current.as_str()) != Some(id)
+            || tx.query_row("SELECT active FROM credential WHERE id = ?1", [id], |row| {
+                row.get::<_, i64>(0)
+            })? == 0;
+        if changed {
+            tx.execute(
+                "UPDATE credential SET active = 0 WHERE integration_id = ?1",
+                [&integration_id],
+            )?;
+            tx.execute(
+                "UPDATE credential SET active = 1, time_updated = ?1 WHERE id = ?2",
+                rusqlite::params![now_ms(), id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some((integration_id, changed)))
+    }
+
+    /// Deletes a credential, promoting the newest remaining credential for its integration
+    /// when the removed one was active.
+    pub fn remove_credential(&self, id: &str) -> Result<Option<RemovedCredential>> {
+        let now = now_ms();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row: Option<(Option<String>,)> = tx
+            .query_row(
+                "SELECT integration_id FROM credential WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .optional()?;
+        let Some((integration_id,)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let active: Option<(String,)> =
+            match integration_id.as_deref().filter(|value| !value.is_empty()) {
+                Some(integration_id) => tx
+                    .query_row(
+                        "SELECT id FROM credential
+                      WHERE integration_id = ?1
+                      ORDER BY active DESC, time_created DESC, id DESC LIMIT 1",
+                        [integration_id],
+                        |row| Ok((row.get(0)?,)),
+                    )
+                    .optional()?,
+                None => None,
+            };
+        tx.execute("DELETE FROM credential WHERE id = ?1", [id])?;
+        let integration_id = integration_id.filter(|value| !value.is_empty());
+        let was_active =
+            integration_id.is_some() && active.as_ref().is_some_and(|(active_id,)| active_id == id);
+        if !was_active {
+            tx.commit()?;
+            return Ok(Some(RemovedCredential {
+                integration_id,
+                switched: false,
+                replacement_id: None,
+            }));
+        }
+        let integration_id = integration_id.expect("active credential has an integration");
+        let replacement: Option<(String,)> = tx
+            .query_row(
+                "SELECT id FROM credential
+                  WHERE integration_id = ?1
+                  ORDER BY time_created DESC, id DESC LIMIT 1",
+                [&integration_id],
+                |row| Ok((row.get(0)?,)),
+            )
+            .optional()?;
+        if let Some((replacement_id,)) = &replacement {
+            tx.execute(
+                "UPDATE credential SET active = 0 WHERE integration_id = ?1",
+                [&integration_id],
+            )?;
+            tx.execute(
+                "UPDATE credential SET active = 1, time_updated = ?1 WHERE id = ?2",
+                rusqlite::params![now, replacement_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(RemovedCredential {
+            integration_id: Some(integration_id),
+            switched: true,
+            replacement_id: replacement.map(|(id,)| id),
+        }))
+    }
+
     // ---- message sequence helpers ---------------------------------------
 
     pub fn last_message_seq(&self, session_id: &str) -> Result<i64> {
@@ -841,6 +1121,20 @@ fn claim_json(
         "startSeq": start_seq,
         "attempts": attempts,
     })
+}
+
+fn credential_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(String, Option<String>, String, String, bool, f64, f64)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0,
+        row.get(5)?,
+        row.get(6)?,
+    ))
 }
 
 fn parse_json(text: &str) -> Result<Value> {

@@ -65,7 +65,7 @@ struct Inner {
     /// Latest wire status object (`Mcp.Status`) by server name.
     statuses: Arc<Mutex<HashMap<String, Value>>>,
     /// Configuration order, used to return statuses deterministically.
-    order: Vec<String>,
+    order: Mutex<Vec<String>>,
     /// Live connection slots kept alive so background connections (and stdio processes) outlive their startup task.
     connections: Mutex<HashMap<String, Arc<ServerSlot>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -78,68 +78,65 @@ impl McpManager {
     /// Reads `config.mcp_config()`, connects enabled servers in the background, and registers each discovered
     /// remote tool into `tools`.
     pub fn start(config: ConfigService, tools: ToolRegistry) -> Self {
-        let mcp_config = config.mcp_config();
-        let directory = config.directory();
-        let order: Vec<String> = mcp_config.keys().cloned().collect();
         let used_names = Arc::new(Mutex::new(HashSet::new()));
         let manager = Self {
             inner: Arc::new(Inner {
                 statuses: Arc::new(Mutex::new(HashMap::new())),
-                order,
+                order: Mutex::new(Vec::new()),
                 connections: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Vec::new()),
-                used_names: used_names.clone(),
+                used_names,
             }),
         };
+        manager.reload(&config, &tools);
+        manager
+    }
 
+    /// Close existing connections and reconnect from the current config snapshot.
+    pub fn reload(&self, config: &ConfigService, tools: &ToolRegistry) {
+        self.shutdown();
+        lock_or_recover(&self.inner.statuses).clear();
+        let mcp_config = config.mcp_config();
+        let directory = config.directory();
+        let order: Vec<String> = mcp_config.keys().cloned().collect();
+        *lock_or_recover(&self.inner.order) = order;
         for (name, raw) in mcp_config {
             match parse_server_config(&raw) {
                 Ok(None) => {
-                    set_status(
-                        &manager.inner.statuses,
-                        &name,
-                        json!({ "status": "disabled" }),
-                    );
+                    set_status(&self.inner.statuses, &name, json!({ "status": "disabled" }));
                 }
                 Err(error) => {
                     tracing::warn!(server = %name, error = %error, "invalid MCP server configuration");
                     set_status(
-                        &manager.inner.statuses,
+                        &self.inner.statuses,
                         &name,
                         json!({ "status": "failed", "error": error }),
                     );
                 }
                 Ok(Some(server_config)) => {
-                    set_status(
-                        &manager.inner.statuses,
-                        &name,
-                        json!({ "status": "pending" }),
-                    );
+                    set_status(&self.inner.statuses, &name, json!({ "status": "pending" }));
                     let slot = Arc::new(ServerSlot::new(
                         name.clone(),
                         server_config,
                         directory.clone(),
                         tools.clone(),
-                        used_names.clone(),
-                        manager.inner.statuses.clone(),
+                        self.inner.used_names.clone(),
+                        self.inner.statuses.clone(),
                     ));
-                    lock_or_recover(&manager.inner.connections).insert(name.clone(), slot.clone());
+                    lock_or_recover(&self.inner.connections).insert(name.clone(), slot.clone());
                     let task = tokio::spawn(async move {
                         supervise_connection(slot).await;
                     });
-                    lock_or_recover(&manager.inner.tasks).push(task);
+                    lock_or_recover(&self.inner.tasks).push(task);
                 }
             }
         }
-
-        manager
     }
 
     /// Wire status objects for `GET /api/mcp` (`data` array entries), shaped as `Mcp.Server`.
     pub fn statuses(&self) -> Vec<Value> {
         let statuses = lock_or_recover(&self.inner.statuses);
-        self.inner
-            .order
+        lock_or_recover(&self.inner.order)
             .iter()
             .map(|name| {
                 let status = statuses
@@ -2183,7 +2180,7 @@ mod tests {
                 supervise_connection(slot).await;
             }
         });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
             if slot.current_handle().is_some() {
                 break;

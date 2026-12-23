@@ -50,6 +50,7 @@ pub fn install(tui: &Rc<Tui>) {
         "integration",
         [KeymapLayer::global(vec![command]), KeymapLayer::global(Vec::new()).bindings(["provider.connect"])],
     );
+    crate::dialogs::provider::install(tui);
 }
 
 pub fn show_models() -> OnConnected {
@@ -63,7 +64,67 @@ pub fn show(local: &Rc<Local>, on_connected: Option<OnConnected>) {
 
 /// Open the named integration's sign-in method directly from the MCP dialog.
 pub fn show_auto_connect(tui: &Tui, integration: &IntegrationID, on_connected: Option<OnConnected>) {
-    open_list(Flow { local: tui.local.clone(), on_connected }, Some(integration.clone()));
+    manage_accounts(&tui.local, integration, on_connected);
+}
+
+/// Open the integration's accounts when it has any, else its sign-in methods. Reused by the provider hub.
+pub fn manage_accounts(local: &Rc<Local>, integration: &IntegrationID, on_connected: Option<OnConnected>) {
+    open_list(Flow { local: local.clone(), on_connected }, Some(integration.clone()));
+}
+
+/// Store an API key for an integration using the same request the connect dialog sends.
+pub(crate) fn connect_key(
+    local: &Rc<Local>,
+    integration_id: IntegrationID,
+    key: String,
+    done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    let client = local.client.clone();
+    let input =
+        IntegrationConnectKeyInput { integration_id, location: local.location(), key, answer: None, label: None };
+    local.app.spawn(
+        async move { client.integration_connect_key(&input).await },
+        bind!(local, |local, _, result| {
+            if result.is_ok() {
+                local.load_integrations();
+            }
+            done(result.map_err(|error| error.tui_message()));
+        }),
+    );
+}
+
+/// Remove credentials through the credential API, in order, reporting the first failure.
+pub(crate) fn remove_credentials(
+    local: &Rc<Local>,
+    ids: Vec<CredentialID>,
+    done: impl FnOnce(Result<(), String>) + 'static,
+) {
+    if ids.is_empty() {
+        done(Ok(()));
+        return;
+    }
+    let client = local.client.clone();
+    local.app.spawn(
+        async move {
+            let mut first = None;
+            for credential_id in ids {
+                let input = CredentialRemoveInput { credential_id };
+                if let Err(error) = client.credential_remove(&input).await
+                    && first.is_none()
+                {
+                    first = Some(error.tui_message());
+                }
+            }
+            first
+        },
+        bind!(local, |local, _, error| {
+            local.load_integrations();
+            done(match error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            });
+        }),
+    );
 }
 
 #[derive(Clone)]

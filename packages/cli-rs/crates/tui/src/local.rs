@@ -78,7 +78,6 @@ pub struct Local {
     /// The TUI whose route and location this follows; without it, home at the store's default location.
     tui: Weak<Tui>,
     preferences: Option<ModelPreferences>,
-    pub(crate) storage: Option<Storage>,
     writer: Option<mpsc::Sender<Job>>,
     /// `model.json` writes sent to the writer, and those it finished. A read made while they differ may miss a change
     /// already in memory.
@@ -97,8 +96,11 @@ pub struct Local {
     model_index: RefCell<Option<Rc<ModelIndex>>>,
     watch: RefCell<Option<Watch>>,
     pub(crate) layers: RefCell<Vec<Disposer>>,
-    pub(crate) go_memory: RefCell<crate::dialogs::go_upsell::Seen>,
     pub open_url: RefCell<OpenUrl>,
+    /// Overrides the config directory for tests; otherwise `Paths::from_env().config`.
+    pub config_dir: RefCell<Option<PathBuf>>,
+    /// Guards provider operations from stale callbacks.
+    pub(crate) provider_generation: Cell<u64>,
     pub(crate) this: Weak<Local>,
 }
 
@@ -127,10 +129,7 @@ impl Local {
         files: Option<Files>,
         tui: Weak<Tui>,
     ) -> Rc<Self> {
-        let (preferences, storage) = match files {
-            Some(files) => (Some(ModelPreferences::new(&files.state)), files.storage),
-            None => (None, None),
-        };
+        let preferences = files.as_ref().map(|files| ModelPreferences::new(&files.state));
         let writer = preferences.as_ref().map(|_| {
             let (send, receive) = mpsc::channel::<Job>();
             std::thread::spawn(move || {
@@ -148,7 +147,6 @@ impl Local {
             toasts,
             tui,
             preferences,
-            storage,
             writer,
             writes: Cell::new(0),
             written: Arc::default(),
@@ -161,10 +159,21 @@ impl Local {
             model_index: RefCell::default(),
             watch: RefCell::new(None),
             layers: RefCell::new(Vec::new()),
-            go_memory: RefCell::default(),
             open_url: RefCell::new(Rc::new(crate::features::links::open_url)),
+            config_dir: RefCell::default(),
+            provider_generation: Cell::new(0),
             this: this.clone(),
         })
+    }
+
+    /// The global OpenCode config directory: an explicit test override, else `Paths::from_env().config`.
+    pub fn config_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = self.config_dir.borrow().clone() {
+            return Ok(dir);
+        }
+        opencode_local::paths::Paths::from_env()
+            .map(|paths| paths.config)
+            .map_err(|error| format!("Could not resolve the config directory: {error}"))
     }
 
     pub fn load(&self) {

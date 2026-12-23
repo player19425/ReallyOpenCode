@@ -5,20 +5,22 @@
 //! OpenAI-compatible.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 use opencode_ai::apis;
 use opencode_ai::providers::{Anthropic, Google, OpenAi, OpenAiCompatible};
 use opencode_ai::{AuthSource, Client, FreeformFormat, Model, ModelDefinition, Provider};
 use opencode_api_types::{
-    ModelCapabilities, ModelCost, ModelCostCache, ModelCostTier, ModelInfo, ModelInfoLimit,
-    ModelInfoStatus, ModelInfoTime, ProviderCompatibility, ProviderID, ProviderInfo,
-    ProviderInfoActivation, ProviderInfoExperimental, ProviderSettings, ToolFreeformFormat,
+    IntegrationID, ModelCapabilities, ModelCost, ModelCostCache, ModelCostTier, ModelInfo,
+    ModelInfoLimit, ModelInfoStatus, ModelInfoTime, ProviderCompatibility, ProviderID,
+    ProviderInfo, ProviderInfoActivation, ProviderInfoExperimental, ProviderSettings,
+    ToolFreeformFormat,
 };
 use serde_json::{Value, json};
 
 use crate::config::ConfigService;
+use crate::credential::CredentialService;
 
 static OPENAI_CATALOG: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
@@ -53,14 +55,19 @@ enum ProviderKind {
     OpenAiCompatible,
 }
 
-struct KnownProvider {
-    id: &'static str,
-    name: &'static str,
+pub(crate) struct KnownProvider {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
     package: &'static str,
-    env: &'static [&'static str],
+    pub(crate) env: &'static [&'static str],
     base_url: &'static str,
     kind: ProviderKind,
+    #[allow(dead_code)]
     bundled: bool,
+}
+
+pub(crate) fn known_providers() -> &'static [KnownProvider] {
+    KNOWN_PROVIDERS
 }
 
 const KNOWN_PROVIDERS: &[KnownProvider] = &[
@@ -265,7 +272,16 @@ fn known_provider(id: &str) -> Option<&'static KnownProvider> {
 
 struct Inner {
     config: ConfigService,
+    credentials: Option<CredentialService>,
     client: Client,
+    cache: Mutex<Option<CachedSnapshot>>,
+}
+
+#[derive(Clone)]
+struct CachedSnapshot {
+    key: (u64, u64),
+    providers: Vec<Value>,
+    models: Vec<Value>,
 }
 
 /// Provider/model resolution and catalog listing service.
@@ -275,12 +291,23 @@ pub struct Providers {
 }
 
 impl Providers {
-    /// Create the provider service for the current config snapshot.
+    /// Create the provider service for the current config snapshot (no credential store).
     pub fn new(config: ConfigService) -> Self {
+        Self::build(config, None)
+    }
+
+    /// Create the provider service backed by the credential store.
+    pub fn with_credentials(config: ConfigService, credentials: CredentialService) -> Self {
+        Self::build(config, Some(credentials))
+    }
+
+    fn build(config: ConfigService, credentials: Option<CredentialService>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 config,
+                credentials,
                 client: Client::default_http(),
+                cache: Mutex::new(None),
             }),
         }
     }
@@ -302,6 +329,8 @@ impl Providers {
         }
         let cfg = self.inner.config.provider_config(provider_id);
         let api_override = match config_api_name(cfg.as_ref()) {
+            // `api` on a provider config is a protocol override only when recognized; legacy
+            // configurations used `api` as a base URL, which is handled by settings migration.
             Some(raw) => Some(
                 normalize_api_name(&raw)
                     .ok_or_else(|| {
@@ -328,55 +357,129 @@ impl Providers {
             })
     }
 
-    /// Default model `(providerID, modelID)` from `config.model` else the first catalog model.
+    /// Default model `(providerID, modelID)`: configured `model`, then an enabled free OpenCode
+    /// model, then the first enabled model in the catalog.
     pub fn default_model(&self) -> Option<(String, String)> {
+        let snapshot = self.snapshot();
         if let Some(raw) = self.inner.config.model_string() {
             let trimmed = raw.trim();
             if let Some((provider_id, model_id)) = trimmed.split_once('/') {
                 let provider_id = provider_id.trim();
                 let model_id = model_id.trim();
-                if !provider_id.is_empty()
-                    && !model_id.is_empty()
-                    && self.resolve_model(provider_id, model_id).is_ok()
-                {
-                    return Some((provider_id.to_string(), model_id.to_string()));
+                if !provider_id.is_empty() && !model_id.is_empty() {
+                    let listed = snapshot.models.iter().find(|model| {
+                        model.get("providerID").and_then(Value::as_str) == Some(provider_id)
+                            && model.get("id").and_then(Value::as_str) == Some(model_id)
+                    });
+                    let disabled = listed.is_some_and(|model| {
+                        model.get("enabled").and_then(Value::as_bool) == Some(false)
+                    });
+                    if !disabled && self.resolve_model(provider_id, model_id).is_ok() {
+                        return Some((provider_id.to_string(), model_id.to_string()));
+                    }
                 }
             }
         }
-        if let Some(model_id) = first_opencode_model_id() {
-            if self.resolve_model("opencode", &model_id).is_ok() {
-                return Some(("opencode".to_string(), model_id));
+        let enabled = |model: &&Value| {
+            model
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                && !model_info_paid(model)
+        };
+        let opencode_free: Vec<&Value> = snapshot
+            .models
+            .iter()
+            .filter(|model| {
+                model.get("providerID").and_then(Value::as_str) == Some("opencode")
+                    && model.get("enabled").and_then(Value::as_bool) != Some(false)
+                    && !model_info_paid(model)
+            })
+            .collect();
+        let preferred = opencode_free
+            .iter()
+            .find(|model| model.get("id").and_then(Value::as_str) == Some("big-pickle"))
+            .copied()
+            .or_else(|| opencode_free.first().copied());
+        if let Some(model) = preferred {
+            if let (Some(provider_id), Some(model_id)) = (
+                model.get("providerID").and_then(Value::as_str),
+                model.get("id").and_then(Value::as_str),
+            ) {
+                return Some((provider_id.to_string(), model_id.to_string()));
             }
         }
-        if self.resolve_model("openai", "gpt-4.1-mini").is_ok() {
-            return Some(("openai".to_string(), "gpt-4.1-mini".to_string()));
-        }
-        self.list_models().into_iter().find_map(|value| {
-            let provider_id = value.get("providerID").and_then(Value::as_str)?;
-            let model_id = value.get("id").and_then(Value::as_str)?;
-            if self.resolve_model(provider_id, model_id).is_ok() {
-                Some((provider_id.to_string(), model_id.to_string()))
-            } else {
-                None
-            }
+        snapshot.models.iter().filter(enabled).find_map(|model| {
+            let provider_id = model.get("providerID").and_then(Value::as_str)?;
+            let model_id = model.get("id").and_then(Value::as_str)?;
+            Some((provider_id.to_string(), model_id.to_string()))
         })
     }
 
-    /// Wire `ProviderInfo` JSON objects for `GET /api/provider`.
+    /// Wire `ProviderInfo` JSON objects for `GET /api/provider` (available providers only).
     pub fn list_providers(&self) -> Vec<Value> {
-        self.provider_ids()
-            .into_iter()
-            .map(|(id, cfg)| provider_info_value(&id, cfg.as_ref()))
-            .collect()
+        self.snapshot().providers
     }
 
     /// Wire `ModelInfo` JSON objects for `GET /api/model`.
     pub fn list_models(&self) -> Vec<Value> {
-        let mut out = Vec::new();
+        self.snapshot().models
+    }
+
+    /// Invalidate the provider/model snapshot cache.
+    pub fn refresh(&self) {
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            *cache = None;
+        } else if let Err(poisoned) = self.inner.cache.lock() {
+            *poisoned.into_inner() = None;
+        }
+        tracing::debug!("providers cache invalidated");
+    }
+
+    fn cache_key(&self) -> (u64, u64) {
+        let credential_revision = self
+            .inner
+            .credentials
+            .as_ref()
+            .map(CredentialService::revision)
+            .unwrap_or(0);
+        (self.inner.config.revision(), credential_revision)
+    }
+
+    fn snapshot(&self) -> CachedSnapshot {
+        let key = self.cache_key();
+        if let Ok(cache) = self.inner.cache.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.key == key {
+                    return cached.clone();
+                }
+            }
+        } else if let Err(poisoned) = self.inner.cache.lock() {
+            if let Some(cached) = poisoned.into_inner().as_ref() {
+                if cached.key == key {
+                    return cached.clone();
+                }
+            }
+        }
+        let built = self.compute_snapshot(key);
+        match self.inner.cache.lock() {
+            Ok(mut cache) => *cache = Some(built.clone()),
+            Err(poisoned) => *poisoned.into_inner() = Some(built.clone()),
+        }
+        built
+    }
+
+    fn compute_snapshot(&self, key: (u64, u64)) -> CachedSnapshot {
+        let mut providers_out = Vec::new();
+        let mut models_out = Vec::new();
         for (provider_id, cfg) in self.provider_ids() {
-            if cfg.as_ref().is_some_and(config_provider_disabled) {
+            if !self.provider_is_available(&provider_id, cfg.as_ref()) {
                 continue;
             }
+            let activation = self.provider_activation(&provider_id, cfg.as_ref());
+            providers_out.push(provider_info_value(&provider_id, cfg.as_ref(), activation));
+            let public_opencode =
+                provider_id == "opencode" && !self.opencode_has_real_key(cfg.as_ref());
             let api_override = config_api_name(cfg.as_ref())
                 .as_deref()
                 .and_then(normalize_api_name)
@@ -413,21 +516,102 @@ impl Providers {
                     );
                     provider.try_model_with(model_id.clone(), definition).ok()
                 });
-                out.push(model_info_value(
+                let mut info = model_info_value(
                     &provider_id,
                     &model_id,
                     model_cfg.as_ref(),
                     resolved.as_ref(),
-                ));
+                );
+                if public_opencode && model_info_paid(&info) {
+                    continue;
+                }
+                let enabled = !model_cfg.as_ref().is_some_and(model_config_disabled);
+                info["enabled"] = json!(enabled);
+                models_out.push(info);
             }
         }
-        out
+        CachedSnapshot {
+            key,
+            providers: providers_out,
+            models: models_out,
+        }
     }
 
-    /// Reload hook for config-derived caches. Resolution reads the live config snapshot, so there
-    /// is nothing stale to clear; call `ConfigService::reload()` before this.
-    pub fn refresh(&self) {
-        tracing::debug!("providers refreshed from current config snapshot");
+    fn opencode_has_real_key(&self, cfg: Option<&Value>) -> bool {
+        if self
+            .inner
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| credentials.has_any("opencode"))
+        {
+            return true;
+        }
+        let null = Value::Null;
+        let cfg_ref = cfg.unwrap_or(&null);
+        if config_string_field(cfg_ref, API_KEY_KEYS)
+            .is_some_and(|key| !key.trim().is_empty() && key.trim() != "public")
+        {
+            return true;
+        }
+        if auth_json_key("opencode")
+            .is_some_and(|key| !key.trim().is_empty() && key.trim() != "public")
+        {
+            return true;
+        }
+        let env_vars = config_env_vars(cfg_ref);
+        if env_vars.is_empty() {
+            env_any(&["OPENCODE_API_KEY"])
+        } else {
+            env_vars.iter().any(|name| env_nonempty(name).is_some())
+        }
+    }
+
+    fn integration_connected(&self, id: &str, cfg: Option<&Value>) -> bool {
+        if self
+            .inner
+            .credentials
+            .as_ref()
+            .is_some_and(|credentials| credentials.has_any(id))
+        {
+            return true;
+        }
+        let null = Value::Null;
+        let cfg_ref = cfg.unwrap_or(&null);
+        let configured_env = config_env_vars(cfg_ref);
+        if configured_env
+            .iter()
+            .any(|name| env_nonempty(name).is_some())
+        {
+            return true;
+        }
+        known_provider(id).is_some_and(|known| env_any(known.env))
+    }
+
+    fn provider_activation(&self, id: &str, cfg: Option<&Value>) -> ProviderInfoActivation {
+        if cfg.is_some_and(config_provider_disabled) {
+            return ProviderInfoActivation::Disabled;
+        }
+        if id == "opencode" && !self.opencode_has_real_key(cfg) {
+            return ProviderInfoActivation::Enabled;
+        }
+        if cfg.is_some() {
+            return ProviderInfoActivation::Enabled;
+        }
+        ProviderInfoActivation::Auto
+    }
+
+    fn provider_is_available(&self, id: &str, cfg: Option<&Value>) -> bool {
+        let activation = self.provider_activation(id, cfg);
+        if activation == ProviderInfoActivation::Disabled {
+            return false;
+        }
+        if id == "opencode" && !self.opencode_has_real_key(cfg) {
+            return true;
+        }
+        if activation == ProviderInfoActivation::Enabled {
+            return true;
+        }
+        self.integration_connected(id, cfg)
     }
 
     fn provider_ids(&self) -> Vec<(String, Option<Value>)> {
@@ -443,10 +627,8 @@ impl Providers {
             if seen.contains(known.id) {
                 continue;
             }
-            if known.bundled || env_any(known.env) {
-                seen.insert(known.id.to_string());
-                out.push((known.id.to_string(), None));
-            }
+            seen.insert(known.id.to_string());
+            out.push((known.id.to_string(), None));
         }
         out
     }
@@ -466,7 +648,19 @@ impl Providers {
                 base_url = Some(known.base_url.to_string());
             }
         }
-        let api_key = config_string_field(cfg_ref, API_KEY_KEYS).or_else(|| auth_json_key(id));
+        let credential_key = self
+            .inner
+            .credentials
+            .as_ref()
+            .and_then(|credentials| credentials.active_key(id));
+        let configured_key = config_string_field(cfg_ref, API_KEY_KEYS)
+            .filter(|key| !(id == "opencode" && key.trim() == "public"));
+        let mut api_key = credential_key
+            .or(configured_key)
+            .or_else(|| auth_json_key(id));
+        if id == "opencode" && !self.opencode_has_real_key(cfg) {
+            api_key = Some("public".to_string());
+        }
         let env_vars = config_env_vars(cfg_ref);
         let headers = config_headers(cfg_ref);
 
@@ -732,19 +926,6 @@ fn catalog_entry(provider_id: &str, model_id: &str) -> Option<(String, &'static 
     None
 }
 
-fn first_opencode_model_id() -> Option<String> {
-    let catalog = catalog_value("opencode")?;
-    let apis = catalog.as_object()?;
-    for models in apis.values() {
-        if let Some(models) = models.as_object() {
-            if let Some((model_id, _)) = models.iter().next() {
-                return Some(model_id.clone());
-            }
-        }
-    }
-    None
-}
-
 fn model_definition(
     provider_id: &str,
     model_id: &str,
@@ -962,7 +1143,10 @@ fn env_any(names: &[&str]) -> bool {
 
 fn config_env_vars(cfg: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for container in [cfg.get("options"), Some(cfg)].into_iter().flatten() {
+    for container in [cfg.get("settings"), cfg.get("options"), Some(cfg)]
+        .into_iter()
+        .flatten()
+    {
         let Some(env) = container.get("env") else {
             continue;
         };
@@ -1052,11 +1236,38 @@ fn config_provider_disabled(cfg: &Value) -> bool {
         .unwrap_or(false)
         || cfg.get("enabled").and_then(Value::as_bool) == Some(false)
         || cfg.get("activation").and_then(Value::as_str) == Some("disabled")
-        || cfg
-            .get("options")
-            .and_then(|options| options.get("disabled"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        || ["options", "settings"].iter().any(|key| {
+            cfg.get(key)
+                .and_then(|container| container.get("disabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+}
+
+fn model_config_disabled(cfg: &Value) -> bool {
+    cfg.get("disabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || cfg.get("enabled").and_then(Value::as_bool) == Some(false)
+        || cfg.get("activation").and_then(Value::as_str) == Some("disabled")
+        || ["options", "settings"].iter().any(|key| {
+            cfg.get(key)
+                .and_then(|container| container.get("disabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+}
+
+fn model_info_paid(info: &Value) -> bool {
+    info.get("cost")
+        .and_then(Value::as_array)
+        .is_some_and(|costs| {
+            costs.iter().any(|cost| {
+                let input = cost.get("input").and_then(Value::as_f64).unwrap_or(0.0);
+                let output = cost.get("output").and_then(Value::as_f64).unwrap_or(0.0);
+                input > 0.0 || output > 0.0
+            })
+        })
 }
 
 fn model_config_in(cfg: Option<&Value>, model_id: &str) -> Option<Value> {
@@ -1086,7 +1297,7 @@ fn pretty_name(id: &str) -> String {
         .join(" ")
 }
 
-fn provider_info_value(id: &str, cfg: Option<&Value>) -> Value {
+fn provider_info_value(id: &str, cfg: Option<&Value>, activation: ProviderInfoActivation) -> Value {
     let known = known_provider(id);
     let name = cfg
         .and_then(|value| config_string_field(value, &["name"]))
@@ -1096,13 +1307,6 @@ fn provider_info_value(id: &str, cfg: Option<&Value>) -> Value {
         .and_then(|value| config_string_field(value, &["package"]))
         .or_else(|| known.map(|known| known.package.to_string()))
         .unwrap_or_else(|| "openai-compatible".to_string());
-    let activation = if cfg.is_some_and(config_provider_disabled) {
-        ProviderInfoActivation::Disabled
-    } else if cfg.is_some() || known.is_some_and(|known| env_any(known.env)) {
-        ProviderInfoActivation::Enabled
-    } else {
-        ProviderInfoActivation::Auto
-    };
     let canonical = cfg
         .and_then(|value| config_string_field(value, &["canonical"]))
         .map(ProviderID);
@@ -1127,7 +1331,7 @@ fn provider_info_value(id: &str, cfg: Option<&Value>) -> Value {
     let info = ProviderInfo {
         id: ProviderID(id.to_string()),
         canonical,
-        integration_id: None,
+        integration_id: Some(IntegrationID(id.to_string())),
         name: name.clone(),
         activation,
         package: package.clone(),
@@ -1159,10 +1363,7 @@ fn model_info_value(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| model_id.to_string());
-    let disabled = model_cfg
-        .and_then(|value| value.get("disabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let disabled = model_cfg.is_some_and(model_config_disabled);
     let capabilities = match resolved {
         Some(model) => capabilities_from_model(model, model_cfg),
         None => capabilities_from_config(model_cfg),
@@ -1633,8 +1834,9 @@ mod tests {
             "provider listing must not leak apiKey: {custom}"
         );
         assert!(find_provider("opencode").is_some());
-        assert!(find_provider("openai").is_some());
-        assert!(find_provider("anthropic").is_some());
+        // Unconnected auto providers (no config/env/credential) are not listed as available.
+        assert!(find_provider("openai").is_none());
+        assert!(find_provider("anthropic").is_none());
 
         let models = providers.list_models();
         let custom_model = models
@@ -1694,5 +1896,222 @@ mod tests {
         );
         let flat = json!({ "baseURL": "http://flat" });
         assert_eq!(config_base_url(Some(&flat)).as_deref(), Some("http://flat"));
+    }
+
+    fn isolated_config(config: &str) -> (tempfile::TempDir, tempfile::TempDir, ConfigService) {
+        let dir = tempfile::tempdir().expect("project tempdir");
+        let global = tempfile::tempdir().expect("global tempdir");
+        std::fs::write(dir.path().join("opencode.json"), config).expect("write config");
+        let service =
+            ConfigService::load_with_global(dir.path(), global.path()).expect("load config");
+        (dir, global, service)
+    }
+
+    fn opencode_models(providers: &Providers) -> Vec<Value> {
+        providers
+            .list_models()
+            .into_iter()
+            .filter(|model| model.get("providerID").and_then(Value::as_str) == Some("opencode"))
+            .collect()
+    }
+
+    #[test]
+    fn canonical_providers_config_lists_custom_provider_and_models() {
+        let (_dir, _global, config) = isolated_config(
+            r#"{
+                "providers": {
+                    "canonical": {
+                        "name": "Canonical LLM",
+                        "env": ["CANONICAL_API_KEY"],
+                        "settings": { "baseURL": "http://localhost:9997/v1", "apiKey": "cfg-key" },
+                        "models": {
+                            "m-1": { "name": "Model One", "limit": { "context": 4096, "output": 512 } }
+                        }
+                    }
+                }
+            }"#,
+        );
+        let providers = Providers::new(config);
+        let listed = providers.list_providers();
+        let custom = listed
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some("canonical"))
+            .expect("canonical provider listed");
+        assert_eq!(custom["name"], "Canonical LLM");
+        assert_eq!(custom["activation"], "enabled");
+        assert_eq!(custom["integrationID"], "canonical");
+        let model = providers
+            .list_models()
+            .into_iter()
+            .find(|item| item["providerID"] == "canonical" && item["id"] == "m-1")
+            .expect("canonical model listed");
+        assert_eq!(model["name"], "Model One");
+        assert_eq!(model["limit"]["context"], 4096);
+        assert_eq!(model["enabled"], true);
+        let resolved = providers
+            .resolve_model("canonical", "m-1")
+            .expect("resolve");
+        assert_eq!(resolved.base_url(), Some("http://localhost:9997/v1"));
+    }
+
+    #[test]
+    fn public_opencode_exposes_only_free_models_and_defaults_to_a_free_model() {
+        let (_dir, _global, config) = isolated_config(r#"{"model":""}"#);
+        let providers = Providers::new(config);
+        let opencode = opencode_models(&providers);
+        assert!(!opencode.is_empty());
+        assert!(
+            opencode.iter().all(|model| !model_info_paid(model)),
+            "paid models must be excluded: {opencode:?}"
+        );
+        assert!(
+            opencode
+                .iter()
+                .all(|model| model["id"] != "amazon-ergo-1.0")
+        );
+        assert!(
+            opencode.iter().any(|model| model["id"] == "big-pickle"),
+            "free catalog models should be present"
+        );
+        let provider = providers
+            .list_providers()
+            .into_iter()
+            .find(|item| item["id"] == "opencode")
+            .expect("opencode provider listed");
+        assert_eq!(provider["activation"], "enabled");
+        let (provider_id, model_id) = providers.default_model().expect("default model");
+        assert_eq!(provider_id, "opencode");
+        assert_ne!(model_id, "amazon-ergo-1.0");
+        let default_model = opencode
+            .iter()
+            .find(|model| model["id"] == model_id.as_str())
+            .expect("default is listed");
+        assert!(!model_info_paid(default_model));
+        assert_eq!(default_model["enabled"], true);
+        let resolved = providers
+            .resolve_model("opencode", &model_id)
+            .expect("resolve");
+        assert_eq!(
+            resolved.auth().resolve("opencode", None).expect("auth"),
+            Some(("authorization".to_string(), "Bearer public".to_string()))
+        );
+    }
+
+    #[test]
+    fn keyed_opencode_exposes_paid_models_and_credential_takes_precedence() {
+        let (_dir, _global, config) = isolated_config(
+            r#"{
+                "providers": {
+                    "opencode": { "settings": { "apiKey": "config-key" } }
+                }
+            }"#,
+        );
+        let keyed = Providers::new(config.clone());
+        let models = opencode_models(&keyed);
+        assert!(
+            models.iter().any(|model| model["id"] == "amazon-ergo-1.0"),
+            "paid models should be available with a real key"
+        );
+
+        let store = crate::store::Store::open_memory().expect("store");
+        let events = crate::events::EventBus::new();
+        let credentials = CredentialService::new(store, events);
+        credentials
+            .create(crate::credential::CreateCredentialInput {
+                id: Some("cred_opencode".to_string()),
+                integration_id: "opencode".to_string(),
+                label: None,
+                value: json!({ "type": "key", "key": "credential-key" }),
+                activate: None,
+            })
+            .expect("create credential");
+        let with_credentials = Providers::with_credentials(config, credentials);
+        // Credential revision invalidates the snapshot cache even without explicit refresh.
+        let keyed_models = opencode_models(&with_credentials);
+        assert!(
+            keyed_models
+                .iter()
+                .any(|model| model["id"] == "amazon-ergo-1.0")
+        );
+        let resolved = with_credentials
+            .resolve_model("opencode", "amazon-ergo-1.0")
+            .expect("resolve");
+        assert_eq!(
+            resolved.auth().resolve("opencode", None).expect("auth"),
+            Some((
+                "authorization".to_string(),
+                "Bearer credential-key".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn active_credential_key_preferred_over_config_key() {
+        let (_dir, _global, config) = isolated_config(
+            r#"{
+                "providers": {
+                    "myllm": {
+                        "settings": { "baseURL": "http://localhost:9999/v1", "apiKey": "config-key" },
+                        "models": { "m": {} }
+                    }
+                }
+            }"#,
+        );
+        let store = crate::store::Store::open_memory().expect("store");
+        let credentials = CredentialService::new(store, crate::events::EventBus::new());
+        credentials
+            .create(crate::credential::CreateCredentialInput {
+                id: None,
+                integration_id: "myllm".to_string(),
+                label: None,
+                value: json!({ "type": "key", "key": "stored-key" }),
+                activate: None,
+            })
+            .expect("credential");
+        let providers = Providers::with_credentials(config.clone(), credentials);
+        let resolved = providers.resolve_model("myllm", "m").expect("resolve");
+        assert_eq!(
+            resolved.auth().resolve("myllm", None).expect("auth"),
+            Some(("authorization".to_string(), "Bearer stored-key".to_string()))
+        );
+        let config_only = Providers::new(config);
+        let resolved = config_only.resolve_model("myllm", "m").expect("resolve");
+        assert_eq!(
+            resolved.auth().resolve("myllm", None).expect("auth"),
+            Some(("authorization".to_string(), "Bearer config-key".to_string()))
+        );
+    }
+
+    #[test]
+    fn cache_invalidates_on_config_reload_and_refresh() {
+        let dir = tempfile::tempdir().expect("project");
+        let global = tempfile::tempdir().expect("global");
+        let file = dir.path().join("opencode.json");
+        std::fs::write(
+            &file,
+            r#"{"providers":{"first":{"settings":{"baseURL":"http://localhost:1/v1"},"models":{"m":{}}}}}"#,
+        )
+        .unwrap();
+        let config = ConfigService::load_with_global(dir.path(), global.path()).unwrap();
+        let providers = Providers::new(config.clone());
+        let ids = |providers: &Providers| -> Vec<String> {
+            providers
+                .list_providers()
+                .into_iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert!(ids(&providers).contains(&"first".to_string()));
+        std::fs::write(
+            &file,
+            r#"{"providers":{"second":{"settings":{"baseURL":"http://localhost:2/v1"},"models":{"m":{}}}}}"#,
+        )
+        .unwrap();
+        assert!(config.reload_if_changed());
+        let after = ids(&providers);
+        assert!(after.contains(&"second".to_string()), "{after:?}");
+        assert!(!after.contains(&"first".to_string()), "{after:?}");
+        providers.refresh();
+        assert!(ids(&providers).contains(&"second".to_string()));
     }
 }

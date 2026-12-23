@@ -3,10 +3,13 @@
 pub mod api;
 pub mod commands;
 pub mod config;
+pub mod credential;
 pub mod error;
 pub mod events;
+pub mod integrations;
 pub mod jobs;
 pub mod mcp;
+pub mod pairing;
 pub mod permission;
 pub mod providers;
 pub mod runner;
@@ -17,5 +20,6 @@ pub mod state;
 pub mod store;
 pub mod tools;
 pub mod util;
+pub mod worker;
 
 pub use state::{AppState, ServerOptions};

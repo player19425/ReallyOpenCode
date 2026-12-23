@@ -86,9 +86,12 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
             .and_then(|value| opencode_tui::features::startup::env_route(&value))
             .unwrap_or(Route::Home),
     };
-    // Managed and standalone servers run here; an explicit `--server` may be on another machine.
-    let local = context.server.server.is_none();
+    // Managed and standalone servers run here; an explicit `--server` or active remote profile may be elsewhere.
+    let local = !matches!(connection.source, Source::Server);
     let channels = Channels::from_env();
+    let storage_key = connection.profile.as_ref().map(|profile| profile.storage_key.clone()).or_else(|| {
+        context.server.server.as_deref().and_then(|server| storage_key(&paths.state, &channels.storage, server))
+    });
     let tui_args = Args {
         version: crate::help::VERSION.to_owned(),
         prompt: args.prompt.clone(),
@@ -104,14 +107,11 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         no_plugins: args.no_plugins,
         flags: std::env::var("OPENCODE_FLAGS").ok(),
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
-        storage_key: context
-            .server
-            .server
-            .as_deref()
-            .and_then(|server| storage_key(&paths.state, &channels.storage, server)),
+        storage_key,
         ..Args::default()
     };
     let plugins = External { config_dir: paths.config.clone(), cwd: directory.clone() };
+    let switch_paths = paths.clone();
     // The TUI's tasks run on this runtime: `App::runtime` uses the multi-threaded runtime it starts in.
     let _guard = runtime.enter();
     opencode_tui::run(Launch {
@@ -131,7 +131,79 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         plugins: Some(plugins),
         resume_token: context.resume_token.clone(),
     })?;
+    // The TUI quits after requesting a profile switch; the terminal is restored now, so relaunch with the same
+    // arguments and the selected server.
+    if let Some(request) = opencode_tui::dialogs::server::take_switch_request(&switch_paths) {
+        apply_switch(&switch_paths, &request)?;
+        if std::env::var_os("OPENCODE_NO_RELAUNCH").is_some_and(|value| !value.is_empty()) {
+            return Ok(());
+        }
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.args(relaunch_args(&context.args, &request));
+        if let Some(directory) =
+            request.directory.as_deref().filter(|directory| std::path::Path::new(directory).is_dir())
+        {
+            command.current_dir(directory);
+        }
+        let status = command.status()?;
+        if !status.success() {
+            let code = status.code().unwrap_or(1).clamp(1, 255) as u8;
+            return Err(Exit(code).into());
+        }
+    }
     Ok(())
+}
+
+/// Applies the selected profile before relaunching; `profile: None` selects the local service.
+fn apply_switch(paths: &Paths, request: &opencode_tui::dialogs::server::SwitchRequest) -> error::Result<()> {
+    match &request.profile {
+        Some(name) => opencode_local::servers::set_active(paths, Some(name))
+            .map_err(|error| err!("Failed to activate server profile \"{name}\": {error}"))?,
+        None => opencode_local::servers::set_active(paths, None)
+            .map_err(|error| err!("Failed to activate the local server: {error}"))?,
+    }
+    Ok(())
+}
+
+/// The original TUI arguments with any `--server`/`--server=...` (and `--session` when the switch requests one)
+/// replaced, and `--standalone` dropped for a remote profile. Secrets never appear here.
+pub(crate) fn relaunch_args(args: &[String], request: &opencode_tui::dialogs::server::SwitchRequest) -> Vec<String> {
+    let remote = request.profile.is_some();
+    let mut out = Vec::with_capacity(args.len() + 4);
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--server" || arg.starts_with("--server=") {
+            index +=
+                if arg == "--server" && args.get(index + 1).is_some_and(|next| !next.starts_with('-')) { 2 } else { 1 };
+            continue;
+        }
+        if remote && arg == "--standalone" {
+            index += 1;
+            continue;
+        }
+        if request.session.is_some() && (arg == "--session" || arg == "-s" || arg.starts_with("--session=")) {
+            index += if (arg == "--session" || arg == "-s")
+                && args.get(index + 1).is_some_and(|next| !next.starts_with('-'))
+            {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    if let Some(profile) = &request.profile {
+        out.push("--server".into());
+        out.push(profile.clone());
+    }
+    if let Some(session) = &request.session {
+        out.push("--session".into());
+        out.push(session.clone());
+    }
+    out
 }
 
 /// TS fails with `CliError.ShowHelp`: the root help on stdout, the error on stderr, and exit 1.
@@ -193,6 +265,39 @@ mod tests {
         assert_eq!(key("https://example.com/first"), first);
         assert_ne!(key("https://example.com/second"), first);
         assert!(key("http://127.0.0.1:5000").is_some());
+    }
+
+    #[test]
+    fn relaunch_args_replace_server_and_session_and_keep_other_flags() {
+        use opencode_tui::dialogs::server::SwitchRequest;
+        let strings = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        let remote = SwitchRequest { profile: Some("prod".into()), directory: None, session: None };
+        assert_eq!(
+            super::relaunch_args(&strings(&["--server", "old", "--auto", "/project"]), &remote),
+            strings(&["--auto", "/project", "--server", "prod"])
+        );
+        assert_eq!(
+            super::relaunch_args(&strings(&["--server=old", "--no-plugins"]), &remote),
+            strings(&["--no-plugins", "--server", "prod"])
+        );
+        assert_eq!(
+            super::relaunch_args(&strings(&["--standalone", "--server=old", "--log-level", "debug"]), &remote),
+            strings(&["--log-level", "debug", "--server", "prod"])
+        );
+
+        let local =
+            SwitchRequest { profile: None, directory: Some("/srv/app".into()), session: Some("ses_new".into()) };
+        assert_eq!(
+            super::relaunch_args(
+                &strings(&["--server", "old", "--session", "ses_old", "--standalone", "-p", "hello"]),
+                &local
+            ),
+            strings(&["--standalone", "-p", "hello", "--session", "ses_new"])
+        );
+        assert_eq!(
+            super::relaunch_args(&strings(&["--server=old", "--session=ses_old"]), &local),
+            strings(&["--session", "ses_new"])
+        );
     }
 
     #[test]

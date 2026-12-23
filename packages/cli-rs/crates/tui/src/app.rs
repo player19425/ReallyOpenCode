@@ -96,6 +96,7 @@ pub struct Tui {
     /// Inbox items with a pending action in flight ([`crate::routes::session::queued::mutate`]).
     pub(crate) pending_actions: RefCell<std::collections::HashSet<String>>,
     files: Option<Files>,
+    paths: Option<Paths>,
     route: RefCell<Rc<Route>>,
     /// The routes shown before the plugin routes on screen, the latest last: where the reserved chord goes back to.
     before_plugin: RefCell<Vec<Route>>,
@@ -191,6 +192,11 @@ impl Tui {
 
     pub fn state_dir(&self) -> Option<std::path::PathBuf> {
         self.files.as_ref().map(|files| files.state.clone())
+    }
+
+    /// The application paths the TUI mounted with, when it has any (tests may mount without roots).
+    pub fn paths(&self) -> Option<Paths> {
+        self.paths.clone()
     }
 
     pub fn cache_dir(&self) -> Option<std::path::PathBuf> {
@@ -563,6 +569,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     let proxy = app.proxy();
     let flag_channel = deps.roots.as_ref().map_or_else(|| "test".to_owned(), |roots| roots.storage_channel.clone());
     let flag_overrides = args.flags.clone();
+    let paths = deps.roots.as_ref().map(|roots| roots.paths.clone());
     let rich_media = crate::media::rich_media(&deps.config.info, &flag_channel, flag_overrides.as_deref());
     let data = Data::new(
         deps.client.clone(),
@@ -680,6 +687,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         flag_overrides,
         pending_actions: RefCell::default(),
         files,
+        paths,
         route: RefCell::new(Rc::new(Route::Home)),
         before_plugin: RefCell::default(),
         view: RefCell::new(None),
@@ -721,6 +729,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     crate::dialogs::theme_list::install(&tui);
     crate::dialogs::status::install(&tui);
     crate::dialogs::pair::install(&tui);
+    crate::dialogs::server::install(&tui);
     crate::dialogs::model::install(&tui);
     crate::dialogs::integration::install(&tui);
     // Mount the route before registering built-ins to preserve palette order.

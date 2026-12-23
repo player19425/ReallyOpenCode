@@ -541,7 +541,8 @@ mod tests {
     fn the_output_drops_a_charset_reset() {
         let mut output = Output::default();
         output.finish((vec!["ok\u{1b}(B\u{1b}[mdone".into()], 1, false));
-        assert_eq!(output.text, "okdone");
+        // The buffer holds the raw output and render strips ANSI once, so long output stays linear.
+        assert_eq!(strip_ansi_sequences(&output.text), "okdone");
     }
 
     // The cap falls between the emoji's surrogate halves.

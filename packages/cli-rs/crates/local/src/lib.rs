@@ -14,6 +14,7 @@ pub mod paths;
 pub mod pins;
 pub mod registration;
 pub mod serial;
+pub mod servers;
 pub mod service_config;
 pub mod storage;
 pub mod watch;

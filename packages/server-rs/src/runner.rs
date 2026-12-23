@@ -23,8 +23,9 @@ use tokio::task::AbortHandle;
 use crate::events::EventBus;
 use crate::permission::Decision;
 use crate::session::SessionService;
-use crate::tools::ToolContext;
+use crate::tools::{ToolContext, ToolRegistry};
 use crate::util::{new_id, now_ms};
+use crate::worker::{Route, WorkerRegistry, merge_worker_metadata};
 
 #[path = "compaction.rs"]
 mod compaction;
@@ -1253,26 +1254,24 @@ async fn execute_tool_call(
 
     let outcome = match decision {
         Decision::Deny => Err(("permission", "Permission denied".to_string(), false)),
-        Decision::Allow => match svc.tools.get(&call.name) {
-            None => Err((
-                "tool.unknown",
-                format!("Unknown tool: {}", call.name),
-                false,
-            )),
-            Some(tool) => {
-                let ctx = ToolContext {
-                    session_id: session_id.to_string(),
-                    agent: agent.to_string(),
-                    message_id: assistant_id.to_string(),
-                    call_id: call.id.clone(),
-                    directory: directory.to_path_buf(),
-                };
-                match tool.execute(call.input.clone(), &ctx).await {
-                    Ok(output) => Ok((output.content, output.metadata)),
-                    Err(err) => Err(("tool.execution", err.message, true)),
-                }
-            }
-        },
+        Decision::Allow => {
+            let ctx = ToolContext {
+                session_id: session_id.to_string(),
+                agent: agent.to_string(),
+                message_id: assistant_id.to_string(),
+                call_id: call.id.clone(),
+                directory: directory.to_path_buf(),
+            };
+            execute_routed_tool(
+                &svc.workers,
+                &svc.tools,
+                directory,
+                &call.name,
+                call.input.clone(),
+                &ctx,
+            )
+            .await
+        }
     };
 
     let now = now_ms();
@@ -1338,6 +1337,53 @@ async fn execute_tool_call(
         }
     }
     persist_message(svc, session_id, assistant);
+}
+
+/// Run a tool call either on the matching PC worker (when the session directory falls under a configured
+/// worker root) or on the local server tool registry. Permission checks have already happened by here.
+async fn execute_routed_tool(
+    workers: &WorkerRegistry,
+    tools: &ToolRegistry,
+    directory: &Path,
+    name: &str,
+    input: Value,
+    ctx: &ToolContext,
+) -> Result<(String, Option<Value>), (&'static str, String, bool)> {
+    let directory_text = directory.to_string_lossy().into_owned();
+    let target = match workers.route(&directory_text, name) {
+        Route::Local => {
+            let Some(tool) = tools.get(name) else {
+                return Err(("tool.unknown", format!("Unknown tool: {name}"), false));
+            };
+            return match tool.execute(input, ctx).await {
+                Ok(output) => Ok((output.content, output.metadata)),
+                Err(err) => Err(("tool.execution", err.message, true)),
+            };
+        }
+        Route::Unavailable { message } => {
+            return Err(("worker.unavailable", message, false));
+        }
+        Route::Worker(target) => target,
+    };
+    let worker_input = input;
+    match workers
+        .dispatch(&target, name, worker_input, &directory_text)
+        .await
+    {
+        Ok(result) if result.ok => {
+            let output = result.output.unwrap_or_default();
+            let metadata = merge_worker_metadata(result.metadata, &target);
+            Ok((output, metadata))
+        }
+        Ok(result) => {
+            let message = result
+                .error
+                .filter(|error| !error.trim().is_empty())
+                .unwrap_or_else(|| "PC worker tool call failed".to_string());
+            Err(("worker.execution", message, true))
+        }
+        Err(error) => Err(("worker.unavailable", error.message(), true)),
+    }
 }
 
 /// Mark every tool still streaming or running as failed (a failed step never leaves live tools).
@@ -2432,5 +2478,189 @@ mod tests {
         assert_eq!(value["cache"]["read"], json!(3.0));
         assert_eq!(value["cache"]["write"], json!(1.0));
         assert_eq!(usage_tokens(None)["input"], json!(0.0));
+    }
+
+    fn worker_poll_request(root: &str, tools: &[&str], wait_ms: u64) -> crate::worker::PollRequest {
+        crate::worker::PollRequest {
+            worker_id: "pc-test".into(),
+            name: Some("Test PC".into()),
+            roots: vec![crate::worker::WorkerRoot {
+                remote_root: root.into(),
+            }],
+            tools: tools.iter().map(|tool| tool.to_string()).collect(),
+            wait_ms: Some(wait_ms),
+        }
+    }
+
+    fn test_ctx(directory: &Path) -> ToolContext {
+        ToolContext {
+            session_id: "ses_test".into(),
+            agent: "build".into(),
+            message_id: "msg_test".into(),
+            call_id: "call_test".into(),
+            directory: directory.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_route_dispatches_matching_root_and_maps_result() {
+        let registry = WorkerRegistry::new();
+        let poller = registry.clone();
+        let poll = tokio::spawn(async move {
+            let call = poller
+                .poll(worker_poll_request("/srv/pc/proj", &["read"], 5_000))
+                .await
+                .expect("poll")
+                .expect("call");
+            (poller, call)
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let tools = ToolRegistry::with_builtins();
+        let directory = PathBuf::from("/srv/pc/proj/src");
+        let ctx = test_ctx(&directory);
+        let runner_registry = registry.clone();
+        let run = tokio::spawn(async move {
+            execute_routed_tool(
+                &runner_registry,
+                &tools,
+                &PathBuf::from("/srv/pc/proj/src"),
+                "read",
+                json!({"path": "main.rs"}),
+                &ctx,
+            )
+            .await
+        });
+        let (poller, call) = poll.await.unwrap();
+        assert_eq!(call.tool, "read");
+        assert_eq!(call.directory, "/srv/pc/proj/src");
+        assert_eq!(call.input["path"], "main.rs");
+        poller
+            .complete(crate::worker::ResultRequest {
+                worker_id: "pc-test".into(),
+                call_id: call.id,
+                ok: true,
+                output: Some("PC file contents".into()),
+                error: None,
+                metadata: Some(json!({"lines": 3})),
+            })
+            .expect("complete");
+        let (content, metadata) = run.await.unwrap().expect("worker result");
+        assert_eq!(content, "PC file contents");
+        let metadata = metadata.expect("metadata");
+        assert_eq!(metadata["workerID"], "pc-test");
+        assert_eq!(metadata["remoteRoot"], "/srv/pc/proj");
+        assert_eq!(metadata["lines"], 3);
+    }
+
+    #[tokio::test]
+    async fn worker_route_reports_offline_unsupported_and_execution_errors() {
+        let registry = WorkerRegistry::new();
+        // Offline after a short poll that receives no call.
+        registry
+            .poll(worker_poll_request("/srv/offline", &["read"], 10))
+            .await
+            .unwrap();
+        let tools = ToolRegistry::with_builtins();
+        let directory = PathBuf::from("/srv/offline");
+        let ctx = test_ctx(&directory);
+        let (_, message, _) = execute_routed_tool(
+            &registry,
+            &tools,
+            &directory,
+            "read",
+            json!({"path": "a"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(message.contains("offline/unavailable"), "{message}");
+
+        // Online worker that does not support `bash`.
+        let poller = registry.clone();
+        let poll = tokio::spawn(async move {
+            let call = poller
+                .poll(worker_poll_request("/srv/readonly", &["read"], 5_000))
+                .await
+                .unwrap()
+                .expect("call");
+            (poller, call)
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let directory = PathBuf::from("/srv/readonly");
+        let ctx = test_ctx(&directory);
+        let (_, message, _) = execute_routed_tool(
+            &registry,
+            &tools,
+            &directory,
+            "bash",
+            json!({"command": "echo hi"}),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(message.contains("not supported"), "{message}");
+
+        // A worker execution failure maps to a normal tool error.
+        let runner_registry = registry.clone();
+        let run = tokio::spawn(async move {
+            execute_routed_tool(
+                &runner_registry,
+                &tools,
+                &PathBuf::from("/srv/readonly"),
+                "read",
+                json!({"path": "missing"}),
+                &ctx,
+            )
+            .await
+        });
+        let (poller, call) = poll.await.unwrap();
+        poller
+            .complete(crate::worker::ResultRequest {
+                worker_id: "pc-test".into(),
+                call_id: call.id,
+                ok: false,
+                output: None,
+                error: Some("File not found: missing".into()),
+                metadata: None,
+            })
+            .unwrap();
+        let (error_type, message, executed) = run.await.unwrap().unwrap_err();
+        assert_eq!(error_type, "worker.execution");
+        assert_eq!(message, "File not found: missing");
+        assert!(executed);
+    }
+
+    #[tokio::test]
+    async fn no_worker_root_runs_local_tools() {
+        let registry = WorkerRegistry::new();
+        let tools = ToolRegistry::with_builtins();
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().to_path_buf();
+        let ctx = test_ctx(&directory);
+        execute_routed_tool(
+            &registry,
+            &tools,
+            &directory,
+            "write",
+            json!({"path": "local.txt", "content": "local"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let (content, _) = execute_routed_tool(
+            &registry,
+            &tools,
+            &directory,
+            "read",
+            json!({"path": "local.txt"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(content.contains("local"));
+        assert_eq!(
+            std::fs::read_to_string(directory.join("local.txt")).unwrap(),
+            "local"
+        );
     }
 }

@@ -13,11 +13,15 @@ pub mod plugin;
 pub mod reload;
 pub mod run;
 pub mod serve;
+pub mod server;
 pub mod service;
 pub mod session;
+pub mod ssh;
 pub mod stats;
+pub mod sync;
 pub mod uninstall;
 pub mod upgrade;
+pub mod worker;
 
 use crate::args::{Cli, Command, ServerFlags};
 use opencode_util::error;
@@ -52,6 +56,9 @@ pub fn run(context: &Context, cli: &Cli) -> error::Result<()> {
         Command::Reload => reload::run(context),
         Command::Machine(args) => machine::run(context, args),
         Command::Pair(args) => pair::run(context, args),
+        Command::Server(args) => server::run(context, args),
+        Command::Sync(args) => sync::run(context, args),
+        Command::Worker(args) => worker::run(context, args),
         Command::Serve(args) => serve::run(context, args),
     }
 }

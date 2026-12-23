@@ -7,8 +7,8 @@ use std::process::Stdio;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +25,20 @@ fn json_response(value: Value) -> Response {
 
 fn no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
+}
+
+fn encode_uri_component(input: &str) -> String {
+    const SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'!')
+        .remove(b'~')
+        .remove(b'*')
+        .remove(b'\'')
+        .remove(b'(')
+        .remove(b')');
+    percent_encoding::utf8_percent_encode(input, SET).to_string()
 }
 
 fn location(state: &AppState) -> Value {
@@ -98,6 +112,70 @@ pub async fn server_info(State(state): State<AppState>) -> ApiResult<Response> {
     })))
 }
 
+pub async fn server_pair(State(state): State<AppState>) -> ApiResult<Response> {
+    if let Some(message) = state.config().remote_access_denied() {
+        return Err(ApiError::forbidden(message));
+    }
+    let issued = state.pairing().issue();
+    Ok(json_response(json!({
+        "code": issued.code,
+        "expires_in": issued.expires_in
+    })))
+}
+
+pub async fn server_connect(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    request: Request,
+) -> Response {
+    if let Some(message) = state.config().remote_access_denied() {
+        return crate::api::auth::forbidden_response(message);
+    }
+    // Browser navigations ask for HTML: redirect to the web app with the pairing code in the URL fragment
+    // without consuming the code or setting any cookie. Rune Web redeems it via GET /auth/connect/:code with
+    // Accept: application/json and stores the token explicitly.
+    let browser = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"));
+    if browser {
+        let location = format!("/#pair={}", encode_uri_component(&code));
+        let mut response = StatusCode::FOUND.into_response();
+        if let Ok(value) = HeaderValue::from_str(&location) {
+            response.headers_mut().insert(header::LOCATION, value);
+        }
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            HeaderName::from_static("referrer-policy"),
+            HeaderValue::from_static("no-referrer"),
+        );
+        return response;
+    }
+    let token = if state.pairing().consume(&code) {
+        crate::api::auth::issue_session(state.options().password.as_deref())
+    } else {
+        None
+    };
+    let Some(token) = token else {
+        return crate::api::auth::unauthorized_response(
+            &request,
+            "Pairing link expired or already used",
+        );
+    };
+    let mut response = json_response(json!({ "token": token }));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 pub async fn location_get(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(json_response(json!({
         "directory": state.options().directory.to_string_lossy(),
@@ -109,11 +187,7 @@ pub async fn location_reload(State(state): State<AppState>) -> ApiResult<Respons
     if let Err(error) = state.config().reload() {
         tracing::warn!(%error, "config reload failed");
     }
-    state.providers().refresh();
-    state.events().emit("config.updated", json!({}));
-    state.events().emit("model.updated", json!({}));
-    state.events().emit("provider.updated", json!({}));
-    state.events().emit("agent.updated", json!({}));
+    state.refresh_after_config_change();
     Ok(no_content())
 }
 
@@ -203,10 +277,8 @@ pub(crate) fn builtin_agents_for_config(config: &crate::config::ConfigService) -
             if let Some(value) = cfg.get("steps").and_then(Value::as_i64) {
                 agent["steps"] = json!(value);
             }
-            if let Some(value) = cfg.get("model").and_then(Value::as_str) {
-                if let Some((provider_id, model_id)) = value.split_once('/') {
-                    agent["model"] = json!({ "providerID": provider_id, "id": model_id });
-                }
+            if let Some(model) = agent_model_value(cfg.get("model")) {
+                agent["model"] = model;
             }
             if let Some(value) = cfg.get("permission") {
                 if let Some(rules) = permission_value_to_rules(value) {
@@ -232,16 +304,45 @@ pub(crate) fn builtin_agents_for_config(config: &crate::config::ConfigService) -
             {
                 agent["system"] = json!(value);
             }
-            if let Some(value) = cfg.get("model").and_then(Value::as_str) {
-                if let Some((provider_id, model_id)) = value.split_once('/') {
-                    agent["model"] = json!({ "providerID": provider_id, "id": model_id });
-                }
+            if let Some(model) = agent_model_value(cfg.get("model")) {
+                agent["model"] = model;
             }
             agents.push(agent);
         }
     }
     let _ = empty_model;
     agents
+}
+
+fn agent_model_value(value: Option<&Value>) -> Option<Value> {
+    match value? {
+        Value::String(text) => {
+            let (base, variant) = match text.split_once('#') {
+                Some((base, variant)) if !variant.is_empty() => (base, Some(variant)),
+                Some((base, _)) => (base, None),
+                None => (text.as_str(), None),
+            };
+            let (provider_id, model_id) = base.split_once('/')?;
+            let mut model = json!({ "providerID": provider_id, "id": model_id });
+            if let Some(variant) = variant {
+                model["variant"] = json!(variant);
+            }
+            Some(model)
+        }
+        Value::Object(map) => {
+            let provider_id = map.get("providerID").and_then(Value::as_str)?;
+            let model_id = map
+                .get("model")
+                .or_else(|| map.get("id"))
+                .and_then(Value::as_str)?;
+            let mut model = json!({ "providerID": provider_id, "id": model_id });
+            if let Some(variant) = map.get("variant").and_then(Value::as_str) {
+                model["variant"] = json!(variant);
+            }
+            Some(model)
+        }
+        _ => None,
+    }
 }
 
 /// Convert a config `permission` value (string or object) into a ruleset array.
@@ -264,6 +365,7 @@ pub(crate) fn permission_value_to_rules(value: &Value) -> Option<Vec<Value>> {
 }
 
 pub async fn agent_list(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
     Ok(json_response(
         json!({ "location": location(&state), "data": builtin_agents(&state) }),
     ))
@@ -273,6 +375,7 @@ pub async fn agent_get(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
 ) -> ApiResult<Response> {
+    state.sync_config();
     let agents = builtin_agents(&state);
     match agents
         .into_iter()
@@ -290,12 +393,14 @@ pub async fn agent_get(
 }
 
 pub async fn model_list(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
     Ok(json_response(
         json!({ "location": location(&state), "data": state.providers().list_models() }),
     ))
 }
 
 pub async fn model_default(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
     let models = state.providers().list_models();
     let default = state
         .providers()
@@ -315,6 +420,7 @@ pub async fn model_default(State(state): State<AppState>) -> ApiResult<Response>
 }
 
 pub async fn provider_list(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
     Ok(json_response(
         json!({ "location": location(&state), "data": state.providers().list_providers() }),
     ))
@@ -324,6 +430,7 @@ pub async fn provider_get(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
 ) -> ApiResult<Response> {
+    state.sync_config();
     let providers = state.providers().list_providers();
     match providers
         .into_iter()
@@ -343,16 +450,27 @@ pub async fn provider_get(
 // ---------------------------------------------------------------------------------------------------------------
 // Config / static listings
 
-pub async fn config_get() -> ApiResult<Response> {
-    Ok(json_response(json!([])))
+pub async fn config_get(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
+    Ok(json_response(Value::Array(state.config().entries())))
 }
 
 pub async fn config_shells() -> ApiResult<Response> {
     Ok(json_response(json!([])))
 }
 
-pub async fn config_update() -> ApiResult<Response> {
-    Ok(no_content())
+pub async fn config_update(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let patch = parse_json(&body).await?;
+    match state.config().update_global(&patch) {
+        Ok(()) => {
+            state.refresh_after_config_change();
+            Ok(no_content())
+        }
+        Err(crate::config::ConfigUpdateError::Invalid(message)) => {
+            Err(ApiError::bad_request(message))
+        }
+        Err(crate::config::ConfigUpdateError::Io(message)) => Err(ApiError::internal(message)),
+    }
 }
 
 pub async fn command_list(State(state): State<AppState>) -> ApiResult<Response> {
@@ -458,17 +576,197 @@ pub async fn plugin_update() -> ApiResult<Response> {
 }
 
 pub async fn integration_list(State(state): State<AppState>) -> ApiResult<Response> {
+    state.sync_config();
+    let data = crate::integrations::list(state.config(), state.credentials());
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": location(&state), "data": data }),
     ))
 }
 
-pub async fn integration_get(Path(integration_id): Path<String>) -> ApiResult<Response> {
-    Err(ApiError::not_found(
-        "IntegrationNotFoundError",
-        format!("Integration not found: {integration_id}"),
-    )
-    .with("integrationID", integration_id))
+pub async fn integration_get(
+    State(state): State<AppState>,
+    Path(integration_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sync_config();
+    match crate::integrations::get(state.config(), state.credentials(), &integration_id) {
+        Some(integration) => Ok(json_response(
+            json!({ "location": location(&state), "data": integration }),
+        )),
+        None => Err(ApiError::not_found(
+            "IntegrationNotFoundError",
+            format!("Integration not found: {integration_id}"),
+        )
+        .with("integrationID", integration_id)),
+    }
+}
+
+pub async fn integration_connect_key(
+    State(state): State<AppState>,
+    Path(integration_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    state.sync_config();
+    if let Some(message) = state.config().integration_connect_denied(&integration_id) {
+        return Err(ApiError::bad_request(message).with("kind", "integration_policy"));
+    }
+    let Some(integration) =
+        crate::integrations::get(state.config(), state.credentials(), &integration_id)
+    else {
+        return Err(ApiError::not_found(
+            "IntegrationNotFoundError",
+            format!("Integration not found: {integration_id}"),
+        )
+        .with("integrationID", integration_id));
+    };
+    if !crate::integrations::has_key_method(&integration) {
+        return Err(
+            ApiError::bad_request(format!("Key method not found: {integration_id}"))
+                .with("kind", "integration_authorization"),
+        );
+    }
+    let payload = parse_json(&body).await?;
+    let Some(key) = payload.get("key").and_then(Value::as_str) else {
+        return Err(ApiError::bad_request("key is required"));
+    };
+    let label = match payload.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(label)) => Some(label.clone()),
+        Some(_) => return Err(ApiError::bad_request("label must be a string")),
+    };
+    let answer = match payload.get("answer") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) if map.is_empty() => None,
+        Some(Value::Object(map)) => Some(Value::Object(map.clone())),
+        Some(_) => return Err(ApiError::bad_request("answer must be an object")),
+    };
+    let mut value = serde_json::Map::new();
+    value.insert("type".to_string(), json!("key"));
+    value.insert("key".to_string(), json!(key));
+    if let Some(answer) = answer {
+        value.insert("metadata".to_string(), answer);
+    }
+    let name = integration
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&integration_id)
+        .to_string();
+    let label = match label {
+        Some(label) => label,
+        None => {
+            let existing = state
+                .credentials()
+                .all()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|credential| credential.integration_id == integration_id)
+                .map(|credential| credential.label)
+                .collect::<Vec<_>>();
+            crate::integrations::unique_credential_label(&name, existing)
+        }
+    };
+    let created = state
+        .credentials()
+        .create(crate::credential::CreateCredentialInput {
+            id: None,
+            integration_id,
+            label: Some(label),
+            value: Value::Object(value),
+            activate: None,
+        })
+        .map_err(credential_error)?;
+    tracing::debug!(credential = %created.id, "integration key connected");
+    state.emit_credential_catalogs();
+    Ok(no_content())
+}
+
+pub async fn credential_list(State(state): State<AppState>) -> ApiResult<Response> {
+    let entries = state.credentials().entries()?;
+    Ok(json_response(json!({ "data": entries })))
+}
+
+pub async fn credential_create(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let payload = parse_json(&body).await?;
+    let Some(integration_id) = payload.get("integrationID").and_then(Value::as_str) else {
+        return Err(ApiError::bad_request("integrationID is required"));
+    };
+    if let Some(message) = state.config().integration_connect_denied(integration_id) {
+        return Err(ApiError::bad_request(message).with("kind", "integration_policy"));
+    }
+    let id = match payload.get("id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(ApiError::bad_request("id must be a string")),
+    };
+    let label = match payload.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(label)) => Some(label.clone()),
+        Some(_) => return Err(ApiError::bad_request("label must be a string")),
+    };
+    let activate = match payload.get("activate") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(active)) => Some(*active),
+        Some(_) => return Err(ApiError::bad_request("activate must be a boolean")),
+    };
+    let Some(value) = payload.get("value") else {
+        return Err(ApiError::bad_request("value is required"));
+    };
+    let created = state
+        .credentials()
+        .create(crate::credential::CreateCredentialInput {
+            id,
+            integration_id: integration_id.to_string(),
+            label,
+            value: value.clone(),
+            activate,
+        })
+        .map_err(credential_error)?;
+    state.emit_credential_catalogs();
+    Ok(json_response(json!({ "data": created.entry_json() })))
+}
+
+pub async fn credential_update(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let payload = parse_json(&body).await?;
+    let Some(label) = payload.get("label").and_then(Value::as_str) else {
+        return Err(ApiError::bad_request("label is required"));
+    };
+    if state.credentials().update_label(&credential_id, label)? {
+        state.emit_credential_catalogs();
+    }
+    Ok(no_content())
+}
+
+pub async fn credential_activate(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+) -> ApiResult<Response> {
+    if state.credentials().activate(&credential_id)? {
+        state.emit_credential_catalogs();
+    }
+    Ok(no_content())
+}
+
+pub async fn credential_remove(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+) -> ApiResult<Response> {
+    if state.credentials().remove(&credential_id)? {
+        state.emit_credential_catalogs();
+    }
+    Ok(no_content())
+}
+
+fn credential_error(error: crate::credential::CredentialError) -> ApiError {
+    match error {
+        crate::credential::CredentialError::Invalid(message) => ApiError::bad_request(message),
+        crate::credential::CredentialError::Conflict(id) => {
+            ApiError::conflict(format!("Credential already exists: {id}")).with("resource", id)
+        }
+        crate::credential::CredentialError::Store(error) => ApiError::from(error),
+    }
 }
 
 pub async fn mcp_list(State(state): State<AppState>) -> ApiResult<Response> {
@@ -1521,6 +1819,32 @@ pub async fn usage_limits(State(state): State<AppState>) -> ApiResult<Response> 
     Ok(json_response(
         json!({ "location": location(&state), "data": {} }),
     ))
+}
+
+// PC worker bridge
+
+pub async fn worker_poll(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    if body.is_empty() {
+        return Err(ApiError::bad_request("Missing worker poll body"));
+    }
+    let request: crate::worker::PollRequest = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("Invalid request body: {error}")))?;
+    let call = state.workers().poll(request).await?;
+    Ok(json_response(json!({ "call": call })))
+}
+
+pub async fn worker_result(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    if body.is_empty() {
+        return Err(ApiError::bad_request("Missing worker result body"));
+    }
+    let request: crate::worker::ResultRequest = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("Invalid request body: {error}")))?;
+    state.workers().complete(request)?;
+    Ok(json_response(json!({ "ok": true })))
+}
+
+pub async fn worker_list(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(json!({ "data": state.workers().list() })))
 }
 
 pub async fn not_found() -> ApiError {

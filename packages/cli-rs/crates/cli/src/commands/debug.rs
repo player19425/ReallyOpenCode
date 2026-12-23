@@ -136,6 +136,7 @@ fn destination(flavor: Flavor, cwd: &str, value: &str) -> String {
 async fn running(transport: Arc<dyn Transport>, server: Option<String>) -> error::Result<Endpoint> {
     let paths = Paths::from_env()?;
     let env = Env::from_env();
+    let server = server.or_else(|| opencode_local::servers::active(&paths).ok().flatten().map(|profile| profile.name));
     if server.is_some() {
         let options = Options {
             server,

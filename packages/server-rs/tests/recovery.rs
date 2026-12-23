@@ -149,7 +149,10 @@ async fn interrupt_cleans_stale_session_and_descendants() {
         }
         session["time"]["busy"] = json!(20.0);
         state.db().upsert_session(&session).unwrap();
-        state.db().insert_message(id, &open_message(message_id)).unwrap();
+        state
+            .db()
+            .insert_message(id, &open_message(message_id))
+            .unwrap();
         state
             .db()
             .put_claim(id, "dead-server", 9999, 20.0, 1)

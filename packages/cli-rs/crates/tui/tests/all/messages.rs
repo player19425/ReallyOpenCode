@@ -371,7 +371,9 @@ fn errors_notices_and_retries_follow_the_footer_rules() {
     let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("You've used today's free messages."), "{screen}");
     assert!(!words.contains("reset at"), "{screen}");
-    assert!(screen.contains("   Upgrade to OpenCode Go → /connect · Switch model → /models"), "{screen}");
+    assert!(screen.contains("   Switch model → /models"), "{screen}");
+    assert!(!screen.contains("Upgrade to OpenCode Go"), "{screen}");
+    assert!(!screen.contains("/connect"), "{screen}");
     // A usage limit is a bordered notice with the model-list key.
     assert!(screen.contains("  ┃ Usage limit reached"), "{screen}");
     assert!(screen.contains("  ┃ Resets "), "{screen}");
@@ -381,7 +383,7 @@ fn errors_notices_and_retries_follow_the_footer_rules() {
 }
 
 #[test]
-fn a_go_limit_notice_names_its_window_and_every_step_console_offers() {
+fn a_go_limit_notice_names_its_window_without_upsell_steps() {
     let failed = |id: &str, created: u64, error: Value| {
         let mut message = assistant(id, created, json!([]));
         message["error"] = error;
@@ -407,10 +409,9 @@ fn a_go_limit_notice_names_its_window_and_every_step_console_offers() {
     assert!(words.contains("Resets "), "{screen}");
     assert!(words.contains("Switch to a free model with"), "{screen}");
     assert!(!screen.contains("An owner or admin"), "{screen}");
-    assert!(screen.contains("Turn on Use balance:"), "{screen}");
-    assert!(screen.contains("https://opencode.ai/console/wrk_1/go"), "{screen}");
-    assert!(screen.contains("Upgrade to Go Plus:"), "{screen}");
-    assert!(screen.contains("https://opencode.ai/upgrade"), "{screen}");
+    assert!(!screen.contains("Use balance"), "{screen}");
+    assert!(!screen.contains("Upgrade to Go Plus"), "{screen}");
+    assert!(!screen.contains("https://opencode.ai"), "{screen}");
 }
 
 #[test]
@@ -459,23 +460,22 @@ fn go_access_notices_follow_the_reason_and_stay_plain_without_a_step() {
     let h = open(80, session(json!({})), messages, Vec::new(), Info::default());
     let screen = h.wait_for("Access ended without a step");
     let words = screen.replace('┃', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    // Ended: what is unchanged, and the step that brings Go back.
+    // Ended: what is unchanged.
     assert!(screen.contains("  ┃ OpenCode Go has ended"), "{screen}");
     assert!(words.contains("Your sessions and settings are unchanged. Switch to a free model with"), "{screen}");
-    assert!(screen.contains("Renew Go:"), "{screen}");
-    // Lapsed: Go Teams' next month, and the primary step that says how it comes back.
+    // Lapsed: Go Teams' next month and how it comes back.
     assert!(screen.contains("  ┃ OpenCode Go Teams is waiting for its renewal"), "{screen}");
     assert!(
         words.contains("Go Teams comes back as soon as next month is paid. Switch to a free model with"),
         "{screen}"
     );
-    assert!(screen.contains("Pay for next month:"), "{screen}");
-    assert!(screen.contains("Update payment method:"), "{screen}");
-    assert!(screen.contains("https://opencode.ai/console/wrk_1/billing"), "{screen}");
     // Paused: when it resumes on its own.
     assert!(screen.contains("  ┃ OpenCode Go is paused until "), "{screen}");
     assert!(words.contains("It resumes on its own then. Switch to a free model with"), "{screen}");
-    assert!(screen.contains("Resume Go:"), "{screen}");
+    // The promotional action labels and Console links are not shown.
+    for upsell in ["Renew Go", "Pay for next month", "Update payment method", "Resume Go", "https://opencode.ai"] {
+        assert!(!screen.contains(upsell), "{upsell} was shown:\n{screen}");
+    }
     // No step offered: the plain error line, since Console says only what a member could do.
     assert!(screen.contains("   Error: Access ended without a step"), "{screen}");
 }
@@ -871,7 +871,7 @@ fn tool_result_images_are_dropped_while_previews_are_off_and_restored_when_turne
 }
 
 #[test]
-fn a_live_free_limit_stop_restores_the_prompt_and_offers_go() {
+fn a_live_free_limit_stop_restores_the_prompt_without_upsell() {
     let messages = vec![user("msg_1", 1000, "Write the tests"), assistant("msg_2", 2000, json!([]))];
     let h = open(30, session(json!({})), messages, Vec::new(), Info::default());
     h.wait_for("Write the tests");
@@ -883,8 +883,10 @@ fn a_live_free_limit_stop_restores_the_prompt_and_offers_go() {
             "error": { "type": "provider.free-limit", "message": "free limit", "retryAfterMs": 3_700_000 },
         }),
     );
-    let screen = h.wait_for("Free limit reached");
-    assert!(screen.contains("You've used today's free messages."), "{screen}");
+    let screen = h.wait_for("You've used today's free messages.");
+    assert!(screen.contains("Switch model → /models"), "{screen}");
+    assert!(!screen.contains("Free limit reached"), "{screen}");
+    assert!(!screen.contains("Upgrade to OpenCode Go"), "{screen}");
     assert!(!screen.contains("Resets at"), "{screen}");
     let prompt = h.tui.textarea.borrow().clone().expect("the prompt is focused");
     assert_eq!(prompt.text(), "Write the tests");

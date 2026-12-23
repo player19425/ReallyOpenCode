@@ -1,4 +1,4 @@
-use crate::args::{Command, LogLevel, McpCommand, ServerFlags, SessionCommand, Shell};
+use crate::args::{Command, LogLevel, McpCommand, ServerCommand, ServerFlags, SessionCommand, Shell, SyncCommand};
 use crate::parse::{self, Invocation, Outcome};
 
 fn outcome(line: &[&str]) -> Outcome {
@@ -152,6 +152,15 @@ fn a_bare_server_host_gets_a_scheme() {
     }
 }
 
+/// A saved server profile name stays as typed, while a bare host still gets its scheme.
+#[test]
+fn a_server_profile_name_is_not_mistaken_for_a_host() {
+    assert_eq!(crate::parse::server_host_with("prod", |name| name == "prod"), Ok("prod".into()));
+    assert_eq!(crate::parse::server_host_with("prod", |_| false), Ok("https://prod".into()));
+    assert_eq!(crate::parse::server_host_with("localhost", |_| false), Ok("http://localhost".into()));
+    assert_eq!(crate::parse::server_host_with("https://example.com", |_| true), Ok("https://example.com".into()));
+}
+
 /// machine.test.ts "accept the global --server flag in any position".
 #[test]
 fn machine_commands_take_server_anywhere() {
@@ -297,6 +306,86 @@ fn aliases_and_values_match() {
         command!(&["plugin", "check", "./my-plugin"], Command::Plugin(args) => args.command),
         Some(crate::args::PluginCommand::Check { target: Some(ref t) }) if t == "./my-plugin"
     ));
+}
+
+#[test]
+fn server_commands_parse() {
+    let add = command!(
+        &[
+            "server", "add", "prod", "--url", "http://127.0.0.1:4096", "--ssh", "u@h:22", "--ssh-key", "k",
+            "--remote-port", "4097", "--directory", "/srv", "--password-stdin", "--insecure-http"
+        ],
+        Command::Server(args) => match args.command {
+            Some(ServerCommand::Add(add)) => add,
+            other => panic!("{other:?}"),
+        }
+    );
+    assert_eq!(add.name, "prod");
+    assert_eq!(add.url.as_deref(), Some("http://127.0.0.1:4096"));
+    assert_eq!(add.ssh.as_deref(), Some("u@h:22"));
+    assert_eq!(add.ssh_key.as_deref(), Some("k"));
+    assert_eq!(add.remote_port, Some(4097));
+    assert_eq!(add.directory.as_deref(), Some("/srv"));
+    assert!(add.password_stdin && add.insecure_http);
+
+    let pair = command!(
+        &["server", "pair", "https://x.test/auth/connect/code", "--name", "p", "--insecure-http"],
+        Command::Server(args) => match args.command {
+            Some(ServerCommand::Pair(pair)) => pair,
+            other => panic!("{other:?}"),
+        }
+    );
+    assert_eq!(pair.link_or_code, "https://x.test/auth/connect/code");
+    assert_eq!(pair.name.as_deref(), Some("p"));
+    assert!(pair.insecure_http);
+
+    let alias = command!(
+        &["connect", "CODE7", "--url", "http://127.0.0.1:4096"],
+        Command::Server(args) => match args.command {
+            Some(ServerCommand::Pair(pair)) => pair,
+            other => panic!("{other:?}"),
+        }
+    );
+    assert_eq!(alias.link_or_code, "CODE7");
+    assert_eq!(alias.url.as_deref(), Some("http://127.0.0.1:4096"));
+
+    let use_local = command!(&["server", "use", "local"], Command::Server(args) => match args.command {
+        Some(ServerCommand::Use(use_)) => use_.target,
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(use_local, "local");
+    assert!(matches!(command!(&["server", "list"], Command::Server(args) => args.command), Some(ServerCommand::List)));
+    assert!(matches!(
+        command!(&["server", "status"], Command::Server(args) => args.command),
+        Some(ServerCommand::Status(args)) if args.name.is_none()
+    ));
+    assert!(matches!(
+        command!(&["server", "remove", "prod"], Command::Server(args) => args.command),
+        Some(ServerCommand::Remove(args)) if args.name == "prod"
+    ));
+    assert!(matches!(
+        command!(&["server", "disconnect", "prod"], Command::Server(args) => args.command),
+        Some(ServerCommand::Disconnect(args)) if args.name == "prod"
+    ));
+}
+
+#[test]
+fn sync_config_parses_its_flags() {
+    let config = command!(
+        &["sync", "config", "--server", "prod", "--push", "--dry-run", "--force", "--skills"],
+        Command::Sync(args) => match args.command {
+            Some(SyncCommand::Config(config)) => config,
+            other => panic!("{other:?}"),
+        }
+    );
+    assert_eq!(config.server.as_deref(), Some("prod"));
+    assert!(config.push && !config.pull && config.dry_run && config.force && config.skills);
+    let pull = command!(&["sync", "config", "--pull"], Command::Sync(args) => match args.command {
+        Some(SyncCommand::Config(config)) => config,
+        other => panic!("{other:?}"),
+    });
+    assert!(pull.pull && !pull.push && pull.server.is_none());
+    assert!(error(&["sync", "config", "--bogus"]).contains("--bogus"));
 }
 
 #[test]

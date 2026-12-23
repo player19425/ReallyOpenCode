@@ -215,7 +215,7 @@ fn build(
         })
     }));
     let connect = Rc::new(bind!(local, |local| connect(&local)));
-    let provider_title = if connected { "connect integration" } else { "view all integrations" };
+    let provider_title = "manage providers";
     let favorite_title = bind!(local, |local, option: Option<&SelectOption<Model>>| {
         let favorite = option.is_some_and(|option| local.is_favorite(&option.value));
         String::from(if favorite { "unfavorite" } else { "favorite" })
@@ -745,7 +745,7 @@ fn choose_variant(local: &Rc<Local>, model: &Model, variant: &str) {
 }
 
 pub fn connect(local: &Rc<Local>) {
-    crate::dialogs::integration::show(local, Some(crate::dialogs::integration::show_models()));
+    crate::dialogs::provider::show(local);
 }
 
 pub fn install(tui: &Rc<Tui>) {
