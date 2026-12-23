@@ -73,12 +73,16 @@ OPENCODE_NATIVE_EPHEMERAL=1 ./opencode --standalone
 ## Main features
 
 - Native TUI: streaming transcript, tool calls, diffs, file picker, images/video, clipboard, embedded terminals, subagents and permissions.
+- **Side View (`F6` / `/side`)**: several chats in one screen — left/right columns for 2–3 panes, a 2×2 grid for 4, 3 columns for 5–6. Each pane can use a different server (main connection, local service, or any saved SSH/URL profile) and has its own prompt, transcript and event stream. `alt+←/→` focus, `alt+↑` chat picker, `alt+↓` server picker, `alt+n` new chat, `alt+t` temporary chat, `alt+w` close pane, `alt+shift+←/→` reorder panes.
+- **Temporary chats (`/temp` or `alt+t` in Side View)**: a scratch chat that is deleted automatically when its pane closes or when the TUI exits; it is not restored on restart.
 - Agents: `build`, `plan`, subagents via `subagent`/`task`, background jobs and persistent execution recovery.
-- Built-in tools: `read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`, `bash`, `webfetch`, `websearch`, `todowrite`, `subagent`, `task`, `context`.
+- Built-in tools: `read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`, `bash`, `webfetch`, `websearch`, `todowrite`, `subagent`, `task`, `context`, `generate_image`.
+- **Image generation with third-party APIs**: `generate_image` works like OpenCode's tool and supports OpenAI-compatible `/images/generations` hosts (plus built-in OpenAI image models). Configure a provider with `api: "openai-compatible"`, `options.baseURL`, `options.apiKey` and a model with `type: "image"`; the agent then calls `generate_image` and images are saved to the project (or `path`). The stateless HTTP endpoint is `POST /api/experimental/generate/image`.
 - Multi-server: `opencode server add|list|use|remove|status|pair|disconnect`, SSH tunnels and `/servers` in the TUI.
 - Config sync: `opencode sync config --server <profile> --push|--pull [--dry-run] [--force]`.
 - Native pairing: `POST /api/pair`, `GET /auth/connect/{code}`, HMAC-SHA256 session tokens compatible with TypeScript OpenCode.
 - Providers and MCP: `/providers`, `/connect`, external stdio/HTTP MCP servers, config reload without restart.
+- Account-only `/usage` command removed. `/stats` works on `opencode-server` directly and has an async client-side fallback when an older TypeScript server returns 500.
 - `/loop` syntax:
 
 ```text
@@ -94,6 +98,31 @@ OPENCODE_NATIVE_EPHEMERAL=1 ./opencode --standalone
 ```sh
 opencode worker --server <profile> --root C:\local\project --remote-root /srv/project
 ```
+
+### Image generation example
+
+```jsonc
+{
+  "provider": {
+    "my-images": {
+      "name": "Third-party images",
+      "api": "openai-compatible",
+      "options": {
+        "baseURL": "https://api.example.com/v1",
+        "apiKey": "{env:MY_IMAGE_API_KEY}"
+      },
+      "models": {
+        "image-model": { "name": "Image Model", "type": "image" }
+      }
+    }
+  },
+  "experimental": {
+    "image_generate": { "model": "my-images/image-model" }
+  }
+}
+```
+
+The agent calls `generate_image` with `prompt` and optionally `images` (local paths or URLs for edits/references), `aspect`, `resolution`, `model` and `path`. `generate_image` asks for permission by default (configure `"permission": { "generate_image": "allow" }` to auto-approve).
 
 ## Data and paths
 

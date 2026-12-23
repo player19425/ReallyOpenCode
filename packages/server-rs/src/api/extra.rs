@@ -18,6 +18,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -48,6 +49,145 @@ fn parse_bool_query(raw: &str) -> Option<bool> {
         "false" | "0" => Some(false),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Image generation
+
+/// POST `/api/experimental/generate/image` — stateless image generation with the configured image model.
+pub async fn generate_image(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    use base64::Engine as _;
+
+    let value = parse_body_value(&body)?;
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("prompt must not be empty"))?
+        .to_string();
+    let (provider_id, model_id) = match value.get("model") {
+        Some(Value::String(reference)) => {
+            let (provider, model, _) = crate::tools::image::parse_model_input(reference)
+                .map_err(|error| ApiError::bad_request(error.message))?;
+            (provider, model)
+        }
+        Some(Value::Object(model)) => {
+            let provider = model
+                .get("providerID")
+                .or_else(|| model.get("providerId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::bad_request("model.providerID is required"))?;
+            let id = model
+                .get("id")
+                .or_else(|| model.get("modelID"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ApiError::bad_request("model.id is required"))?;
+            (provider.to_string(), id.to_string())
+        }
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "model must be {providerID, id} or providerID/modelID",
+            ));
+        }
+        None => state
+            .providers()
+            .default_image_model(None)
+            .ok_or_else(|| ApiError::bad_request("No image model is configured"))?,
+    };
+    let model = state
+        .providers()
+        .resolve_image_model(&provider_id, &model_id)
+        .map_err(|error| {
+            ApiError::not_found("ModelNotFoundError", error).with("providerID", provider_id.clone()).with("modelID", model_id.clone())
+        })?;
+    let mut images = Vec::new();
+    if let Some(items) = value.get("images").and_then(Value::as_array) {
+        for item in items {
+            if let Some(url) = item.get("url").and_then(Value::as_str) {
+                images.push(opencode_ai::MediaAsset::from_url(url));
+                continue;
+            }
+            let data = item
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("images[].data is required"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data.trim())
+                .map_err(|error| ApiError::bad_request(format!("Invalid images[].data: {error}")))?;
+            let mime = item
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png")
+                .to_string();
+            images.push(opencode_ai::MediaAsset::from_bytes(bytes, mime));
+        }
+    }
+    let n = value.get("n").and_then(Value::as_u64).map(|value| value as u32);
+    let aspect = value
+        .get("aspect")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let resolution = value
+        .get("resolution")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let response = crate::tools::image::generate_request(
+        state.providers(),
+        model,
+        prompt,
+        images,
+        n,
+        aspect,
+        resolution,
+    )
+    .await
+    .map_err(|error| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "ProviderRequestError",
+            error,
+        )
+    })?;
+    let client = state.providers().client();
+    let mut outputs = Vec::with_capacity(response.images.len());
+    for asset in response.images {
+        let bytes = asset.bytes(client).await.map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "ProviderRequestError",
+                format!("Unable to read generated image: {error}"),
+            )
+        })?;
+        let mime = crate::tools::image::detect_image_mime(&bytes)
+            .unwrap_or_else(|| asset.media_type.clone());
+        outputs.push(json!({
+            "type": "image",
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "mime": mime,
+        }));
+    }
+    let mut result = json!({ "images": outputs });
+    if let Some(usage) = response.usage {
+        let mut tokens = Map::new();
+        if let Some(input) = usage.input_tokens {
+            tokens.insert("input".into(), json!(input));
+        }
+        if let Some(output) = usage.output_tokens {
+            tokens.insert("output".into(), json!(output));
+        }
+        if !tokens.is_empty() {
+            result["tokens"] = Value::Object(tokens);
+        }
+    }
+    if let Some(warnings) = response.warnings {
+        result["warnings"] = json!(warnings);
+    }
+    Ok(json_response(json!({ "data": result })))
 }
 
 // ---------------------------------------------------------------------------------------------------------------

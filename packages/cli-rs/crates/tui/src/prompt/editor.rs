@@ -410,6 +410,9 @@ impl Prompt {
     }
 
     pub fn focus(&self, tui: &Tui) {
+        if tui.side_view.active() {
+            return;
+        }
         tui.app.focus(&self.inner.textarea);
     }
 

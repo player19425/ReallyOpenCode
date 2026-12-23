@@ -64,6 +64,8 @@ pub struct Tui {
     pub local: Rc<crate::local::Local>,
     /// User-owned `/loop` records per session.
     pub loops: crate::features::loops::Loops,
+    /// Multi-chat Side View panes.
+    pub side_view: crate::features::side_view::SideView,
     pub startup: Startup,
     pub plugins: crate::plugins::host::Plugins,
     pub(crate) reads: crate::plugins::host::Reads,
@@ -474,6 +476,7 @@ impl Tui {
         self.app.set_theme(app_theme(&theme));
         self.dialogs.set_theme(theme.clone());
         self.toasts.set_theme(theme);
+        self.side_view.restyle(self);
         crate::features::startup::restyle_loading(self);
         // Remounting the diff viewer resets focus; defer it until the pending key sequence ends.
         if matches!(&*self.route(), Route::Plugin { .. }) && self.keymap.keymap().has_pending_sequence() {
@@ -665,6 +668,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         textarea,
         prompt: crate::prompt::editor::Shared::new(app, deps.roots.as_ref().map(|roots| roots.paths.state.clone())),
         loops,
+        side_view: crate::features::side_view::SideView::new(app),
         settings,
         startup: Startup::new(args),
         plugins,
@@ -720,6 +724,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     crate::terminal::install(&tui);
     crate::client_mcp::install(&tui);
     crate::frame::install(&tui, &shell);
+    crate::features::side_view::SideView::install(&tui.side_view, &tui);
     crate::features::clear::install(&tui);
     crate::features::quick_switch::install(&tui);
     crate::features::overlays::install(&tui);
@@ -820,6 +825,8 @@ pub fn run_on(app: App, launch: Launch, started: impl FnOnce(&Rc<Tui>) -> opentu
     if let Some(text) = crate::features::epilogue::text(&tui).filter(|_| result.is_ok()) {
         crate::features::epilogue::print(&text);
     }
+    // Delete temporary Side View chats while the runtime and clients are still alive.
+    tui.side_view.shutdown(&tui);
     // Dispose active plugins while their TUI still exists.
     tui.plugins.deactivate_all();
     // Their storage writes reach the disk before the process can exit; UI effects and replies are not waited for.
@@ -834,6 +841,10 @@ fn route_keys(tui: &Rc<Tui>) {
     let weak = tui.weak();
     tui.app.on_key_capture(move |cx, key| {
         let Some(tui) = weak.upgrade() else { return };
+        // Side View owns keys while it is open; its capture handler runs after this one.
+        if tui.side_view.active() && !tui.dialogs.is_open() && !tui.media.viewer_open() {
+            return;
+        }
         tui.router.prune();
         tui.keymap.keymap().set_focus(focus_path(cx.app()));
         let result = tui.keymap.handle_key(key);
@@ -1000,7 +1011,6 @@ fn app_commands() -> Vec<String> {
             "model.cycle_favorite",
             "model.cycle_favorite_reverse",
             "agent.list",
-            "usage.show",
             "mcp.list",
             "agent.cycle",
             "variant.cycle",

@@ -138,6 +138,10 @@ impl AppState {
             sessions.clone(),
             jobs.clone(),
         )));
+        tools.register(Arc::new(crate::tools::image::GenerateImageTool::new(
+            sessions.clone(),
+            providers.clone(),
+        )));
         let recovered = sessions.recover_on_startup();
         if recovered > 0 {
             tracing::info!(

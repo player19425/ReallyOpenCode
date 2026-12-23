@@ -1922,8 +1922,14 @@ fn system_prompt(svc: &SessionService, agent: &str, directory: &Path) -> String 
 }
 
 fn tool_definitions(svc: &SessionService, agent: &str) -> Vec<opencode_ai::ToolDefinition> {
+    let has_images = svc.providers.has_image_models();
     if agent != "plan" {
-        return svc.tools.definitions(None);
+        return svc
+            .tools
+            .definitions(None)
+            .into_iter()
+            .filter(|tool| tool.name != "generate_image" || has_images)
+            .collect();
     }
     const READ_ONLY: [&str; 7] = ["read", "grep", "glob", "list", "webfetch", "websearch", "context"];
     let allowed: Vec<String> = svc

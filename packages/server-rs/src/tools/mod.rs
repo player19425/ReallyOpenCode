@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 pub mod context;
 pub mod fs;
+pub mod image;
 pub mod patch;
 pub mod search;
 pub mod shell;

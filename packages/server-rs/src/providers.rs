@@ -357,6 +357,129 @@ impl Providers {
             })
     }
 
+    /// Resolve an image-generation model (`providerID/modelID`) to an executable `opencode_ai::Model`.
+    /// Works with OpenAI-compatible image APIs, including third-party endpoints configured through
+    /// `provider.<id>.options.baseURL` and `models.<id>.type: "image"`.
+    pub fn resolve_image_model(&self, provider_id: &str, model_id: &str) -> Result<Model, String> {
+        if provider_id.trim().is_empty() {
+            return Err("Provider ID must not be empty".to_string());
+        }
+        if model_id.trim().is_empty() {
+            return Err(format!(
+                "Model ID must not be empty for provider `{provider_id}`"
+            ));
+        }
+        let cfg = self.inner.config.provider_config(provider_id);
+        let api_override = config_api_name(cfg.as_ref())
+            .as_deref()
+            .and_then(normalize_api_name)
+            .map(str::to_string);
+        let provider = self.build_provider(provider_id, cfg.as_ref(), api_override.as_deref())?;
+        let model_cfg = model_config_in(cfg.as_ref(), model_id);
+        let mut definition = model_definition(
+            provider_id,
+            model_id,
+            model_cfg.as_ref(),
+            api_override.as_deref(),
+        );
+        definition.api = Some(image_api_for(provider_id, cfg.as_ref(), model_cfg.as_ref()).to_string());
+        provider
+            .try_image_with(model_id, definition)
+            .map_err(|error| {
+                format!(
+                    "Failed to resolve image model `{model_id}` for provider `{provider_id}`: {error}"
+                )
+            })
+    }
+
+    /// Resolve the configured default image model, or the first configured image model. Prefers
+    /// `preferred_provider` (usually the session's chat provider) when more than one is configured.
+    pub fn default_image_model(
+        &self,
+        preferred_provider: Option<&str>,
+    ) -> Option<(String, String)> {
+        let configured = self.image_generate_config();
+        if configured
+            .as_ref()
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return None;
+        }
+        let explicit = configured.as_ref().and_then(|value| match value {
+            Value::String(model) => Some(model.as_str()),
+            Value::Object(_) => value.get("model").and_then(Value::as_str),
+            _ => None,
+        });
+        if let Some(reference) = explicit {
+            if let Some((provider_id, model_id)) = parse_model_reference(reference)
+                && self.resolve_image_model(&provider_id, &model_id).is_ok()
+            {
+                return Some((provider_id, model_id));
+            }
+        }
+        let configured_providers = self.inner.config.providers();
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for (provider_id, cfg) in &configured_providers {
+            let Some(models) = cfg.get("models").and_then(Value::as_object) else {
+                continue;
+            };
+            for (model_id, model_cfg) in models {
+                if model_is_image_candidate(model_id, model_cfg) && !model_config_disabled(model_cfg) {
+                    candidates.push((provider_id.clone(), model_id.clone()));
+                }
+            }
+        }
+        if let Some(preferred) = preferred_provider {
+            candidates.sort_by_key(|(provider, _)| provider != preferred);
+        }
+        for (provider_id, model_id) in candidates {
+            if self.resolve_image_model(&provider_id, &model_id).is_ok() {
+                return Some((provider_id, model_id));
+            }
+        }
+        // Built-in OpenAI image IDs work without an explicit `models` entry when the provider has a key.
+        if self.provider_is_available("openai", configured_providers.get("openai")) {
+            for model_id in ["gpt-image-1", "gpt-image-1-mini", "dall-e-3"] {
+                if self.resolve_image_model("openai", model_id).is_ok() {
+                    return Some(("openai".to_string(), model_id.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn has_image_models(&self) -> bool {
+        let configured = self.image_generate_config();
+        if configured
+            .as_ref()
+            .and_then(|value| value.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            return false;
+        }
+        let providers = self.inner.config.providers();
+        let configured_image = providers.values().any(|cfg| {
+            cfg.get("models").and_then(Value::as_object).is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|(model_id, model_cfg)| {
+                        model_is_image_candidate(model_id, model_cfg) && !model_config_disabled(model_cfg)
+                    })
+            })
+        });
+        configured_image || self.provider_is_available("openai", providers.get("openai"))
+    }
+
+    pub fn image_generate_config(&self) -> Option<Value> {
+        self.inner
+            .config
+            .get("experimental")
+            .and_then(|value| value.get("image_generate").cloned())
+    }
+
     /// Default model `(providerID, modelID)`: configured `model`, then an enabled free OpenCode
     /// model, then the first enabled model in the catalog.
     pub fn default_model(&self) -> Option<(String, String)> {
@@ -852,6 +975,72 @@ fn protocol_env_auth(protocol: &str, env_vars: &[String]) -> AuthSource {
         }
         _ => AuthSource::bearer_env(env_vars.iter().cloned()),
     }
+}
+
+/// Image protocol to use for a provider/model pair. Third-party OpenAI-compatible endpoints use
+/// `openai-images` (`/images/generations`), matching OpenCode's `providers/openai-compatible/images.ts`.
+fn image_api_for(provider_id: &str, cfg: Option<&Value>, model_cfg: Option<&Value>) -> &'static str {
+    let configured = model_cfg
+        .and_then(|cfg| config_api_name(Some(cfg)))
+        .or_else(|| config_api_name(cfg));
+    if let Some(raw) = configured {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "google-images" | "google-image" | "imagen" => return "google-images",
+            "xai-images" | "xai-image" => return "xai-images",
+            "meta-images" => return "meta-images",
+            "minimax-images" => return "minimax-images",
+            "zai-images" => return "zai-images",
+            "alibaba-images" => return "alibaba-images",
+            "interactions-images" => return "interactions-images",
+            "openai-images" | "openai-image" | "images" | "image" | "openai-compatible"
+            | "chat-completions" => return "openai-images",
+            _ => {}
+        }
+    }
+    match provider_id {
+        "google" => "google-images",
+        _ => "openai-images",
+    }
+}
+
+fn model_is_image_candidate(model_id: &str, cfg: &Value) -> bool {
+    if cfg.get("type").and_then(Value::as_str) == Some("image") {
+        return true;
+    }
+    if cfg
+        .get("capabilities")
+        .and_then(|capabilities| capabilities.get("output"))
+        .and_then(Value::as_array)
+        .is_some_and(|output| {
+            output
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|item| item.starts_with("image"))
+        })
+    {
+        return true;
+    }
+    if cfg
+        .get("api")
+        .and_then(Value::as_str)
+        .is_some_and(|api| api.to_ascii_lowercase().contains("image"))
+    {
+        return true;
+    }
+    let id = model_id.to_ascii_lowercase();
+    id.contains("image")
+        || id.starts_with("dall-e")
+        || id.starts_with("imagen")
+        || id.starts_with("flux")
+        || id.starts_with("stable-diffusion")
+}
+
+fn parse_model_reference(reference: &str) -> Option<(String, String)> {
+    let (provider, model) = reference.trim().split_once('/')?;
+    let provider = provider.trim();
+    let model = model.split('#').next().unwrap_or(model).trim();
+    (!provider.is_empty() && !model.is_empty())
+        .then(|| (provider.to_string(), model.to_string()))
 }
 
 fn normalize_api_name(raw: &str) -> Option<&'static str> {

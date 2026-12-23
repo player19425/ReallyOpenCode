@@ -87,7 +87,6 @@ pub struct Local {
     listeners: Listeners,
     next_listener: Cell<u64>,
     /// Usage warnings already shown by model and severity.
-    pub(crate) warned: RefCell<HashSet<String>>,
     /// Startup agent selection when a session has no agent draft.
     pub(crate) startup_agent: RefCell<Option<String>>,
     /// First model to try when falling back.
@@ -153,7 +152,6 @@ impl Local {
             state: RefCell::new(State::default()),
             listeners: Rc::default(),
             next_listener: Cell::new(0),
-            warned: RefCell::default(),
             startup_agent: RefCell::default(),
             startup_model: RefCell::default(),
             model_index: RefCell::default(),
@@ -463,16 +461,6 @@ impl Local {
             Level::Plenty => None,
             Level::Reached => Some(("Limit reached".to_owned(), true)),
             level => Some((format!("{} left", format_dollars(usage.left)), level == Level::Out)),
-        }
-    }
-
-    /// Load limits when OpenCode Console serves the selected model.
-    pub(crate) fn load_served_usage(&self) {
-        let served = self
-            .current()
-            .is_some_and(|model| crate::dialogs::usage::served_by_console(self.provider(&model.provider_id).as_ref()));
-        if served && self.usage().is_none() {
-            self.load_usage(false);
         }
     }
 

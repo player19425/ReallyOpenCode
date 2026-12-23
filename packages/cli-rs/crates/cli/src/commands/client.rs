@@ -88,6 +88,7 @@ async fn connect_in(
             client_version: crate::help::VERSION.to_owned(),
             // Without it, `ServerConnection.resolve()` with no arguments: start the service quietly when none runs.
             standalone_fallback,
+            local_only: false,
             replace: follow,
             on_start: None,
         },

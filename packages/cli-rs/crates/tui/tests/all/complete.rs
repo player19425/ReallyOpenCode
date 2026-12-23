@@ -223,6 +223,8 @@ fn slash_names_and_aliases_match_the_typescript_sources() {
         "provider.manage /providers [\"provider\"]",
         "server.manage /servers [\"remote\"]",
         "session.loop /loop []",
+        "side.view /side []",
+        "side.temp /temp []",
     ];
     let extra: Vec<_> = actual
         .iter()

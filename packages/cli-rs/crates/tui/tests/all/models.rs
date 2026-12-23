@@ -570,18 +570,6 @@ fn leader_a_switches_the_agent() {
 }
 
 #[test]
-fn usage_opens_from_its_command_and_a_row_opens_its_limits() {
-    let h = mount();
-    h.tui.keymap.dispatch("usage.show", None);
-    h.wait_for("$0.50 left");
-    h.app.press("return");
-    let screen = h.wait_for("Usage › Claude Sonnet");
-    assert!(screen.contains("$9.50 used of $10"), "{screen}");
-    assert!(screen.contains("Only you"), "{screen}");
-    assert_no_writes(&h.fixture);
-}
-
-#[test]
 fn model_json_is_shared_with_the_typescript_client() {
     let Some(oracle) = support::oracle("E.16-model-json.ts") else { return };
     let h = mount();

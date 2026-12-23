@@ -32,6 +32,8 @@ pub struct Options {
     /// Use a standalone server instead of starting the service when none runs (`autostart: false`,
     /// which `run` uses so a one-off run leaves no service behind).
     pub standalone_fallback: bool,
+    /// Ignore the active remote profile and resolve this machine's local service instead.
+    pub local_only: bool,
     /// Restart a service older than the resolved TypeScript binary, in the client's own channel. Otherwise accept any
     /// version.
     pub replace: bool,
@@ -205,7 +207,9 @@ pub async fn resolve(
         }
         return Ok(Connection { endpoint, version, source: Source::Server, warning, profile: None });
     }
-    if let Some(connection) = active_profile_connection(transport.clone(), paths, env, options).await? {
+    if !options.local_only
+        && let Some(connection) = active_profile_connection(transport.clone(), paths, env, options).await?
+    {
         return Ok(connection);
     }
     let channels = Channels::from_vars(|name| match name {
@@ -214,6 +218,11 @@ pub async fn resolve(
     });
     let config = ServiceConfig::new(paths, &channels.channel).read().map_err(Error::config)?;
     if config.disabled == Some(true) {
+        if options.local_only {
+            return Err(Error::new(
+                "The local background service is disabled; enable it or choose a remote server",
+            ));
+        }
         return start_standalone(env).await;
     }
     let own = registration::Files::new(paths, &channels.channel).file;
@@ -492,6 +501,7 @@ mod tests {
             standalone: false,
             client_version: "1.0.0".to_owned(),
             standalone_fallback: false,
+            local_only: false,
             replace: false,
             on_start: None,
         }

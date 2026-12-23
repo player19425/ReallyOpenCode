@@ -1,7 +1,12 @@
 //! Session statistics poster.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
 use opencode_api::client::Client;
-use opencode_api::generated::{ExperimentalSessionStatsInput, ExperimentalSessionStatsInputTools, SessionStatsInfo};
+use opencode_api::generated::{
+    ExperimentalSessionStatsInput, ExperimentalSessionStatsInputTools, ModelRef, SessionStatsInfo,
+    TokenUsageInfo,
+};
 use opencode_plugin::abi::interact::{Event, Handled};
 use opencode_plugin::abi::v2::{Node, Place, Surface};
 use opencode_plugin::abi::{self, Align, Command, Justify, Layout, Read, RequestId, Rgba, Scope, Span, Width, Wrap};
@@ -29,6 +34,26 @@ struct State {
     /// The request whose reply the route waits for.
     request: Cell<Option<RequestId>>,
     stats: RefCell<Option<Result<SessionStatsInfo, String>>>,
+    fallback: RefCell<Option<Fallback>>,
+}
+
+/// Client-side aggregation used when the connected server's `/session/stats` endpoint fails
+/// (older TypeScript servers can return 500). All requests are async through the plugin host.
+struct Fallback {
+    from: f64,
+    to: f64,
+    list_request: Option<RequestId>,
+    queue: VecDeque<(String, bool)>,
+    pending: HashMap<RequestId, (String, bool)>,
+    remaining: usize,
+    prompts: i64,
+    steps: i64,
+    tokens: TokenUsageInfo,
+    cost: f64,
+    sessions: HashMap<String, ()>,
+    subagents: HashMap<String, ()>,
+    activity: BTreeMap<i64, i64>,
+    models: HashMap<String, (ModelRef, i64, TokenUsageInfo, f64)>,
 }
 
 fn setup(setup: &mut abi::Setup) -> Result<(), String> {
@@ -57,6 +82,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         if *mount {
             mounted.mounts.set(mounted.mounts.get() + 1);
             *mounted.stats.borrow_mut() = None;
+            *mounted.fallback.borrow_mut() = None;
             match host.try_fetch(request()) {
                 Ok(id) => mounted.request.set(Some(id)),
                 Err(error) => *mounted.stats.borrow_mut() = Some(data(Err(error))),
@@ -66,6 +92,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         mounted.mounts.set(mounted.mounts.get().saturating_sub(1));
         if mounted.mounts.get() == 0 {
             mounted.request.set(None);
+            *mounted.fallback.borrow_mut() = None;
         }
         Handled::Pass
     });
@@ -83,26 +110,269 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     let back = state.clone();
     let command = Command::new("stats.back").title("back").keybind("escape").scope(Scope::Route(ROUTE.to_owned()));
     setup.command(command, move |host, _| host.navigate(back.previous.borrow().clone()));
-    setup.on_reply(move |_, id, reply| {
+    setup.on_reply(move |host, id, reply| {
         if state.request.get() == Some(id) {
             state.request.set(None);
-            *state.stats.borrow_mut() = Some(data(reply));
+            match data::<SessionStatsInfo>(reply) {
+                Ok(stats) => *state.stats.borrow_mut() = Some(Ok(stats)),
+                Err(_) => start_fallback(host, &state),
+            }
+            return;
         }
+        handle_fallback(host, &state, id, reply);
     });
     Ok(())
 }
 
+fn range() -> (f64, f64) {
+    let now = time::now_ms();
+    let year = Zone::Local.at(now).unwrap_or_default().date.year;
+    let from = Zone::Local.instant(Date { year, month: 1, day: 1 }, 0);
+    (from as f64, now as f64)
+}
+
 /// This year's stats in the local time zone, without tool details.
 fn request() -> abi::Fetch {
-    let year = Zone::Local.at(time::now_ms()).unwrap_or_default().date.year;
-    let from = Zone::Local.instant(Date { year, month: 1, day: 1 }, 0);
+    let (from, _) = range();
     let input = ExperimentalSessionStatsInput {
-        from: Some(from as f64),
+        from: Some(from),
         timezone: Some(time_zone()),
         tools: Some(ExperimentalSessionStatsInputTools::None),
         ..ExperimentalSessionStatsInput::default()
     };
     fetch_of(Client::experimental_session_stats_call(&input).expect("the stats input encodes"))
+}
+
+fn start_fallback(host: &dyn abi::Host, state: &Rc<State>) {
+    let (from, to) = range();
+    let fetch = abi::Fetch::new("GET", "/api/session").query(vec![(
+        "limit".to_owned(),
+        "1000".to_owned(),
+    )]);
+    match host.try_fetch(fetch) {
+        Ok(id) => {
+            *state.fallback.borrow_mut() = Some(Fallback {
+                from,
+                to,
+                list_request: Some(id),
+                queue: VecDeque::new(),
+                pending: HashMap::new(),
+                remaining: 0,
+                prompts: 0,
+                steps: 0,
+                tokens: TokenUsageInfo::default(),
+                cost: 0.0,
+                sessions: HashMap::new(),
+                subagents: HashMap::new(),
+                activity: BTreeMap::new(),
+                models: HashMap::new(),
+            });
+        }
+        Err(error) => *state.stats.borrow_mut() = Some(Err(error)),
+    }
+}
+
+fn handle_fallback(
+    host: &dyn abi::Host,
+    state: &Rc<State>,
+    id: RequestId,
+    reply: Result<Value, String>,
+) {
+    let Some(mut fallback) = state.fallback.borrow_mut().take() else { return };
+    if fallback.list_request == Some(id) {
+        fallback.list_request = None;
+        let Ok(value) = reply else {
+            *state.stats.borrow_mut() = Some(Err("Could not load stats".into()));
+            return;
+        };
+        let sessions = value
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for session in sessions {
+            let Some(session_id) = session.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                continue;
+            };
+            let child = session.get("parentID").and_then(Value::as_str).is_some();
+            fallback.queue.push_back((session_id, child));
+        }
+        fallback.remaining = fallback.queue.len();
+        pump_fallback(host, &mut fallback);
+        if fallback.remaining == 0 {
+            finish_fallback(state, fallback);
+        } else {
+            *state.fallback.borrow_mut() = Some(fallback);
+        }
+        return;
+    }
+    let Some((session_id, child)) = fallback.pending.remove(&id) else {
+        *state.fallback.borrow_mut() = Some(fallback);
+        return;
+    };
+    if let Ok(value) = reply {
+        if let Some(messages) = value.get("data").and_then(Value::as_array) {
+            aggregate_messages(&mut fallback, &session_id, child, messages);
+        }
+    }
+    fallback.remaining = fallback.remaining.saturating_sub(1);
+    pump_fallback(host, &mut fallback);
+    if fallback.remaining == 0 {
+        finish_fallback(state, fallback);
+    } else {
+        *state.fallback.borrow_mut() = Some(fallback);
+    }
+}
+
+fn pump_fallback(host: &dyn abi::Host, fallback: &mut Fallback) {
+    const CONCURRENCY: usize = 6;
+    while fallback.pending.len() < CONCURRENCY {
+        let Some((session_id, child)) = fallback.queue.pop_front() else {
+            break;
+        };
+        let fetch = abi::Fetch::new("GET", format!("/api/session/{session_id}/message")).query(vec![
+            ("limit".to_owned(), "1000".to_owned()),
+            ("order".to_owned(), "asc".to_owned()),
+        ]);
+        match host.try_fetch(fetch) {
+            Ok(id) => {
+                fallback.pending.insert(id, (session_id, child));
+            }
+            Err(_) => {
+                fallback.remaining = fallback.remaining.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn aggregate_messages(
+    fallback: &mut Fallback,
+    session_id: &str,
+    child: bool,
+    messages: &[Value],
+) {
+    for message in messages {
+        let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(created) = message.pointer("/time/created").and_then(Value::as_f64) else {
+            continue;
+        };
+        if created < fallback.from || created >= fallback.to {
+            continue;
+        }
+        match kind {
+            "user" => {
+                if !child {
+                    fallback.prompts += 1;
+                }
+            }
+            "assistant" => {
+                fallback.steps += 1;
+                if child {
+                    fallback.subagents.insert(session_id.to_owned(), ());
+                } else {
+                    fallback.sessions.insert(session_id.to_owned(), ());
+                }
+                let day = time::UTC
+                    .at(created as i64)
+                    .map(|date| date.date.days())
+                    .unwrap_or(0);
+                *fallback.activity.entry(day).or_insert(0) += 1;
+                let tokens = message
+                    .get("tokens")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<TokenUsageInfo>(value).ok())
+                    .unwrap_or_default();
+                let cost = message.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+                add_tokens(&mut fallback.tokens, &tokens);
+                fallback.cost += cost;
+                if let Some(model) = message
+                    .get("model")
+                    .cloned()
+                    .and_then(|value| serde_json::from_value::<ModelRef>(value).ok())
+                {
+                    let key = format!(
+                        "{}/{}{}",
+                        model.provider_id.0,
+                        model.id,
+                        model
+                            .variant
+                            .as_deref()
+                            .map(|variant| format!("#{variant}"))
+                            .unwrap_or_default()
+                    );
+                    let entry = fallback.models.entry(key).or_insert_with(|| {
+                        (model.clone(), 0, TokenUsageInfo::default(), 0.0)
+                    });
+                    entry.1 += 1;
+                    add_tokens(&mut entry.2, &tokens);
+                    entry.3 += cost;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_tokens(total: &mut TokenUsageInfo, add: &TokenUsageInfo) {
+    total.input += add.input;
+    total.output += add.output;
+    total.reasoning += add.reasoning;
+    total.cache.read += add.cache.read;
+    total.cache.write += add.cache.write;
+}
+
+fn finish_fallback(state: &Rc<State>, fallback: Fallback) {
+    let active_days = fallback.activity.len() as i64;
+    let streak = longest_streak(fallback.activity.keys().copied());
+    let activity: Vec<Value> = fallback
+        .activity
+        .iter()
+        .map(|(day, steps)| json!({ "date": Date::from_days(*day).to_string(), "steps": steps }))
+        .collect();
+    let models: Vec<Value> = fallback
+        .models
+        .values()
+        .map(|(model, steps, tokens, cost)| {
+            json!({
+                "model": model,
+                "steps": steps,
+                "tokens": tokens,
+                "cost": cost,
+            })
+        })
+        .collect();
+    let value = json!({
+        "range": { "from": fallback.from, "to": fallback.to },
+        "sessions": fallback.sessions.len() as i64,
+        "subagents": fallback.subagents.len() as i64,
+        "prompts": fallback.prompts,
+        "steps": fallback.steps,
+        "tokens": fallback.tokens,
+        "cost": fallback.cost,
+        "tools": { "mode": "none" },
+        "activeDays": active_days,
+        "streak": streak,
+        "activity": activity,
+        "models": models,
+    });
+    let result = serde_json::from_value::<SessionStatsInfo>(value).map_err(|error| error.to_string());
+    *state.stats.borrow_mut() = Some(result);
+}
+
+fn longest_streak(days: impl IntoIterator<Item = i64>) -> i64 {
+    let mut best = 0;
+    let mut current = 0;
+    let mut previous = None;
+    for day in days {
+        current = if previous.is_some_and(|previous| day == previous + 1) {
+            current + 1
+        } else {
+            1
+        };
+        best = best.max(current);
+        previous = Some(day);
+    }
+    best
 }
 
 const DIGITS: [(char, [&str; 5]); 15] = [

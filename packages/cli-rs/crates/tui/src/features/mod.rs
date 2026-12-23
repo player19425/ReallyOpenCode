@@ -20,6 +20,7 @@ pub mod release;
 pub mod route_missing;
 pub mod selection;
 pub mod session_links;
+pub mod side_view;
 pub mod startup;
 pub mod system_commands;
 pub mod title;

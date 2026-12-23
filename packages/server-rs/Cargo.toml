@@ -44,7 +44,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 
-opencode-ai = { path = "../ai-rs/crates/opencode-ai" }
+opencode-ai = { path = "../ai-rs/crates/opencode-ai", features = ["image"] }
 opencode-api-types = { path = "../cli-rs/crates/api-types" }
 
 [dev-dependencies]

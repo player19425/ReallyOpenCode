@@ -34,6 +34,8 @@ pub struct Args {
     /// An explicit `--server` other than the registered service: tabs and terminal selections are stored apart
     /// (`server.storageKey`).
     pub storage_key: Option<String>,
+    /// The remote profile this session is connected to, when it is one of the saved profiles.
+    pub server_profile: Option<String>,
     /// `skipInitialLoading` (`OPENCODE_FAST_BOOT`): no loading indicator shows while `--continue` or `--fork` resolves.
     pub skip_initial_loading: bool,
 }
@@ -58,6 +60,7 @@ impl Default for Args {
             no_plugins: false,
             flags: None,
             storage_key: None,
+            server_profile: None,
             skip_initial_loading: false,
         }
     }

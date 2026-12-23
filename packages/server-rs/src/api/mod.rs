@@ -194,6 +194,7 @@ pub fn router(state: AppState) -> Router {
             post(extra::session_import),
         )
         .route("/api/experimental/session/stats", get(extra::session_stats))
+        .route("/api/experimental/generate/image", post(extra::generate_image))
         .route(
             "/api/experimental/skill/{skillID}/file/{*path}",
             get(handlers::skill_file),

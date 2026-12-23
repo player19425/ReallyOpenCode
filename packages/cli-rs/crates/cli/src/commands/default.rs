@@ -61,6 +61,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
             standalone,
             client_version: crate::help::VERSION.to_owned(),
             standalone_fallback: false,
+            local_only: false,
             replace: true,
             on_start: Some(|reason| match reason {
                 connect::Reason::Missing => {
@@ -126,6 +127,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         flags: std::env::var("OPENCODE_FLAGS").ok(),
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
         storage_key,
+        server_profile: connection.profile.as_ref().map(|profile| profile.name.clone()),
         ..Args::default()
     };
     let plugins = External { config_dir: paths.config.clone(), cwd: directory.clone() };

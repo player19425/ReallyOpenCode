@@ -765,7 +765,6 @@ pub fn install(tui: &Rc<Tui>) {
         command("model.cycle_favorite", |local| local.cycle_favorite(1)).title("Favorite cycle"),
         command("model.cycle_favorite_reverse", |local| local.cycle_favorite(-1)).title("Favorite cycle reverse"),
         command("agent.list", crate::dialogs::agent::show).title("Switch agent").palette().slash(slash("agents", &[])),
-        command("usage.show", crate::dialogs::usage::show).title("View usage").palette().slash(slash("usage", &[])),
         command("agent.cycle", |local| local.move_agent(1)).title("Agent cycle"),
         command("variant.cycle", |local| local.cycle_variant()).title("Variant cycle").palette(),
         command("variant.list", |local| {
@@ -791,11 +790,6 @@ pub fn install(tui: &Rc<Tui>) {
             Err(error) => log::error!("model keymap layer: {error}"),
         }
     }
-    let listener = local.subscribe(bind!(local, |local| {
-        local.load_served_usage();
-        usage_alerts(&local);
-    }));
-    local.layers.borrow_mut().push(listener);
     local.load();
 }
 
@@ -830,37 +824,6 @@ pub fn startup(local: &Rc<Local>, agent: Option<String>, model: Option<Model>) {
     };
     *listener.borrow_mut() = Some(local.subscribe(apply.clone()));
     apply();
-}
-
-/// Warn once per model as it approaches and reaches a limit.
-pub fn usage_alerts(local: &Local) {
-    use crate::dialogs::usage::{Level, format_dollars, format_reset, level};
-    if local.route().is_none() {
-        return;
-    }
-    let Some((model, usage)) = local.current_usage() else { return };
-    let level = level(&usage, &model);
-    if level == Level::Plenty {
-        return;
-    }
-    let reached = level == Level::Reached;
-    let key = format!("{}/{}:{}", model.provider_id.0, model.id, if reached { "reached" } else { "low" });
-    if !local.warned.borrow_mut().insert(key) {
-        return;
-    }
-    let toast = if reached {
-        ToastOptions::new(Variant::Error, format!("Resets {}", format_reset(usage.resets_at)))
-            .title(format!("{} limit reached", model.name))
-            .action("Switch model", bind!(local.this, |local| show(&local, None)))
-    } else {
-        ToastOptions::new(
-            Variant::Warning,
-            format!("{} left · resets {}", format_dollars(usage.left), format_reset(usage.resets_at)),
-        )
-        .title(format!("Running low on {}", model.name))
-        .action("View usage", bind!(local.this, |local| crate::dialogs::usage::show(&local)))
-    };
-    local.toasts.show(toast);
 }
 
 /// The agent and model the prompt shows and submits: what the user chose here (`useLocal`), once this
