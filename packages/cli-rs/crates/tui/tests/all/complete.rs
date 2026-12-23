@@ -217,8 +217,13 @@ fn slash_names_and_aliases_match_the_typescript_sources() {
         .filter(|entry| !actual.contains(entry))
         .filter(|entry| !SLASH_ELSEWHERE.iter().any(|name| entry.contains(&format!(" /{name} "))))
         .collect();
-    // Rust's own (X03-automations-dialog and the provider hub).
-    let own = ["automations.list /automations []", "provider.manage /providers [\"provider\"]"];
+    // Rust's own (X03-automations-dialog, the provider hub, the remote server hub, and the native `/loop`).
+    let own = [
+        "automations.list /automations []",
+        "provider.manage /providers [\"provider\"]",
+        "server.manage /servers [\"remote\"]",
+        "session.loop /loop []",
+    ];
     let extra: Vec<_> = actual
         .iter()
         .filter(|entry| !expected.contains(entry) && !own.iter().any(|own| entry.as_str() == *own))

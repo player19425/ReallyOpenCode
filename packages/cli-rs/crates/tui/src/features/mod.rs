@@ -12,6 +12,7 @@ pub mod highlights;
 pub mod home_forms;
 pub mod links;
 pub mod location;
+pub mod loops;
 pub mod overlays;
 pub mod program_resume;
 pub mod quick_switch;

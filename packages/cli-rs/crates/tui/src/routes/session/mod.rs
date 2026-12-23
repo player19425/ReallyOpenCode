@@ -6,6 +6,7 @@ pub mod find_view;
 pub mod form;
 pub mod grouping;
 pub mod history;
+pub mod loop_dock;
 pub mod messages;
 pub mod navigation;
 pub mod permission;
@@ -33,6 +34,7 @@ pub struct Session {
     find: find_view::Find,
     _actions: actions::Actions,
     queued: queued::Queued,
+    loops: loop_dock::LoopDock,
     slot: RefCell<opencode_plugin::SlotMount>,
     composer_top: View,
     /// `↓`, the footer's counts and `<leader>down` open the session popup.
@@ -89,6 +91,7 @@ impl Session {
         scroll.follow_submits(&prompt);
         scroll.follow_chrome(&chrome);
         let queued = queued::Queued::new(tui, &id, prompt.weak());
+        let loops = loop_dock::LoopDock::new(tui, &id);
         let rest = View::new(app)
             .column()
             .shrink(0.0)
@@ -110,6 +113,7 @@ impl Session {
             .child(chrome.header())
             .child(transcript.root())
             .child(queued.root())
+            .child(loops.root())
             .child(&composer_top)
             .child(&rest)
             .child(chrome.strip());
@@ -148,6 +152,7 @@ impl Session {
             find,
             _actions: actions,
             queued,
+            loops,
             slot: RefCell::new(slot),
             composer_top,
             _launcher: launcher,
@@ -239,6 +244,7 @@ impl RouteView for Session {
             }
         }
         self.queued.sync(tui, changes, dock);
+        self.loops.sync(tui, changes, dock || child);
         crate::plugins::host::changed(tui, changes, |changed| self.slot.borrow().sync(tui, changed));
         self.prompt.sync(tui, changes);
         self.sidebar.sync(tui, changes);
@@ -249,6 +255,7 @@ impl RouteView for Session {
         self.scroll.restyle(tui);
         self.find.restyle(tui);
         self.queued.restyle(tui);
+        self.loops.restyle(tui);
         // Plugin claims take the theme when they render, so the slot renders them again where they are.
         self.composer_top.clear();
         *self.slot.borrow_mut() = composer_slot(tui, &self.composer_top, &self.id);

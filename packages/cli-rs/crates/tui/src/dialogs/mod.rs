@@ -11,6 +11,7 @@ pub mod free_models;
 pub mod highlights;
 pub mod image_preview;
 pub mod integration;
+pub mod loops;
 pub mod mcp;
 pub mod message;
 pub mod model;

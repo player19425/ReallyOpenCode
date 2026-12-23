@@ -62,6 +62,8 @@ pub struct Tui {
     pub prompt: crate::prompt::editor::Shared,
     pub settings: crate::dialogs::settings::Live,
     pub local: Rc<crate::local::Local>,
+    /// User-owned `/loop` records per session.
+    pub loops: crate::features::loops::Loops,
     pub startup: Startup,
     pub plugins: crate::plugins::host::Plugins,
     pub(crate) reads: crate::plugins::host::Reads,
@@ -648,6 +650,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     let plugins = crate::plugins::host::registry(&deps.config.info, deps.builtins);
     let settings =
         crate::dialogs::settings::Live::new(deps.config, args.auto, files.as_ref().map(|files| files.config.clone()));
+    let loops = crate::features::loops::Loops::new(app);
     let tui = Rc::new_cyclic(|this: &Weak<Tui>| Tui {
         local: crate::local::Local::new(app, data.clone(), dialogs.clone(), toasts.clone(), local_files, this.clone()),
         app: app.clone(),
@@ -661,6 +664,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         directory: deps.directory,
         textarea,
         prompt: crate::prompt::editor::Shared::new(app, deps.roots.as_ref().map(|roots| roots.paths.state.clone())),
+        loops,
         settings,
         startup: Startup::new(args),
         plugins,
@@ -710,6 +714,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     crate::plugins::host::count_local(&tui);
     // Listen before connecting, so the initial `server.connected` event is passed on.
     crate::features::events::install(&tui);
+    tui.loops.install(&tui);
     install_store(&tui, deps.events);
     crate::tabs::install(&tui);
     crate::terminal::install(&tui);
