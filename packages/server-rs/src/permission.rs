@@ -567,7 +567,7 @@ fn evaluate_resource(
 
 fn default_effect(action: &str) -> Effect {
     match canonical_action(action) {
-        "read" | "grep" | "glob" | "list" | "todowrite" | "skill" => Effect::Allow,
+        "read" | "grep" | "glob" | "list" | "todowrite" | "skill" | "context" => Effect::Allow,
         _ => Effect::Ask,
     }
 }
@@ -1038,6 +1038,12 @@ mod tests {
             Some(Decision::Deny)
         );
         assert_eq!(evaluate_rules(&[], "read", &[]), None);
+    }
+
+    #[test]
+    fn context_is_a_read_only_default_allow_tool() {
+        assert_eq!(evaluate(&[], "context", &[String::new()]), Effect::Allow);
+        assert_eq!(evaluate(&[], "bash", &[String::new()]), Effect::Ask);
     }
 
     #[test]
