@@ -5,6 +5,7 @@
 //! `permission.asked` and waits for a reply delivered through [`PermissionService::reply`].
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::bail;
@@ -49,6 +50,19 @@ struct Rule {
 struct Pending {
     info: Value,
     tx: Option<oneshot::Sender<String>>,
+}
+
+/// Removes the pending entry if the `ask` future is dropped/aborted before a reply arrives.
+struct PendingGuard {
+    inner: Arc<Inner>,
+    request_id: String,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        let mut state = lock_state(&self.inner.state);
+        state.pending.remove(&self.request_id);
+    }
 }
 
 #[derive(Default)]
@@ -96,9 +110,25 @@ impl PermissionService {
         resources: &[String],
         metadata: Option<Value>,
     ) -> Decision {
+        self.authorize_in(session_id, agent, action, resources, metadata, None)
+            .await
+    }
+
+    /// Same as [`authorize`], but resolves path resources against `directory` so relative and
+    /// absolute spellings of the same file match the same rules.
+    pub async fn authorize_in(
+        &self,
+        session_id: &str,
+        agent: &str,
+        action: &str,
+        resources: &[String],
+        metadata: Option<Value>,
+        directory: Option<&str>,
+    ) -> Decision {
         let _ = agent;
+        let action = canonical_action(action);
         let rules = self.config_rules();
-        match evaluate(&rules, action, resources) {
+        match evaluate_in(&rules, action, resources, directory) {
             Effect::Allow => Decision::Allow,
             Effect::Deny => Decision::Deny,
             Effect::Ask => self.ask(session_id, action, resources, metadata).await,
@@ -142,13 +172,14 @@ impl PermissionService {
                 },
             );
         }
+        let guard = PendingGuard {
+            inner: self.inner.clone(),
+            request_id: request_id.clone(),
+        };
         self.inner.events.emit("permission.asked", info);
 
         let reply = rx.await;
-        {
-            let mut state = self.state();
-            state.pending.remove(&request_id);
-        }
+        drop(guard);
         match reply {
             Ok(reply) if reply == "once" || reply == "always" => Decision::Allow,
             _ => Decision::Deny,
@@ -223,8 +254,27 @@ impl PermissionService {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            // Dropping the pending entry drops its sender, so the awaiting authorize resolves to Deny.
-            state.pending.remove(&id);
+            let owner = state
+                .pending
+                .get(&id)
+                .and_then(|pending| pending.info.get("sessionID"))
+                .and_then(Value::as_str)
+                .unwrap_or(session_id)
+                .to_string();
+            // Publish a terminal reply before removing so UIs dismiss the dialog (issue #55678).
+            self.inner.events.emit(
+                "permission.replied",
+                json!({
+                    "sessionID": owner,
+                    "requestID": id,
+                    "reply": "reject",
+                }),
+            );
+            if let Some(mut pending) = state.pending.remove(&id) {
+                if let Some(tx) = pending.tx.take() {
+                    let _ = tx.send("reject".to_string());
+                }
+            }
         }
         state.always.remove(session_id);
     }
@@ -234,8 +284,12 @@ impl PermissionService {
     }
 
     fn config_rules(&self) -> Vec<Rule> {
-        let raw = self.inner.config.permission();
-        parse_config_rules(&raw)
+        self.inner
+            .config
+            .permission_values()
+            .iter()
+            .flat_map(parse_config_rules)
+            .collect()
     }
 }
 
@@ -316,9 +370,59 @@ fn parse_config_rules(value: &Value) -> Vec<Rule> {
             }],
             None => Vec::new(),
         },
+        Value::Array(items) => items.iter().flat_map(parse_ruleset_entry).collect(),
         Value::Object(map) => map
             .iter()
             .flat_map(|(action, raw)| parse_action_entry(action, raw))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Parse one modern `Permission.Ruleset` entry: `{ action, resource, effect }`.
+fn parse_ruleset_entry(entry: &Value) -> Vec<Rule> {
+    let Value::Object(map) = entry else {
+        return Vec::new();
+    };
+    let Some(effect) = map
+        .get("effect")
+        .and_then(Value::as_str)
+        .and_then(Effect::parse)
+    else {
+        return Vec::new();
+    };
+    let actions = string_or_array(map.get("action").or_else(|| map.get("permission")));
+    let resources = string_or_array(map.get("resource").or_else(|| map.get("pattern")));
+    let actions = if actions.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        actions
+    };
+    let resources = if resources.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        resources
+    };
+    actions
+        .into_iter()
+        .flat_map(|action| {
+            let resources = resources.clone();
+            let action = action.clone();
+            resources.into_iter().map(move |resource| Rule {
+                action: action.clone(),
+                resource,
+                effect,
+            })
+        })
+        .collect()
+}
+
+fn string_or_array(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(item)) => vec![item.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
             .collect(),
         _ => Vec::new(),
     }
@@ -378,14 +482,52 @@ fn rule_to_json(rule: &Rule) -> Value {
     })
 }
 
+/// Map tool action names to canonical permission actions.
+fn canonical_action(action: &str) -> &str {
+    match action {
+        "write" | "edit" | "patch" => "edit",
+        other => other,
+    }
+}
+
+/// Evaluate explicit ruleset values (for example an agent's or session's `permissions` array).
+/// Returns `None` when the rules yield "ask" or no rules were supplied.
+pub fn evaluate_rules(rules: &[Value], action: &str, resources: &[String]) -> Option<Decision> {
+    let parsed: Vec<Rule> = rules
+        .iter()
+        .flat_map(|value| match value {
+            Value::Object(map) if map.contains_key("effect") => parse_ruleset_entry(value),
+            _ => parse_config_rules(value),
+        })
+        .collect();
+    if parsed.is_empty() {
+        return None;
+    }
+    match evaluate(&parsed, action, resources) {
+        Effect::Allow => Some(Decision::Allow),
+        Effect::Deny => Some(Decision::Deny),
+        Effect::Ask => None,
+    }
+}
+
 fn evaluate(rules: &[Rule], action: &str, resources: &[String]) -> Effect {
+    evaluate_in(rules, action, resources, None)
+}
+
+fn evaluate_in(
+    rules: &[Rule],
+    action: &str,
+    resources: &[String],
+    directory: Option<&str>,
+) -> Effect {
+    let action = canonical_action(action);
     if resources.is_empty() {
-        return evaluate_resource(rules, action, "");
+        return evaluate_resource(rules, action, "", directory);
     }
     let mut has_deny = false;
     let mut has_ask = false;
     for resource in resources {
-        match evaluate_resource(rules, action, resource) {
+        match evaluate_resource(rules, action, resource, directory) {
             Effect::Deny => has_deny = true,
             Effect::Ask => has_ask = true,
             Effect::Allow => {}
@@ -400,10 +542,20 @@ fn evaluate(rules: &[Rule], action: &str, resources: &[String]) -> Effect {
     }
 }
 
-fn evaluate_resource(rules: &[Rule], action: &str, resource: &str) -> Effect {
+fn evaluate_resource(
+    rules: &[Rule],
+    action: &str,
+    resource: &str,
+    directory: Option<&str>,
+) -> Effect {
+    let candidates = normalize_resource(resource, directory);
     let mut matched = None;
     for rule in rules {
-        if action_matches(&rule.action, action) && resource_matches(&rule.resource, resource) {
+        if action_matches(&rule.action, action)
+            && candidates
+                .iter()
+                .any(|candidate| resource_matches(&rule.resource, candidate))
+        {
             matched = Some(rule.effect);
         }
     }
@@ -414,13 +566,15 @@ fn evaluate_resource(rules: &[Rule], action: &str, resource: &str) -> Effect {
 }
 
 fn default_effect(action: &str) -> Effect {
-    match action {
+    match canonical_action(action) {
         "read" | "grep" | "glob" | "list" | "todowrite" | "skill" => Effect::Allow,
         _ => Effect::Ask,
     }
 }
 
 fn action_matches(pattern: &str, action: &str) -> bool {
+    let pattern = canonical_action(pattern);
+    let action = canonical_action(action);
     if pattern == "*" || pattern == action {
         return true;
     }
@@ -431,7 +585,208 @@ fn action_matches(pattern: &str, action: &str) -> bool {
 }
 
 fn resource_matches(pattern: &str, resource: &str) -> bool {
-    pattern == "*" || wildcard_match(resource, pattern)
+    if pattern == "*" {
+        return true;
+    }
+    if pattern.is_empty() {
+        return resource.is_empty();
+    }
+    if wildcard_match(resource, pattern) {
+        return true;
+    }
+    let normalized = lexical_normalize(pattern);
+    normalized != pattern && wildcard_match(resource, &normalized)
+}
+
+/// Expand a resource into the normalized spellings that rules may refer to: the original value,
+/// a slash-normalized lexically collapsed form, an absolute form when `directory` is given, and a
+/// relative-to-directory form when the path is inside it. Existing paths are canonicalized
+/// (best effort) so symlinks resolve to the same spelling.
+pub fn normalize_resource(resource: &str, directory: Option<&str>) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    push_unique(&mut candidates, resource.to_string());
+    if resource.is_empty() {
+        return candidates;
+    }
+    let dir = directory
+        .filter(|dir| !dir.is_empty())
+        .map(resolve_directory);
+    let slashed = slash_path(resource);
+    if is_absolute_path(&slashed) {
+        let normalized = lexical_normalize(&slashed);
+        push_unique(&mut candidates, normalized.clone());
+        let canonical = canonicalize_best_effort(&normalized);
+        if let Some(canonical) = &canonical {
+            push_unique(&mut candidates, canonical.clone());
+        }
+        if let Some(dir) = dir.as_deref() {
+            for absolute in [Some(normalized.as_str()), canonical.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(relative) = relative_to(absolute, dir) {
+                    push_unique(&mut candidates, relative);
+                }
+            }
+        }
+    } else {
+        let relative = lexical_normalize(&slashed);
+        push_unique(&mut candidates, relative.clone());
+        if let Some(dir) = dir.as_deref() {
+            let absolute = join_lexical(dir, &relative);
+            push_unique(&mut candidates, absolute.clone());
+            let canonical = canonicalize_best_effort(&absolute);
+            if let Some(canonical) = &canonical {
+                push_unique(&mut candidates, canonical.clone());
+            }
+            for absolute in [Some(absolute.as_str()), canonical.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(relative) = relative_to(absolute, dir) {
+                    push_unique(&mut candidates, relative);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+fn push_unique(items: &mut Vec<String>, value: String) {
+    if !items.contains(&value) {
+        items.push(value);
+    }
+}
+
+fn resolve_directory(directory: &str) -> String {
+    let slashed = slash_path(directory);
+    let absolute = if is_absolute_path(&slashed) {
+        lexical_normalize(&slashed)
+    } else {
+        let current = std::env::current_dir()
+            .ok()
+            .map(|path| slash_path(&path.to_string_lossy()))
+            .unwrap_or_else(|| "/".to_string());
+        join_lexical(&current, &slashed)
+    };
+    canonicalize_best_effort(&absolute).unwrap_or(absolute)
+}
+
+fn slash_path(input: &str) -> String {
+    let replaced = input.replace('\\', "/");
+    if let Some(rest) = replaced.strip_prefix("//?/UNC/") {
+        return format!("//{rest}");
+    }
+    if let Some(rest) = replaced.strip_prefix("//?/") {
+        return rest.to_string();
+    }
+    replaced
+}
+
+fn is_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
+}
+
+fn lexical_normalize(input: &str) -> String {
+    let path = slash_path(input);
+    let (root, rest) = if path.starts_with('/') {
+        ("/".to_string(), path.trim_start_matches('/'))
+    } else {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = path[..2].to_string();
+            let rest = path[2..].trim_start_matches('/');
+            (format!("{drive}/"), rest)
+        } else {
+            (String::new(), path.as_str())
+        }
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => match stack.last().copied() {
+                Some("..") => stack.push(".."),
+                Some(_) => {
+                    stack.pop();
+                }
+                None => {
+                    if root.is_empty() {
+                        stack.push("..");
+                    }
+                }
+            },
+            other => stack.push(other),
+        }
+    }
+    let joined = stack.join("/");
+    if root.is_empty() {
+        if joined.is_empty() {
+            ".".to_string()
+        } else {
+            joined
+        }
+    } else if root == "/" {
+        if joined.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{joined}")
+        }
+    } else if joined.is_empty() {
+        root
+    } else {
+        format!("{root}{joined}")
+    }
+}
+
+fn join_lexical(base: &str, relative: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let relative = relative.trim_start_matches('/');
+    if base.is_empty() {
+        return lexical_normalize(&format!("/{relative}"));
+    }
+    lexical_normalize(&format!("{base}/{relative}"))
+}
+
+fn relative_to(path: &str, directory: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let directory = directory.trim_end_matches('/');
+    let rest = path.strip_prefix(directory)?;
+    let rest = rest.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+fn canonicalize_best_effort(path: &str) -> Option<String> {
+    let path_buf = PathBuf::from(path);
+    if let Ok(canonical) = std::fs::canonicalize(&path_buf) {
+        return Some(slash_path(&canonical.to_string_lossy()));
+    }
+    let mut suffix: Vec<String> = Vec::new();
+    let mut current = path_buf.as_path();
+    while let Some(parent) = current.parent() {
+        let Some(name) = current.file_name() else {
+            break;
+        };
+        suffix.push(name.to_string_lossy().into_owned());
+        if let Ok(canonical) = std::fs::canonicalize(parent) {
+            suffix.reverse();
+            let mut result = slash_path(&canonical.to_string_lossy());
+            for part in suffix {
+                result = format!("{}/{}", result.trim_end_matches('/'), part);
+            }
+            return Some(lexical_normalize(&result));
+        }
+        current = parent;
+    }
+    None
 }
 
 fn wildcard_match(input: &str, pattern: &str) -> bool {
@@ -477,14 +832,20 @@ fn always_allows(state: &State, session_id: &str, action: &str, resources: &[Str
     let Some(entries) = state.always.get(session_id) else {
         return false;
     };
+    let action = canonical_action(action);
     requested_resources(resources).into_iter().all(|resource| {
+        let candidates = normalize_resource(resource, None);
         entries.iter().any(|(remembered_action, pattern)| {
-            action_matches(remembered_action, action) && resource_matches(pattern, resource)
+            action_matches(remembered_action, action)
+                && candidates
+                    .iter()
+                    .any(|candidate| resource_matches(pattern, candidate))
         })
     })
 }
 
 fn remember_always(state: &mut State, session_id: &str, action: &str, resources: &[String]) {
+    let action = canonical_action(action);
     let patterns: Vec<String> = if resources.is_empty() {
         vec!["*".to_string()]
     } else {
@@ -495,7 +856,7 @@ fn remember_always(state: &mut State, session_id: &str, action: &str, resources:
         let exists = entries
             .iter()
             .any(|(remembered_action, remembered_pattern)| {
-                remembered_action == action && remembered_pattern == &pattern
+                canonical_action(remembered_action) == action && remembered_pattern == &pattern
             });
         if !exists {
             entries.push((action.to_string(), pattern));
@@ -641,5 +1002,234 @@ mod tests {
             &["git status".to_string()]
         ));
         assert!(!always_allows(&guard, "ses_1", "bash", &["ls".to_string()]));
+    }
+
+    #[test]
+    fn array_rules_support_modern_rulesets() {
+        let rules = parse_config_rules(&json!([
+            { "action": "edit", "resource": "docs/**", "effect": "allow" },
+            { "action": "bash", "resource": "*", "effect": "ask" },
+            { "action": "bash", "resource": "rm *", "effect": "deny" },
+            { "action": "*", "resource": "secrets/**", "effect": "deny" }
+        ]));
+        assert_eq!(
+            evaluate(&rules, "edit", &["docs/a.md".to_string()]),
+            Effect::Allow
+        );
+        assert_eq!(
+            evaluate(&rules, "edit", &["src/a.rs".to_string()]),
+            Effect::Ask
+        );
+        assert_eq!(evaluate(&rules, "bash", &["ls".to_string()]), Effect::Ask);
+        assert_eq!(
+            evaluate(&rules, "bash", &["rm -rf build".to_string()]),
+            Effect::Deny
+        );
+        assert_eq!(
+            evaluate(&rules, "read", &["secrets/key".to_string()]),
+            Effect::Deny
+        );
+        assert_eq!(
+            evaluate_rules(
+                &[json!({ "action": "read", "resource": "*", "effect": "deny" })],
+                "read",
+                &[]
+            ),
+            Some(Decision::Deny)
+        );
+        assert_eq!(evaluate_rules(&[], "read", &[]), None);
+    }
+
+    #[test]
+    fn modern_permissions_override_legacy_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("opencode.json"),
+            r#"{
+                "permission": { "edit": "deny" },
+                "permissions": [
+                    { "action": "edit", "resource": "docs/**", "effect": "allow" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let config = ConfigService::load(dir.path()).unwrap();
+        let service = PermissionService::new(config, EventBus::new());
+        let rules = service.config_rules();
+        assert_eq!(
+            evaluate(&rules, "edit", &["docs/a.md".to_string()]),
+            Effect::Allow
+        );
+        assert_eq!(
+            evaluate(&rules, "edit", &["src/a.rs".to_string()]),
+            Effect::Deny
+        );
+    }
+
+    #[test]
+    fn write_edit_patch_map_to_canonical_edit_action() {
+        let rules = parse_config_rules(&json!({
+            "edit": { "*": "ask", "docs/**": "allow" },
+            "bash": "allow"
+        }));
+        for action in ["write", "edit", "patch"] {
+            assert_eq!(
+                evaluate(&rules, action, &["docs/a.md".to_string()]),
+                Effect::Allow
+            );
+            assert_eq!(
+                evaluate(&rules, action, &["src/a.rs".to_string()]),
+                Effect::Ask
+            );
+        }
+        assert_eq!(evaluate(&rules, "bash", &[]), Effect::Allow);
+
+        let deny = parse_config_rules(&json!([
+            { "action": "edit", "resource": "*", "effect": "deny" }
+        ]));
+        assert_eq!(evaluate(&deny, "write", &[]), Effect::Deny);
+
+        let mut state = State::new();
+        remember_always(&mut state, "ses_1", "write", &["docs/a.md".to_string()]);
+        assert!(always_allows(
+            &state,
+            "ses_1",
+            "edit",
+            &["docs/a.md".to_string()]
+        ));
+        assert!(always_allows(
+            &state,
+            "ses_1",
+            "patch",
+            &["docs/a.md".to_string()]
+        ));
+    }
+
+    #[test]
+    fn path_normalization_matches_relative_and_absolute_variants() {
+        let directory = Some("/project");
+        for input in [
+            "secrets/a",
+            "./secrets/a",
+            "secrets/../secrets/a",
+            "secrets\\a",
+            "/project/secrets/a",
+            "/project/./secrets/../secrets/a",
+        ] {
+            let rules = parse_config_rules(&json!([
+                { "action": "edit", "resource": "secrets/**", "effect": "deny" }
+            ]));
+            assert_eq!(
+                evaluate_in(&rules, "write", &[input.to_string()], directory),
+                Effect::Deny,
+                "expected deny for {input}"
+            );
+        }
+        let candidates = normalize_resource("secrets\\a", directory);
+        assert!(candidates.contains(&"secrets/a".to_string()));
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.ends_with("/project/secrets/a"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secrets").join("a");
+        std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "x").unwrap();
+        let dir_text = dir.path().to_string_lossy().to_string();
+        let absolute = secret.to_string_lossy().to_string();
+        let rules = parse_config_rules(&json!([
+            { "action": "read", "resource": "secrets/**", "effect": "deny" }
+        ]));
+        for input in [
+            absolute.clone(),
+            "./secrets/a".to_string(),
+            format!("{dir_text}/./secrets/../secrets/a"),
+        ] {
+            assert_eq!(
+                evaluate_in(&rules, "read", &[input.clone()], Some(&dir_text)),
+                Effect::Deny,
+                "expected deny for {input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_session_emits_replied_and_removes_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            PermissionService::new(ConfigService::load(dir.path()).unwrap(), EventBus::new());
+        let events = service.inner.events.clone();
+        let mut subscriber = events.subscribe();
+        let (tx, rx) = oneshot::channel();
+        service.state().pending.insert(
+            "per_clear".to_string(),
+            Pending {
+                info: json!({
+                    "id": "per_clear",
+                    "sessionID": "ses_clear",
+                    "action": "bash",
+                    "resources": ["ls"]
+                }),
+                tx: Some(tx),
+            },
+        );
+        let (other_tx, _other_rx) = oneshot::channel();
+        service.state().pending.insert(
+            "per_other".to_string(),
+            Pending {
+                info: json!({
+                    "id": "per_other",
+                    "sessionID": "ses_other",
+                    "action": "bash",
+                    "resources": ["ls"]
+                }),
+                tx: Some(other_tx),
+            },
+        );
+
+        service.clear_session("ses_clear");
+
+        let frame: Value = serde_json::from_str(&subscriber.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["type"], "permission.replied");
+        assert_eq!(frame["data"]["sessionID"], "ses_clear");
+        assert_eq!(frame["data"]["requestID"], "per_clear");
+        assert_eq!(frame["data"]["reply"], "reject");
+        assert_eq!(rx.await.unwrap(), "reject");
+        assert!(service.pending(Some("ses_clear")).is_empty());
+        assert_eq!(service.pending(Some("ses_other")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aborted_ask_removes_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = EventBus::new();
+        let service =
+            PermissionService::new(ConfigService::load(dir.path()).unwrap(), events.clone());
+        let mut subscriber = events.subscribe();
+        let asking = service.clone();
+        let handle = tokio::spawn(async move {
+            asking
+                .ask("ses_abort", "bash", &["ls".to_string()], None)
+                .await
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let payload = subscriber.recv().await.unwrap();
+                let event: Value = serde_json::from_str(&payload).unwrap();
+                if event["type"] == "permission.asked" {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("permission.asked timed out");
+        assert_eq!(asked["data"]["sessionID"], "ses_abort");
+        assert_eq!(service.pending(Some("ses_abort")).len(), 1);
+
+        handle.abort();
+        let _ = handle.await;
+        assert!(service.pending(Some("ses_abort")).is_empty());
     }
 }

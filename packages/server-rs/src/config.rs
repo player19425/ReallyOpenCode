@@ -81,13 +81,38 @@ impl ConfigService {
         self.with_value(|value| string_at(value, "small_model"))
     }
 
-    /// config.permission (string or object) if set.
+    /// Legacy config.permission (string or object) if set.
     pub fn permission(&self) -> Value {
         self.with_value(|value| {
             value
                 .get("permission")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Map::new()))
+        })
+    }
+
+    /// Modern config.permissions ruleset array if set.
+    pub fn permissions(&self) -> Value {
+        self.with_value(|value| {
+            value
+                .get("permissions")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()))
+        })
+    }
+
+    /// Permission rule sources in evaluation order: legacy `permission` first, then modern
+    /// `permissions`. Rule evaluation is last-match-wins, so modern entries override legacy ones.
+    pub fn permission_values(&self) -> Vec<Value> {
+        self.with_value(|value| {
+            let mut values = Vec::new();
+            if let Some(legacy) = value.get("permission").filter(|item| !item.is_null()) {
+                values.push(legacy.clone());
+            }
+            if let Some(modern) = value.get("permissions").filter(|item| !item.is_null()) {
+                values.push(modern.clone());
+            }
+            values
         })
     }
 
@@ -613,5 +638,34 @@ mod tests {
         assert_eq!(provider["key"], "nested-secret");
         assert_eq!(service.get("arr"), Some(json!([3])));
         assert_eq!(service.directory(), dir.path().to_path_buf());
+    }
+
+    #[test]
+    fn permission_values_merges_legacy_then_modern() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = json!({
+            "permission": { "edit": "ask" },
+            "permissions": [
+                { "action": "edit", "resource": "docs/**", "effect": "allow" }
+            ]
+        });
+        let service = ConfigService {
+            inner: Arc::new(RwLock::new(State {
+                directory: dir.path().to_path_buf(),
+                value,
+            })),
+        };
+        assert_eq!(service.permission(), json!({ "edit": "ask" }));
+        assert_eq!(
+            service.permissions(),
+            json!([{ "action": "edit", "resource": "docs/**", "effect": "allow" }])
+        );
+        let merged = service.permission_values();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], json!({ "edit": "ask" }));
+        assert_eq!(
+            merged[1],
+            json!([{ "action": "edit", "resource": "docs/**", "effect": "allow" }])
+        );
     }
 }

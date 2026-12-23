@@ -195,13 +195,16 @@ impl RouteView for Session {
         {
             self.find.sync(tui, changes.any(Touched::INFO));
         }
-        let prompting = self.permission.active() || self.form.active() || self.location.active();
+        let prompting = self.form.active() || self.location.active();
+        let permission_shown = self.permission.active();
         self.permission.sync(tui, changes);
         self.form.sync(tui, changes, self.permission.active());
         self.location.sync(tui);
-        let next_blocked = self.permission.active() || self.form.active() || self.location.active();
+        // A permission prompt is a passive inline dock: it leaves the session composer visible and focused.
+        let next_blocked = self.form.active() || self.location.active();
+        let permission_ended = permission_shown && !self.permission.active();
         self.blocked_by_request.set(next_blocked);
-        if next_blocked && self.find.is_open() {
+        if (self.permission.active() || next_blocked) && self.find.is_open() {
             self.find.close(tui, false);
         }
         let dock = self.permission.active() || self.form.active();
@@ -215,13 +218,24 @@ impl RouteView for Session {
             if tui.app.focused().is_some_and(|widget| widget.id() == self.prompt.textarea().id()) {
                 tui.app.blur();
             }
-        } else if next_blocked != prompting {
-            // A request that shows hides the prompt; the last one going shows it again and gives it the keys.
-            self.prompt.root().visible(prompting && !self.find.is_open());
-            if prompting && tui.dialogs.is_open() {
-                tui.dialogs.refocus(self.prompt.textarea());
-            } else if prompting && !self.find.is_open() {
-                self.prompt.focus(tui);
+        } else {
+            if next_blocked != prompting {
+                // A form or missing-location view replaces the prompt; when it goes the prompt takes the keys again.
+                self.prompt.root().visible(!next_blocked && !self.find.is_open());
+                if !next_blocked && tui.dialogs.is_open() {
+                    tui.dialogs.refocus(self.prompt.textarea());
+                } else if !next_blocked && !self.find.is_open() {
+                    self.prompt.focus(tui);
+                }
+            }
+            // The last permission request going returns the keys to the composer, which may have been unfocused.
+            if permission_ended && !next_blocked && !self.find.is_open() {
+                self.prompt.root().visible(true);
+                if tui.dialogs.is_open() {
+                    tui.dialogs.refocus(self.prompt.textarea());
+                } else {
+                    self.prompt.focus(tui);
+                }
             }
         }
         self.queued.sync(tui, changes, dock);

@@ -6,6 +6,43 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use opencode_api::transport::{BoxFuture, Request, Response, Transport};
 
+/// A live process whose only job is to keep a PID alive for registrations in tests.
+pub struct Live(std::process::Child);
+
+impl Live {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        let child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        #[cfg(unix)]
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        Self(child)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A PID that is not running.
+pub const DEAD_PID: u32 = u32::MAX - 2;
+
 #[derive(Clone)]
 pub enum Reply {
     Status(u16, &'static str),

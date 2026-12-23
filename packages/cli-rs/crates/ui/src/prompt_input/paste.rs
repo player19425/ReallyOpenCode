@@ -51,6 +51,10 @@ mod tests {
             content(read("text/plain", "\u{feff}hé\u{ff}".as_bytes())),
             Ok(Some(Content::Text("hé\u{ff}".into())))
         );
+        assert_eq!(
+            content(read("text/plain", "before\u{9f}after".as_bytes())),
+            Ok(Some(Content::Text("before\u{9f}after".into())))
+        );
         assert_eq!(content(read("text/plain", b"")), Ok(None));
         assert_eq!(content(read("text/plain", b"a\xffb")), Ok(Some(Content::Text("a\u{fffd}b".into()))));
         assert_eq!(content(read("text/html", b"<b>")), Err("Unexpected clipboard MIME type: text/html".into()));

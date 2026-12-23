@@ -1,7 +1,7 @@
 //! Each prompt runs in its own task so it can settle and respond after cancellation. A background follower tracks
 //! unfinished children and the parent turns their reports start. The next prompt inherits those children.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -11,9 +11,9 @@ use futures_util::future::BoxFuture;
 use opencode_api::client::Client;
 use opencode_api::events::CONNECTED;
 use opencode_api::generated::{
-    PromptInputFileAttachment, SessionCommandInput, SessionCompactInput, SessionGetInput, SessionID,
-    SessionInboxDelivery, SessionInterruptInput, SessionListInput, SessionMessageID, SessionPromptInput,
-    SessionSyntheticInput, SessionsCursor,
+    ExperimentalJobCancelInput, ExperimentalJobListInput, JobStatus, PromptInputFileAttachment, SessionCommandInput,
+    SessionCompactInput, SessionGetInput, SessionID, SessionInboxDelivery, SessionInterruptInput, SessionListInput,
+    SessionListInputOrder, SessionMessageID, SessionPromptInput, SessionSyntheticInput, SessionsCursor,
 };
 use opencode_util::lock;
 use serde_json::{Value, json};
@@ -117,6 +117,114 @@ fn subagent_cost<'a>(client: &'a Client, session_id: &'a str) -> BoxFuture<'a, R
     })
 }
 
+/// Stops `root`, its running descendants, and their running jobs, all within `timeout`. Failures are logged because
+/// a cancel or close still needs to settle even when the server is unreachable or slow.
+async fn stop_tree(client: &Client, root: &str, timeout: Duration) {
+    let started = tokio::time::Instant::now();
+    let mut errors = Vec::new();
+    match tokio::time::timeout(timeout, stop_tree_inner(client, root, &mut errors)).await {
+        Ok(()) => {}
+        Err(_) => log::warn!(session = root; "ACP stop tree timed out after {} ms", started.elapsed().as_millis()),
+    }
+    for error in errors {
+        log::warn!(session = root, cause = error.as_str(); "ACP stop tree request failed");
+    }
+}
+
+async fn stop_tree_inner(client: &Client, root: &str, errors: &mut Vec<String>) {
+    let active = match client.session_active().await {
+        Ok(active) => Some(active),
+        Err(error) => {
+            errors.push(format!("could not read active sessions: {}", error.tui_message()));
+            None
+        }
+    };
+    let mut nodes: Vec<(String, usize)> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::from([root.to_owned()]);
+    let mut queue = std::collections::VecDeque::from([(root.to_owned(), 0)]);
+    while let Some((owner, depth)) = queue.pop_front() {
+        nodes.push((owner.clone(), depth));
+        if nodes.len() >= 100 {
+            continue;
+        }
+        let input = SessionListInput {
+            parent_id: Some(Some(SessionID(owner.clone()))),
+            limit: Some((100 - nodes.len()) as i64),
+            order: Some(SessionListInputOrder::Desc),
+            ..SessionListInput::default()
+        };
+        match client.session_list(&input).await {
+            Ok(page) => {
+                for child in page.data {
+                    if visited.len() >= 100 {
+                        break;
+                    }
+                    let id = child.id.0;
+                    if visited.insert(id.clone()) {
+                        queue.push_back((id, depth + 1));
+                    }
+                }
+            }
+            Err(error) if unavailable(&error) => {}
+            Err(error) => errors.push(format!("could not list children of {owner}: {}", error.tui_message())),
+        }
+    }
+    let active = active.as_ref();
+    let mut targets: Vec<(usize, String)> = nodes
+        .into_iter()
+        .filter(|(id, _)| id == root || active.is_some_and(|active| active.contains_key(id)))
+        .map(|(id, depth)| (depth, id))
+        .collect();
+    targets.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, id) in &targets {
+        let input = SessionInterruptInput { session_id: SessionID(id.clone()), resume: None };
+        if let Err(error) = client.session_interrupt(&input).await
+            && !unavailable(&error)
+        {
+            errors.push(format!("could not interrupt {id}: {}", error.tui_message()));
+        }
+    }
+    let jobs_input = ExperimentalJobListInput {
+        session_id: Some(SessionID(root.to_owned())),
+        status: Some(JobStatus::Running),
+        descendants: Some(true),
+        ..ExperimentalJobListInput::default()
+    };
+    match client.experimental_job_list(&jobs_input).await {
+        Ok(jobs) => {
+            for job in jobs {
+                if job.status() != Some(&JobStatus::Running) {
+                    continue;
+                }
+                let id = job.id().to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                let input = ExperimentalJobCancelInput { id: id.clone(), quiet: None };
+                if let Err(error) = client.experimental_job_cancel(&input).await
+                    && !unavailable(&error)
+                {
+                    errors.push(format!("could not cancel job {id}: {}", error.tui_message()));
+                }
+            }
+        }
+        Err(error) if unavailable(&error) => {}
+        Err(error) => errors.push(format!("could not list jobs of {root}: {}", error.tui_message())),
+    }
+}
+
+/// A server without the newer routes answers 404 or the wrong content type; stopping is best effort there.
+fn unavailable(error: &opencode_api::error::Error) -> bool {
+    matches!(
+        error,
+        opencode_api::error::Error::UnexpectedStatus { status: 404 }
+            | opencode_api::error::Error::Status { status: 404, .. }
+            | opencode_api::error::Error::UnsupportedContentType(_)
+    ) || error
+        .declared()
+        .is_some_and(|declared| declared.status == 404 || declared.tag.as_deref() == Some("SessionNotFoundError"))
+}
+
 fn files(prepared: &Prepared) -> Vec<PromptInputFileAttachment> {
     prepared
         .files
@@ -183,27 +291,35 @@ impl Turns {
         let this = self.clone();
         tokio::spawn(async move {
             let response = this.run(&session_id, &content, &cancel, responded_watch).await;
+            let _ = result_sender.send(response);
+            // A cancel returns once the prompt's response is on the wire, so it reaches the client first.
+            responded.wait().await;
+            done_sender.send_replace(true);
+            // Kept registered until settlement so a duplicate cancel joins the same turn instead of disappearing.
             {
                 let mut turns = lock(&this.turns);
                 if turns.get(&session_id).is_some_and(|handle| handle.serial == serial) {
                     turns.remove(&session_id);
                 }
             }
-            let _ = result_sender.send(response);
-            // A cancel returns once the prompt's response is on the wire, so it reaches the client first.
-            responded.wait().await;
-            done_sender.send_replace(true);
         });
         Ok(result)
     }
 
-    /// `session/cancel`: cancels the session's turn at once; the future resolves when its prompt has
-    /// responded.
+    /// `session/cancel`: cancels the session's turn at once; the future resolves when its prompt has responded.
+    /// Without a local turn, stops any work the server still runs in the session's tree.
     pub fn cancel(&self, session_id: &str) -> BoxFuture<'static, ()> {
-        let handle = lock(&self.turns).remove(session_id);
-        let Some(handle) = handle else { return Box::pin(async {}) };
-        handle.cancel.cancel();
-        let mut done = handle.done;
+        let handle = lock(&self.turns).get(session_id).map(|handle| (handle.cancel.clone(), handle.done.clone()));
+        let Some((cancel, mut done)) = handle else {
+            let client = self.client.clone();
+            let timeout = self.drain_timeout;
+            let session_id = session_id.to_owned();
+            return Box::pin(async move {
+                let Ok(id) = decode_session_id(&session_id) else { return };
+                stop_tree(&client, &id, timeout).await;
+            });
+        };
+        cancel.cancel();
         Box::pin(async move {
             let _ = done.wait_for(|done| *done).await;
         })
@@ -216,12 +332,8 @@ impl Turns {
             return Ok(());
         }
         let Ok(id) = decode_session_id(session_id) else { return Ok(()) };
-        let result =
-            self.client.session_interrupt(&SessionInterruptInput { session_id: SessionID(id), resume: None }).await;
-        match result {
-            Err(error) if crate::client::is_declared(&error, "SessionNotFoundError") => Ok(()),
-            result => check(result).map(|_| ()),
-        }
+        stop_tree(&self.client, &id, self.drain_timeout).await;
+        Ok(())
     }
 
     async fn run(
@@ -469,22 +581,14 @@ impl Turns {
         events: &tokio::task::AbortHandle,
     ) {
         turn.cancelled.cancel();
-        if let Err(error) = self
-            .client
-            .session_interrupt(&SessionInterruptInput {
-                session_id: SessionID(turn.ctx.session_id.clone()),
-                resume: None,
-            })
-            .await
-        {
-            log::warn!(cause = error.to_string().as_str(); "ACP server interrupt failed");
-        }
+        stop_tree(&self.client, &turn.ctx.session_id, self.drain_timeout).await;
         if !lock(&turn.state).started {
             return;
         }
         if let Ok(Ok(())) = tokio::time::timeout(self.drain_timeout, async { join(result).await.map(|_| ()) }).await {
             return;
         }
+        log::warn!(session = turn.ctx.session_id.as_str(); "ACP turn drain timed out");
         events.abort();
         let abandoned = translate::abandon(&mut lock(&turn.state), &turn.ctx);
         for output in abandoned.outputs {

@@ -23,6 +23,7 @@ use crate::tools::{self, DiffSource, Part};
 use crate::update::{Chunk, Content, Id, Input, Kind, Meta, Update};
 
 const RETRY_META: &str = "opencode/retry";
+const INTERRUPTION_META: &str = "opencode/interruption";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartKind {
@@ -121,6 +122,8 @@ pub struct TurnState {
     pub usage: Option<Usage>,
     pub step_error: Option<SessionStructuredError>,
     pub execution_error: Option<SessionStructuredError>,
+    /// The protocol's reason when the root execution was interrupted (`user`, `shutdown`, `superseded`, ...).
+    pub interruption: Option<String>,
 }
 
 /// A scheduled retry, as `_meta["opencode/retry"]` shows it.
@@ -322,12 +325,17 @@ pub fn response(state: &TurnState, session_id: &str, terminal: Terminal) -> Valu
         }
     });
     // Interruption clears the projected retry, so a retry pending at interrupt is reported here.
-    let meta = match state.retries.get(session_id) {
-        Some(retry) => json!({ (RETRY_META): retry }),
-        None => json!({}),
-    };
+    let mut meta = serde_json::Map::new();
+    if let Some(retry) = state.retries.get(session_id) {
+        meta.insert(RETRY_META.to_owned(), json!(retry));
+    }
+    // A user cancel keeps the plain `_meta: {}` clients already see; server-driven reasons (shutdown, superseded,
+    // inactivity) are preserved so a shutdown or restart is not reported as a user interrupt.
+    if let Some(reason) = state.interruption.as_deref().filter(|reason| *reason != "user") {
+        meta.insert(INTERRUPTION_META.to_owned(), json!({ "reason": reason }));
+    }
     let finish = state.finish.as_ref().map(SessionMessageAssistantFinish::as_str);
-    json_object! { "stopReason": stop_reason(terminal, finish, error), "usage"?: usage, "_meta": meta }
+    json_object! { "stopReason": stop_reason(terminal, finish, error), "usage"?: usage, "_meta": Value::Object(meta) }
 }
 
 // Child compactions are left to the background consumer.
@@ -394,7 +402,10 @@ fn root_event<'a>(state: &mut TurnState, incoming: &'a Event, ctx: &'a TurnConte
         }
         // Following children, the next delivery starts the next parent turn.
         V2Event::SessionExecutionSucceeded(_) => terminal(state, ctx, Terminal::Succeeded),
-        V2Event::SessionExecutionInterrupted(_) => terminal(state, ctx, Terminal::Interrupted),
+        V2Event::SessionExecutionInterrupted(interrupted) => {
+            state.interruption = Some(interrupted.data.reason.as_str().to_owned());
+            terminal(state, ctx, Terminal::Interrupted)
+        }
         V2Event::SessionExecutionFailed(failed) => {
             state.execution_error = Some(failed.data.error.clone());
             terminal(state, ctx, Terminal::Failed)

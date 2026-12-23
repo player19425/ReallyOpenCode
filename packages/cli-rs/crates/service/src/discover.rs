@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use opencode_api::transport::Transport;
 use opencode_local::channel;
 use opencode_local::paths::Paths;
@@ -30,9 +31,10 @@ pub struct Missing {
     /// Why the first registration that answered or timed out could not be used, if any (such as
     /// "Background service failed to start").
     pub reason: Option<String>,
-    /// The first registration of a live service that is not ready yet: it answered that it is
-    /// starting, or it did not answer in time. A client waits on it instead of starting a service
-    /// beside it. When this is `None`, a `reason` is final: the service failed or is incompatible.
+    /// The first registration that needs `ensure` rather than a final answer: a live service that is not
+    /// ready yet (it answered that it is starting, or it did not answer in time), or a stale registration
+    /// whose process no longer runs. A client handles it instead of starting a service beside a live one.
+    /// When this is `None`, a `reason` is final: the service failed or is incompatible.
     pub pending: Option<PathBuf>,
 }
 
@@ -51,10 +53,22 @@ pub async fn discover_with(
 ) -> Result<Found, Missing> {
     let preferred = preferred(paths, env_channel);
     let mut missing = Missing { reason: None, pending: None };
-    for file in &preferred {
-        match usable(transport, file).await {
-            Ok(found) => return Ok(found),
-            Err(unusable) => missing.add(file, unusable),
+    // Preferred registrations are probed together, but a ready higher preference wins without waiting
+    // for a slower lower one. Dead PIDs are skipped before any network probe.
+    let mut pending: FuturesUnordered<_> = preferred
+        .iter()
+        .enumerate()
+        .map(|(index, file)| async move { (index, usable(transport, file).await) })
+        .collect();
+    let mut results: Vec<Option<Result<Found, Unusable>>> = (0..preferred.len()).map(|_| None).collect();
+    while let Some((index, result)) = pending.next().await {
+        results[index] = Some(result);
+        for (file, slot) in preferred.iter().zip(results.iter_mut()) {
+            match slot.take() {
+                Some(Ok(found)) => return Ok(found),
+                Some(Err(unusable)) => missing.add(file, unusable),
+                None => break,
+            }
         }
     }
     let scanned = scan(&paths.state, &preferred);
@@ -279,6 +293,9 @@ enum Unusable {
 // The service registered in `file` when it is ready and compatible.
 async fn usable(transport: &dyn Transport, file: &Path) -> Result<Found, Unusable> {
     let registration = registration::read(file).ok_or(Unusable::Gone)?;
+    if !crate::stop::running(registration.pid) {
+        return Err(Unusable::Pending(format!("Background service at {} is no longer running", registration.url)));
+    }
     let probe = probe::probe(transport, &registration, REQUEST_TIMEOUT).await;
     if probe.timed_out {
         return Err(Unusable::Pending(format!("Background service at {} is not responding", registration.url)));
@@ -297,7 +314,7 @@ async fn usable(transport: &dyn Transport, file: &Path) -> Result<Found, Unusabl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Reply, Server};
+    use crate::testing::{DEAD_PID, Live, Reply, Server};
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
 
@@ -328,16 +345,16 @@ mod tests {
         assert!(!older("2.4.5-next.1", "2.4.5") && older("2.4.4", "2.4.5-next.1"));
     }
 
-    // Writes a registration for `port` with pid `port`, `age` seconds old.
-    fn register(paths: &Paths, name: &str, port: u16, age: u64) {
+    // Writes a registration for `port` and `pid`, `age` seconds old.
+    fn register(paths: &Paths, name: &str, port: u16, pid: u32, age: u64) {
         let file = paths.state.join(name);
-        std::fs::write(&file, format!(r#"{{"url":"http://127.0.0.1:{port}","pid":{port},"password":"p"}}"#)).unwrap();
+        std::fs::write(&file, format!(r#"{{"url":"http://127.0.0.1:{port}","pid":{pid},"password":"p"}}"#)).unwrap();
         let time = SystemTime::now() - Duration::from_secs(age);
         std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
     }
 
-    fn ready(port: u16) -> (String, Reply) {
-        let body = format!(r#"{{"version":"1.0.0","pid":{port}}}"#).leak();
+    fn ready(port: u16, pid: u32) -> (String, Reply) {
+        let body = format!(r#"{{"version":"1.0.0","pid":{pid}}}"#).leak();
         (format!("http://127.0.0.1:{port}/api/info"), Reply::json(200, body))
     }
 
@@ -368,8 +385,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn versioned(port: u16, version: &'static str) -> (String, Reply) {
-        let body = format!(r#"{{"version":"{version}","pid":{port}}}"#).leak();
+    fn versioned(port: u16, pid: u32, version: &'static str) -> (String, Reply) {
+        let body = format!(r#"{{"version":"{version}","pid":{pid}}}"#).leak();
         (format!("http://127.0.0.1:{port}/api/info"), Reply::json(200, body))
     }
 
@@ -382,18 +399,23 @@ mod tests {
         let ts = dir.path().join("ts-real");
         std::fs::write(&ts, "").unwrap();
         std::os::unix::fs::symlink(&ts, dir.path().join("opencode")).unwrap();
-        register(&paths, "service-v2.json", 1001, 0);
-        register(&paths, "service-oc-next.json", 2002, 100);
-        register(&paths, "service-oc-old.json", 2003, 200);
-        let live = server([ready(1001), ready(2002), ready(2003)]);
+        let v2 = Live::new();
+        let next = Live::new();
+        let old = Live::new();
+        register(&paths, "service-v2.json", 1001, v2.pid(), 0);
+        register(&paths, "service-oc-next.json", 2002, next.pid(), 100);
+        register(&paths, "service-oc-old.json", 2003, old.pid(), 200);
+        let live = server([ready(1001, v2.pid()), ready(2002, next.pid()), ready(2003, old.pid())]);
         let real = std::fs::canonicalize(&ts).unwrap();
-        let lookup = move |pid| (pid >= 2000).then(|| real.clone());
+        let next_pid = next.pid();
+        let lookup = move |pid| (pid == next_pid).then(|| real.clone());
         let owner = Owner::with_lookup(TsCommand::new(dir.path().join("opencode")), lookup);
         let found = discover_with(&live, &paths, None, &owner).await.unwrap();
         assert_eq!(found.channel, "oc-next");
         // A preferred channel still wins over the TS binary's service.
-        register(&paths, "service.json", 1004, 300);
-        let live = server([ready(1001), ready(2002), ready(1004)]);
+        let latest = Live::new();
+        register(&paths, "service.json", 1004, latest.pid(), 300);
+        let live = server([ready(1001, v2.pid()), ready(2002, next.pid()), ready(1004, latest.pid())]);
         assert_eq!(discover_with(&live, &paths, None, &owner).await.unwrap().channel, "latest");
     }
 
@@ -402,9 +424,11 @@ mod tests {
     async fn no_match_takes_the_newest_and_a_version_match_decides_without_an_executable() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
-        register(&paths, "service-v2.json", 1001, 0);
-        register(&paths, "service-oc-next.json", 1002, 100);
-        let live = server([versioned(1001, "0.0.0-v2"), versioned(1002, "1.2.3")]);
+        let v2 = Live::new();
+        let next = Live::new();
+        register(&paths, "service-v2.json", 1001, v2.pid(), 0);
+        register(&paths, "service-oc-next.json", 1002, next.pid(), 100);
+        let live = server([versioned(1001, v2.pid(), "0.0.0-v2"), versioned(1002, next.pid(), "1.2.3")]);
         // A binary that prints `version` for `--version`.
         let printing = |version: &str| {
             let mut command = TsCommand::new("sh");
@@ -420,7 +444,7 @@ mod tests {
         assert_eq!(discover_with(&live, &paths, None, &owner).await.unwrap().channel, "oc-next");
         // One answering registration is taken without asking the binary.
         let owner = Owner::with_lookup(TsCommand::new("sh"), |_| panic!("looked up"));
-        let one = server([versioned(1002, "1.2.3")]);
+        let one = server([versioned(1002, next.pid(), "1.2.3")]);
         assert_eq!(discover_with(&one, &paths, None, &owner).await.unwrap().channel, "oc-next");
     }
 
@@ -428,10 +452,13 @@ mod tests {
     async fn prefers_the_env_channel_then_the_default_channel() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
-        register(&paths, "service.json", 1001, 50);
-        register(&paths, "service-oc-x.json", 1002, 100);
-        register(&paths, "service-oc-new.json", 1003, 0);
-        let all = server([ready(1001), ready(1002), ready(1003)]);
+        let latest = Live::new();
+        let env = Live::new();
+        let new = Live::new();
+        register(&paths, "service.json", 1001, latest.pid(), 50);
+        register(&paths, "service-oc-x.json", 1002, env.pid(), 100);
+        register(&paths, "service-oc-new.json", 1003, new.pid(), 0);
+        let all = server([ready(1001, latest.pid()), ready(1002, env.pid()), ready(1003, new.pid())]);
         assert_eq!(found(&all, &paths, Some("oc-x")).await.unwrap(), "oc-x");
         assert_eq!(found(&all, &paths, None).await.unwrap(), "latest");
         // `dev` shares `service.json`.
@@ -442,17 +469,20 @@ mod tests {
     async fn falls_back_to_the_newest_answering_registration() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
-        register(&paths, "service.json", 1001, 0);
-        register(&paths, "service-oc-old.json", 1002, 200);
-        register(&paths, "service-oc-dead.json", 1003, 10);
-        register(&paths, "service-oc-mid.json", 1004, 100);
+        let latest = Live::new();
+        let old = Live::new();
+        let mid = Live::new();
+        register(&paths, "service.json", 1001, latest.pid(), 0);
+        register(&paths, "service-oc-old.json", 1002, old.pid(), 200);
+        register(&paths, "service-oc-dead.json", 1003, DEAD_PID, 10);
+        register(&paths, "service-oc-mid.json", 1004, mid.pid(), 100);
         std::fs::write(paths.state.join("service.json.identity"), "{}").unwrap();
         std::fs::write(paths.state.join("service-oc-bad.json"), "{").unwrap();
-        let live = server([ready(1002), ready(1004)]);
+        let live = server([ready(1002, old.pid()), ready(1004, mid.pid())]);
         assert_eq!(found(&live, &paths, Some("oc-gone")).await.unwrap(), "oc-mid");
-        // The scan probes the dead and newer registration too, but takes the newest that answered.
+        // A dead registration is skipped without a probe; the live newer one is probed.
         let probed: Vec<String> = live.requests().into_iter().map(|(url, _)| url).collect();
-        assert!(probed.contains(&"http://127.0.0.1:1003/api/info".to_owned()));
+        assert!(!probed.contains(&"http://127.0.0.1:1003/api/info".to_owned()));
     }
 
     #[tokio::test]
@@ -460,10 +490,11 @@ mod tests {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
         assert_eq!(found(&Server::default(), &paths, None).await, Err(Missing { reason: None, pending: None }));
-        register(&paths, "service.json", 1001, 0);
+        let service = Live::new();
+        register(&paths, "service.json", 1001, service.pid(), 0);
         let failed = server([(
             "http://127.0.0.1:1001/api/info".to_owned(),
-            Reply::json(500, r#"{"version":"1.0.0","pid":1001}"#),
+            Reply::json(500, format!(r#"{{"version":"1.0.0","pid":{}}}"#, service.pid()).leak()),
         )]);
         assert_eq!(
             found(&failed, &paths, None).await,
@@ -476,10 +507,11 @@ mod tests {
     async fn a_starting_or_unresponsive_registration_is_pending() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
-        register(&paths, "service-oc-x.json", 1002, 0);
+        let x = Live::new();
+        register(&paths, "service-oc-x.json", 1002, x.pid(), 0);
         let starting = server([(
             "http://127.0.0.1:1002/api/info".to_owned(),
-            Reply::json(503, r#"{"version":"1.0.0","pid":1002}"#),
+            Reply::json(503, format!(r#"{{"version":"1.0.0","pid":{}}}"#, x.pid()).leak()),
         )]);
         assert_eq!(
             found(&starting, &paths, None).await,
@@ -497,10 +529,17 @@ mod tests {
             })
         );
         // A starting service anywhere wins over a failed one in a preferred registration.
-        register(&paths, "service.json", 1001, 0);
+        let latest = Live::new();
+        register(&paths, "service.json", 1001, latest.pid(), 0);
         let both = server([
-            ("http://127.0.0.1:1001/api/info".to_owned(), Reply::json(500, r#"{"version":"1.0.0","pid":1001}"#)),
-            ("http://127.0.0.1:1002/api/info".to_owned(), Reply::json(503, r#"{"version":"1.0.0","pid":1002}"#)),
+            (
+                "http://127.0.0.1:1001/api/info".to_owned(),
+                Reply::json(500, format!(r#"{{"version":"1.0.0","pid":{}}}"#, latest.pid()).leak()),
+            ),
+            (
+                "http://127.0.0.1:1002/api/info".to_owned(),
+                Reply::json(503, format!(r#"{{"version":"1.0.0","pid":{}}}"#, x.pid()).leak()),
+            ),
         ]);
         let missing = found(&both, &paths, None).await.unwrap_err();
         assert_eq!(missing.pending, Some(paths.state.join("service-oc-x.json")));

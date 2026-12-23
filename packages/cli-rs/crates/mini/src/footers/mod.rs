@@ -11,8 +11,7 @@ pub mod subagent;
 use opencode_api::generated::{
     FormID, FormInfo, FormListInput, PermissionAskedData, PermissionListInput, PermissionReplyInput, PermissionRequest,
     SessionFormCancelInput, SessionFormListInput, SessionFormReplyInput, SessionGetInput, SessionID,
-    SessionInboxListInput, SessionInfo, SessionInterruptInput, SessionListInput, SessionListInputOrder,
-    SessionMessageGetInput,
+    SessionInboxListInput, SessionInfo, SessionListInput, SessionListInputOrder, SessionMessageGetInput,
 };
 use opencode_local::cli_config::Visibility;
 use opencode_tui_ui::keymap::{KeymapLayer, TuiCommand};
@@ -806,17 +805,55 @@ impl Inner {
         true
     }
 
-    fn interrupt_subagent(self: &Rc<Self>) {
-        let (Some(tab), Some(target)) = (self.selected_tab(), self.target.borrow().clone()) else { return };
+    fn interrupt_subagent(self: &Rc<Self>, roots: Vec<String>) {
+        let Some(target) = self.target.borrow().clone() else { return };
+        if roots.is_empty() {
+            self.notice("no running subagents");
+            return;
+        }
+        let timeout = crate::subagents::STOP_TIMEOUT;
+        self.app.spawn(
+            async move { crate::subagents::stop_trees(&target.client, &roots, timeout).await },
+            bind!(self, |inner, _, outcome| {
+                if let Some(failure) = outcome.failure() {
+                    log::warn!("mini subagent interrupt failed: {failure}");
+                    inner.notice(&format!("subagent interrupt failed: {failure}"));
+                    return;
+                }
+                let count = outcome.interrupted.len();
+                let plural = if count == 1 { "" } else { "s" };
+                inner.notice(&format!("interrupted {count} subagent{plural}"));
+            }),
+        );
+    }
+
+    /// The inspector's `composer.subagent.interrupt`: stop the selected child and everything below it.
+    fn interrupt_selected_subagent(self: &Rc<Self>) {
+        let Some(tab) = self.selected_tab() else { return };
         if tab.status != Status::Running {
             return;
         }
-        let input = SessionInterruptInput { session_id: SessionID(tab.session_id), resume: None };
-        self.app.spawn(async move { target.client.session_interrupt(&input).await }, |_, result| {
-            if let Err(error) = result {
-                log::warn!("mini subagent interrupt failed: {error}");
-            }
-        });
+        self.interrupt_subagent(vec![tab.session_id]);
+    }
+
+    /// `composer.subagent.interrupt` in the subagent panel: stop the highlighted running child, else every running
+    /// child listed there.
+    fn interrupt_panel_subagent(self: &Rc<Self>) {
+        let selected =
+            self.state.borrow().panel.as_ref().and_then(|panel| panel.selected()).map(|entry| entry.action.clone());
+        let tabs = self.state.borrow().tabs.clone();
+        let selected = match selected {
+            Some(Pick::Subagent(id)) => tabs
+                .iter()
+                .find(|tab| tab.session_id == id && tab.status == Status::Running)
+                .map(|tab| tab.session_id.clone()),
+            _ => None,
+        };
+        let roots = match selected {
+            Some(id) => vec![id],
+            None => tabs.iter().filter(|tab| tab.status == Status::Running).map(|tab| tab.session_id.clone()).collect(),
+        };
+        self.interrupt_subagent(roots);
     }
 
     fn paint_inspector(&self, width: u16, rows: u16) {
@@ -1291,7 +1328,9 @@ impl Inner {
         }
         if route == Route::Subagents {
             let shown = if running_only { "inactive" } else { "active" };
-            panel.hint = Some(format!("tab show {shown}"));
+            let stop = shortcut("composer.subagent.interrupt");
+            let parts = [stop.map(|key| format!("{key} stop")), Some(format!("tab show {shown}"))];
+            panel.hint = Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" · "));
         }
         panel.set_entries(entries, rows);
         if opening {
@@ -2207,7 +2246,7 @@ fn install_layers(inner: &Rc<Inner>) {
         ])
         .enabled(when(|inner| composer(inner) && !inner.state.borrow().tabs.is_empty())),
         KeymapLayer::new(vec![
-            TuiCommand::new("composer.subagent.interrupt", run(Inner::interrupt_subagent))
+            TuiCommand::new("composer.subagent.interrupt", run(Inner::interrupt_selected_subagent))
                 .title("Interrupt subagent")
                 .group("Session"),
         ])
@@ -2216,6 +2255,13 @@ fn install_layers(inner: &Rc<Inner>) {
                 && inner.shows_route()
                 && inner.selected_tab().is_some_and(|tab| tab.status == Status::Running)
         }))
+        .priority(1),
+        KeymapLayer::new(vec![
+            TuiCommand::new("composer.subagent.interrupt", run(Inner::interrupt_panel_subagent))
+                .title("Interrupt subagent")
+                .group("Session"),
+        ])
+        .enabled(when(|inner| route(inner) == Some(Route::Subagents) && inner.running() > 0))
         .priority(1),
         KeymapLayer::new(keys(&["escape", "tab", "up", "k", "down", "j", "pageup", "pagedown"], Inner::inspector_key))
             .enabled(when(|inner| route(inner) == Some(Route::Inspector) && inner.shows_route()))

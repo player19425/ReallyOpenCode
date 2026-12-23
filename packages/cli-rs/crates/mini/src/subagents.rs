@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 
 use indexmap::{IndexMap, IndexSet};
 use opencode_api::generated::{
-    FormInfo, PromptFileAttachment, SessionInboxInfo, SessionInboxItem, SessionInfo,
+    ExperimentalJobCancelInput, ExperimentalJobListInput, FormInfo, JobStatus, PromptFileAttachment, SessionID,
+    SessionInboxInfo, SessionInboxItem, SessionInfo, SessionInterruptInput, SessionListInput, SessionListInputOrder,
     SessionMessageAssistantContentItem as ContentItem, SessionMessageAssistantToolState as ToolPartState,
     SessionMessageAssistantToolTime, SessionMessageToolStateCompleted, SessionMessageToolStateError,
     SessionMessageToolStateRunning, SessionMessageToolStateStreaming, tag,
@@ -27,6 +28,168 @@ const DISCOVERY_CONCURRENCY: usize = 8;
 const RETRY_INITIAL_MS: u64 = 50;
 const RETRY_MAX_MS: u64 = 2_000;
 const FALLBACK_LABEL: &str = "Subagent";
+/// Bound on one interactive stop of a session tree: listing active sessions, descendants, and jobs, then
+/// interrupting and cancelling them.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What stopping a session tree did, and what failed along the way.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// Sessions asked to interrupt, deepest first.
+    pub interrupted: Vec<String>,
+    /// Running jobs asked to cancel.
+    pub cancelled_jobs: Vec<String>,
+    /// Failures to show the user instead of leaving only a log line.
+    pub errors: Vec<String>,
+    /// The whole operation passed [`STOP_TIMEOUT`] before finishing.
+    pub timed_out: bool,
+}
+
+impl StopOutcome {
+    /// Whether anything was asked to stop.
+    pub fn stopped(&self) -> bool {
+        !self.interrupted.is_empty() || !self.cancelled_jobs.is_empty()
+    }
+
+    /// The user-visible failure: the timeout or the first error, if any.
+    pub fn failure(&self) -> Option<String> {
+        if self.timed_out {
+            return Some("stop timed out".to_owned());
+        }
+        self.errors.first().cloned()
+    }
+}
+
+/// Stops `root`, its running descendants, and their running jobs. `resume` applies to `root` itself; descendants are
+/// interrupted without it. Failures and the timeout bound come back in the outcome for the caller to report.
+pub async fn stop_tree(client: &Client, root: &str, resume: Option<bool>, timeout: Duration) -> StopOutcome {
+    stop_trees_with(client, &[root.to_owned()], resume, timeout).await
+}
+
+/// Stops every running session under `roots`, plus their running jobs.
+pub async fn stop_trees(client: &Client, roots: &[String], timeout: Duration) -> StopOutcome {
+    stop_trees_with(client, roots, None, timeout).await
+}
+
+async fn stop_trees_with(client: &Client, roots: &[String], resume: Option<bool>, timeout: Duration) -> StopOutcome {
+    let mut outcome = StopOutcome::default();
+    match tokio::time::timeout(timeout, stop_trees_inner(client, roots, resume, &mut outcome)).await {
+        Ok(()) => {}
+        Err(_) => {
+            outcome.timed_out = true;
+            log::warn!("mini stop timed out after {} ms", timeout.as_millis());
+        }
+    }
+    outcome
+}
+
+async fn stop_trees_inner(client: &Client, roots: &[String], resume: Option<bool>, outcome: &mut StopOutcome) {
+    let active = match client.session_active().await {
+        Ok(active) => Some(active),
+        Err(error) => {
+            outcome.errors.push(format!("could not read active sessions: {}", error.tui_message()));
+            None
+        }
+    };
+    let mut nodes: Vec<(String, usize)> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    for root in roots {
+        if visited.insert(root.clone()) {
+            queue.push_back((root.clone(), 0));
+        }
+    }
+    while let Some((owner, depth)) = queue.pop_front() {
+        nodes.push((owner.clone(), depth));
+        if nodes.len() >= FAMILY_LIMIT {
+            continue;
+        }
+        let remaining = FAMILY_LIMIT - nodes.len();
+        let input = SessionListInput {
+            parent_id: Some(Some(SessionID(owner.clone()))),
+            limit: Some(remaining as i64),
+            order: Some(SessionListInputOrder::Desc),
+            ..SessionListInput::default()
+        };
+        match client.session_list(&input).await {
+            Ok(page) => {
+                for session in page.data {
+                    if visited.len() >= FAMILY_LIMIT {
+                        break;
+                    }
+                    let id = session.id.0;
+                    if visited.insert(id.clone()) {
+                        queue.push_back((id, depth + 1));
+                    }
+                }
+            }
+            Err(error) if unavailable(&error) => {}
+            Err(error) => outcome.errors.push(format!("could not list children of {owner}: {}", error.tui_message())),
+        }
+    }
+    let active = active.as_ref();
+    let mut targets: Vec<(usize, String)> = nodes
+        .iter()
+        .filter(|(id, _)| roots.contains(id) || active.is_some_and(|active| active.contains_key(id)))
+        .map(|(id, depth)| (*depth, id.clone()))
+        .collect();
+    // Deepest first, so a child stops before the parent that owns it; roots come last.
+    targets.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+    for (_, id) in &targets {
+        let input = SessionInterruptInput {
+            session_id: SessionID(id.clone()),
+            resume: roots.contains(id).then_some(resume).flatten(),
+        };
+        match client.session_interrupt(&input).await {
+            Ok(_) => outcome.interrupted.push(id.clone()),
+            Err(error) if unavailable(&error) => {}
+            Err(error) => outcome.errors.push(format!("could not interrupt {id}: {}", error.tui_message())),
+        }
+    }
+    let mut jobs: Vec<String> = Vec::new();
+    for root in roots {
+        let input = ExperimentalJobListInput {
+            session_id: Some(SessionID(root.clone())),
+            status: Some(JobStatus::Running),
+            descendants: Some(true),
+            ..ExperimentalJobListInput::default()
+        };
+        match client.experimental_job_list(&input).await {
+            Ok(list) => {
+                for job in list {
+                    if job.status() == Some(&JobStatus::Running) {
+                        let id = job.id().to_owned();
+                        if !id.is_empty() && !jobs.contains(&id) {
+                            jobs.push(id);
+                        }
+                    }
+                }
+            }
+            Err(error) if unavailable(&error) => {}
+            Err(error) => outcome.errors.push(format!("could not list jobs of {root}: {}", error.tui_message())),
+        }
+    }
+    for id in jobs {
+        let input = ExperimentalJobCancelInput { id: id.clone(), quiet: None };
+        match client.experimental_job_cancel(&input).await {
+            Ok(()) => outcome.cancelled_jobs.push(id),
+            Err(error) if unavailable(&error) => {}
+            Err(error) => outcome.errors.push(format!("could not cancel job {id}: {}", error.tui_message())),
+        }
+    }
+}
+
+/// A server without the newer routes answers 404 or the wrong content type; stopping is best effort there.
+fn unavailable(error: &opencode_api::error::Error) -> bool {
+    matches!(
+        error,
+        opencode_api::error::Error::UnexpectedStatus { status: 404 }
+            | opencode_api::error::Error::Status { status: 404, .. }
+            | opencode_api::error::Error::UnsupportedContentType(_)
+    ) || error
+        .declared()
+        .is_some_and(|declared| declared.status == 404 || declared.tag.as_deref() == Some("SessionNotFoundError"))
+}
 
 /// `FooterSubagentTab["status"]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1259,5 +1422,83 @@ mod tests {
         tracker.set_thinking(true);
         tracker.foreign(&reasoning(1, "Shown"));
         assert_eq!(texts(&tracker, "ses_a"), [(EntryKind::Reasoning, "Thinking: Shown".into())]);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_tree_interrupts_running_descendants_and_cancels_jobs() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use opencode_api::memory::{Memory, Route};
+
+        let parent = |id: &str, limit: usize| {
+            BTreeMap::from([
+                ("limit".to_owned(), vec![limit.to_string()]),
+                ("order".to_owned(), vec!["desc".to_owned()]),
+                ("parentID".to_owned(), vec![id.to_owned()]),
+            ])
+        };
+        let listed = |id: &str, parent_id: &str| {
+            json!({ "data": [{
+                "id": id, "parentID": parent_id, "projectID": "proj", "agent": "explore",
+                "title": id, "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 }, "location": { "directory": "/tmp" },
+            }], "cursor": {} })
+        };
+        let route = |method: &str, path: &str, query: Option<BTreeMap<String, Vec<String>>>, body: Value| {
+            let route = Route::json(method, path, 200, &body);
+            match query {
+                Some(query) => route.with_query(query),
+                None => route,
+            }
+        };
+        let job = json!({
+            "kind": "shell", "id": "job_shell", "sessionID": "ses_root", "status": "running",
+            "time": { "started": 1 }, "shellID": "sh_1", "command": "sleep 60",
+        });
+        let memory = Memory::new(vec![
+            route(
+                "GET",
+                "/api/session/active",
+                None,
+                json!({ "data": {
+                    "ses_root": { "type": "running" },
+                    "ses_child": { "type": "running" },
+                    "ses_grandchild": { "type": "running" },
+                } }),
+            ),
+            route("GET", "/api/session", Some(parent("ses_root", 99)), listed("ses_child", "ses_root")),
+            route("GET", "/api/session", Some(parent("ses_child", 98)), listed("ses_grandchild", "ses_child")),
+            route("GET", "/api/session", Some(parent("ses_grandchild", 97)), json!({ "data": [], "cursor": {} })),
+            route("POST", "/api/session/:id/interrupt", None, json!({ "interrupted": true })),
+            route("GET", "/api/experimental/job", None, json!({ "data": [job] })),
+            Route::body("POST", "/api/experimental/job/:id/cancel", 204, None, ""),
+        ]);
+        let client = Client::with_transport("http://test", Arc::new(memory.clone())).unwrap();
+
+        let outcome = stop_tree(&client, "ses_root", Some(true), Duration::from_secs(1)).await;
+
+        assert_eq!(
+            outcome.interrupted,
+            vec!["ses_grandchild".to_owned(), "ses_child".to_owned(), "ses_root".to_owned()]
+        );
+        assert_eq!(outcome.cancelled_jobs, vec!["job_shell".to_owned()]);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(!outcome.timed_out);
+        let requests = memory.requests();
+        let interrupts = |id: &str| {
+            requests
+                .iter()
+                .find(|request| request.method == "POST" && request.path == format!("/api/session/{id}/interrupt"))
+                .unwrap()
+        };
+        assert_eq!(interrupts("ses_root").query.get("resume"), Some(&vec!["true".to_owned()]));
+        assert!(interrupts("ses_child").query.get("resume").is_none());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.method == "POST" && request.path == "/api/experimental/job/job_shell/cancel")
+        );
     }
 }

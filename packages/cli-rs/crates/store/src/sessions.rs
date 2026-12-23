@@ -109,6 +109,9 @@ pub(crate) struct Session {
     pub(crate) job_read: Option<Overlay<JobInfo>>,
     /// Highest `durable.seq` seen on a compaction settlement, so replays cannot duplicate or settle the next one.
     pub(crate) compaction_seq: Option<i64>,
+    /// A shutdown interruption's local idle marker, which the server does not project; a head read that replaces
+    /// the transcript would drop it, so it is restored while it remains the newest settlement.
+    pub(crate) local_idle: Option<SessionMessageIdle>,
     /// Live events add no rows while no transcript is loaded or read: a subagent nobody opened, or an evicted session.
     pub(crate) unfollowed: bool,
 }
@@ -245,6 +248,7 @@ impl Session {
             job_tree,
             job_read,
             compaction_seq,
+            local_idle,
             unfollowed: _,
         } = self;
         matches!(life, Life::Known)
@@ -269,6 +273,7 @@ impl Session {
             && job_tree.is_none()
             && job_read.is_none()
             && compaction_seq.is_none()
+            && local_idle.is_none()
     }
 }
 
@@ -559,6 +564,7 @@ impl State {
         session.head_read = None;
         session.compaction_seq = None;
         session.transcript = None;
+        session.local_idle = None;
         (session.cursor, session.cursor_asc, session.newer) = (None, false, None);
         (session.cuts, session.reattaching, session.window_read) = (Vec::new(), false, 0);
         session.anchored = Anchor::None;
@@ -615,6 +621,7 @@ impl State {
         session.message_load = None;
         session.head_read = None;
         session.compaction_seq = None;
+        session.local_idle = None;
         (session.cursor, session.cursor_asc, session.newer) = (None, false, None);
         (session.cuts, session.reattaching, session.window_read) = (Vec::new(), false, 0);
         session.anchored = Anchor::None;
@@ -674,6 +681,15 @@ impl State {
     /// True when a session read is worth revalidating: its info is loaded or a read is active.
     fn known(&self, id: &SessionID) -> bool {
         self.session(id).is_some() || self.has_read(Read::Session(id.as_str(), SessionRead::Info))
+    }
+
+    /// Re-inserts a session's local shutdown idle marker when a transcript read replaced the row the server does
+    /// not project.
+    pub(crate) fn restore_local_idle(&mut self, session: &SessionID) {
+        let Some(marker) = self.sessions.get(session).and_then(|record| record.local_idle.clone()) else { return };
+        if self.transcript(session).is_some_and(|transcript| !transcript.contains(marker.id.as_str())) {
+            self.upsert_message(session, SessionMessageInfo::Idle(marker));
+        }
     }
 
     /// Reads the session's info again where a read is worth it; also on `session.viewed`.
@@ -832,6 +848,9 @@ impl State {
 
     pub(crate) fn on_execution_started(&mut self, id: &SessionID, effects: &mut Vec<Effect>) {
         self.set_status(id, SessionStatus::Running);
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.local_idle = None;
+        }
         // Revalidate so `time.busy` follows the projected execution start.
         self.revalidate(id, effects);
     }
@@ -840,17 +859,27 @@ impl State {
         &mut self,
         event_id: &EventID,
         created: f64,
+        metadata: Option<IndexMap<String, serde_json::Value>>,
         id: &SessionID,
         outcome: Outcome,
         effects: &mut Vec<Effect>,
     ) {
         self.set_status(id, SessionStatus::Idle);
         self.clear_retry(id);
-        let (outcome, error) = match outcome {
-            Outcome::Interrupted { shutdown: true } => return,
-            Outcome::Succeeded => (SessionInfoOutcome::Succeeded, None),
-            Outcome::Failed(error) => (SessionInfoOutcome::Failed, Some(error.clone())),
-            Outcome::Interrupted { .. } => (SessionInfoOutcome::Interrupted, None),
+        let (outcome, error, shutdown) = match outcome {
+            Outcome::Succeeded => (SessionInfoOutcome::Succeeded, None, false),
+            Outcome::Failed(error) => (SessionInfoOutcome::Failed, Some(error.clone()), false),
+            Outcome::Interrupted { shutdown } => (SessionInfoOutcome::Interrupted, None, shutdown),
+        };
+        // A shutdown interruption keeps the server's running job row for restart continuity and projects no idle
+        // marker, so this local marker is the transcript's terminal boundary. Keep its reason visible without
+        // duplicating the synthetic idle a normal interruption gets from the server.
+        let metadata = match (shutdown, metadata) {
+            (true, mut metadata) => {
+                metadata.get_or_insert_default().insert("reason".into(), serde_json::Value::String("shutdown".into()));
+                metadata
+            }
+            (false, metadata) => metadata,
         };
         self.end_subagent_jobs(id);
         // Mirror the projected idle marker so turn boundaries match before the next read.
@@ -859,9 +888,15 @@ impl State {
             r#type: tag::Idle,
             outcome,
             error,
-            metadata: None,
+            metadata,
             time: SessionInboxUserTime { created },
         };
+        if shutdown {
+            let key = self.sessions.entry(id);
+            self.sessions[key].local_idle = Some(row.clone());
+        } else if let Some(session) = self.sessions.get_mut(id) {
+            session.local_idle = None;
+        }
         self.insert_message(id, SessionMessageInfo::Idle(row));
         if self.has_live_tool(id) {
             self.invalidate(Read::Session(id.as_str(), SessionRead::Messages));
@@ -1016,7 +1051,8 @@ impl State {
     }
 
     /// Reconciles session status with the `session.active` snapshot of connection `token`. Status events received
-    /// during the read supersede the snapshot; a snapshot of an older connection is ignored.
+    /// during the read supersede the snapshot; a snapshot of an older connection is ignored. A transient failure
+    /// keeps the in-flight snapshot so the driver retries it instead of leaving old running statuses stale.
     pub(crate) fn complete_active(
         &mut self,
         token: u64,
@@ -1025,8 +1061,8 @@ impl State {
     ) {
         let active = match result {
             Ok(active) => active,
-            Err(_) => {
-                if self.active_updates.as_ref().is_some_and(|(current, _)| *current == token) {
+            Err(error) => {
+                if !is_transient(&error) && self.active_updates.as_ref().is_some_and(|(current, _)| *current == token) {
                     self.active_updates = None;
                 }
                 return;
@@ -1037,6 +1073,11 @@ impl State {
             self.active_updates = Some((current, updates));
             return;
         }
+        // Status events that ended an execution during the read already settled that session's transcript and jobs.
+        let terminal: HashSet<SessionID> = updates
+            .iter()
+            .filter_map(|(id, status)| matches!(status, Some(SessionStatus::Idle)).then(|| id.clone()))
+            .collect();
         let mut snapshot: HashMap<SessionID, SessionStatus> =
             active.into_keys().map(|id| (SessionID(id), SessionStatus::Running)).collect();
         for (id, status) in updates {
@@ -1045,8 +1086,20 @@ impl State {
                 None => snapshot.remove(&id),
             };
         }
+        let mut stale = Vec::new();
         for (key, session) in self.sessions.entries_mut() {
-            let status = snapshot.remove(&session.id);
+            let was_running = session.status == Some(SessionStatus::Running);
+            let reconcile = was_running && !terminal.contains(&session.id) && session.life.deleted().is_none();
+            let status = match snapshot.remove(&session.id) {
+                Some(status) => Some(status),
+                // A running session absent from the new snapshot was stopped by a server restart while this
+                // client saw no terminal event: settle it locally like a terminal event would.
+                None if reconcile => Some(SessionStatus::Idle),
+                None => None,
+            };
+            if reconcile && status == Some(SessionStatus::Idle) {
+                stale.push(session.id.clone());
+            }
             if session.status != status {
                 session.status = status;
                 self.log.touch(session, key, Touched::STATUS);
@@ -1058,6 +1111,16 @@ impl State {
             self.sessions[key].status = Some(status);
             self.touch_key(key, Touched::STATUS);
         }
+        for id in stale {
+            self.end_subagent_jobs(&id);
+            if self.has_live_tool(&id) || self.sessions.get(&id).is_some_and(|session| session.transcript.is_some()) {
+                self.invalidate(Read::Session(id.as_str(), SessionRead::Messages));
+                effects.push(Effect::Messages(id.clone()));
+            }
+            self.invalidate(Read::Session(id.as_str(), SessionRead::Jobs));
+            effects.push(Effect::Jobs(id.clone()));
+            self.revalidate(&id, effects);
+        }
         // Sessions created before this connection never delivered `session.created`;
         // without their info a running child never joins its root's family.
         let unknown = self
@@ -1066,6 +1129,16 @@ impl State {
             .filter(|session| session.status == Some(SessionStatus::Running) && session.info.is_none())
             .map(|session| Effect::Session(session.id.clone()));
         effects.extend(unknown);
+    }
+}
+
+/// A failure worth retrying for a reconnect snapshot: transport loss or a server-side status.
+pub(crate) fn is_transient(error: &Error) -> bool {
+    match &**error {
+        opencode_api::error::Error::Transport(_) => true,
+        opencode_api::error::Error::UnexpectedStatus { status } => *status >= 500,
+        opencode_api::error::Error::Status { status, .. } => *status >= 500,
+        _ => false,
     }
 }
 

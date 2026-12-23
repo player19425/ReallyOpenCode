@@ -111,6 +111,23 @@ pub fn show(tui: &Tui) {
                         app.defer(bind!(tui, |tui, _| crate::dialogs::rename::show(&tui, id, initial)));
                     }),
                 ),
+                SelectAction {
+                    bind: Some("ctrl+s".to_owned()),
+                    hidden_when: Some(Rc::new(bind!(weak, |list, option: Option<&SelectOption<SessionID>>| {
+                        let Some(tui) = list.tui.upgrade() else { return true };
+                        let Some(option) = option else { return true };
+                        !tui.data.read(|state| {
+                            let family = crate::subagents::Family::read(state, &option.value);
+                            family.working(state, option.value.as_str())
+                                || family.working_below(state, option.value.as_str()) > 0
+                        })
+                    }))),
+                    ..SelectAction::new(
+                        "session.stop",
+                        "stop",
+                        bind!(weak, |list, option: &SelectOption<SessionID>| list.stop(&option.value)),
+                    )
+                },
             ];
             props.bindings = vec![
                 TuiCommand::inline("ctrl+a", bind!(weak, |list, _, _| list.toggle_all_projects()))
@@ -339,6 +356,36 @@ impl List {
                 list.refresh();
             }),
         );
+    }
+
+    fn stop(self: &Rc<Self>, id: &SessionID) {
+        let Some(tui) = self.tui.upgrade() else { return };
+        let plan = crate::subagents::stop_tree(&tui, id);
+        if !plan.pending() {
+            return;
+        }
+        let title = self
+            .session_title(&tui, id)
+            .map(|title| crate::subagents::cut(&title, 40))
+            .unwrap_or_else(|| crate::subagents::cut(id.as_str(), 40));
+        tui.toasts.show(ToastOptions::new(Variant::Info, format!("Stopping {title}")));
+        let failed = title.clone();
+        tui.app.spawn(
+            plan.run(&tui),
+            bind!(tui, |tui, _, report: crate::subagents::StopReport| {
+                if report.failed > 0 {
+                    log::warn!("failed to stop {failed}: {} operation(s) failed", report.failed);
+                    tui.toasts.show(
+                        ToastOptions::new(
+                            Variant::Error,
+                            format!("Failed to stop {failed}: {} operation(s) failed", report.failed),
+                        )
+                        .duration(Duration::from_millis(5000)),
+                    );
+                }
+            }),
+        );
+        self.refresh_later();
     }
 
     /// Refreshes after the current select handler returns.

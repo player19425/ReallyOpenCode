@@ -149,7 +149,16 @@ fn turn_translation() {
                 "session.execution.interrupted",
                 json!({ "sessionID": ROOT, "reason": "shutdown" }),
             )]),
-            json!({ "terminal": "interrupted", "response": { "stopReason": "cancelled" } }),
+            json!({
+                "terminal": "interrupted",
+                "response": { "stopReason": "cancelled", "_meta": { "opencode/interruption": { "reason": "shutdown" } } },
+            }),
+        ),
+        (
+            "keeps a user interruption's meta empty",
+            false,
+            live(vec![durable_event("session.execution.interrupted", json!({ "sessionID": ROOT, "reason": "user" }))]),
+            json!({ "terminal": "interrupted", "response": { "stopReason": "cancelled", "_meta": {} } }),
         ),
         (
             "ends an aborted execution with cancelled and no error",

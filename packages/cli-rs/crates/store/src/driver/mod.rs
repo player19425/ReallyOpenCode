@@ -23,6 +23,7 @@ use crate::changes::Dirty;
 use crate::core::{Completion, Delta, Effect, Ticket};
 use crate::payload::{Kind, Payload, Wanted};
 use crate::reads::{Read, Start};
+use crate::sessions::is_transient;
 use crate::state::{Error, MESSAGE_PAGE, Options, State, is_tag, session_not_found};
 
 mod requests;
@@ -73,6 +74,8 @@ struct Inner {
     deltas: Deltas,
     /// False while the event connection is not connected; follow-up reads are skipped then.
     online: Cell<bool>,
+    /// Consecutive transient failures of the `session.active` snapshot, for retry backoff.
+    active_retry: Cell<u32>,
     /// The buffer adjacent deltas that came as JSON join in, kept between batches.
     joined: Cell<String>,
     disposed: Cell<bool>,
@@ -117,6 +120,7 @@ impl Data {
                 signals: RefCell::default(),
                 deltas: Deltas::default(),
                 online: Cell::new(true),
+                active_retry: Cell::default(),
                 joined: Cell::default(),
                 disposed: Cell::new(false),
                 on_error: RefCell::new(None),
@@ -424,10 +428,46 @@ impl Data {
 
     /// Completes `completion`, where `release` drops the task it ends, and begins the reads it asks for.
     pub(crate) fn complete(&self, completion: Completion, release: impl FnOnce(&mut Tasks)) {
+        let active = match &completion {
+            Completion::Active(token, result) => Some((*token, result.as_ref().err().is_some_and(is_transient))),
+            _ => None,
+        };
         self.write_effects(|store, effects| {
             let Store { state, tasks } = store;
             state.complete(completion, effects);
             release(tasks);
+        });
+        match active {
+            Some((token, true)) => self.retry_active(token),
+            Some((_, false)) => self.inner.active_retry.set(0),
+            None => {}
+        }
+    }
+
+    /// Retries a transiently failed `session.active` snapshot with bounded backoff, if its connection token is
+    /// still the current one and the store is online.
+    fn retry_active(&self, token: u64) {
+        if !self.live() {
+            return;
+        }
+        let attempt = self.inner.active_retry.get();
+        self.inner.active_retry.set(attempt.saturating_add(1));
+        let delay = Duration::from_millis(50u64 << attempt.min(4));
+        let remote = self.remote();
+        self.runtime().spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = remote
+                .post(move |data| {
+                    if !data.live() {
+                        return;
+                    }
+                    let current =
+                        data.read(|state| state.active_updates.as_ref().is_some_and(|(current, _)| *current == token));
+                    if current {
+                        data.run(vec![Effect::Active(token)]);
+                    }
+                })
+                .await;
         });
     }
 

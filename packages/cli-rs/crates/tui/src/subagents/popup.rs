@@ -775,9 +775,28 @@ impl Popup {
         }
         self.state.borrow_mut().armed = None;
         let Some(Key::Session(id)) = &row.key else { return };
-        let below = super::stop_tree(&tui, id);
-        let extra = if below > 0 { format!(" + {below} below") } else { String::new() };
-        tui.toasts.show(ToastOptions::new(Variant::Info, format!("Stopping {}{extra}", cut(&row.title, 40))));
+        let plan = super::stop_tree(&tui, id);
+        let extra = if plan.below > 0 { format!(" + {} below", plan.below) } else { String::new() };
+        let title = cut(&row.title, 40);
+        tui.toasts.show(ToastOptions::new(Variant::Info, format!("Stopping {title}{extra}")));
+        if plan.pending() {
+            let failed = title.clone();
+            tui.app.spawn(
+                plan.run(&tui),
+                bind!(tui, |tui, _, report: super::StopReport| {
+                    if report.failed > 0 {
+                        log::warn!("failed to stop {failed}: {} operation(s) failed", report.failed);
+                        tui.toasts.show(
+                            ToastOptions::new(
+                                Variant::Error,
+                                format!("Failed to stop {failed}: {} operation(s) failed", report.failed),
+                            )
+                            .duration(Duration::from_millis(5000)),
+                        );
+                    }
+                }),
+            );
+        }
         self.draw();
     }
 

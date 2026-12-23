@@ -11,7 +11,8 @@ mod tree;
 use std::collections::HashSet;
 
 use opencode_api::generated::{
-    JobInfo, ModelRef, SessionInfo, SessionInfoOutcome, SessionInterruptInput, SessionMessageShellStatus,
+    ExperimentalJobCancelInput, JobInfo, ModelRef, SessionInfo, SessionInfoOutcome, SessionInterruptInput,
+    SessionMessageShellStatus,
 };
 use opencode_store::{SessionStatus, State};
 use regex::Regex;
@@ -404,19 +405,155 @@ pub fn width(text: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(text)
 }
 
-/// Stops `id` and everything running below it, deepest first (HTTP interrupt does not cascade), and cancels their
-/// jobs. Returns how many sessions below it were working, the `+ N below` the arming said.
-pub fn stop_tree(tui: &Tui, id: &SessionID) -> usize {
-    let (running, below, cancels) = tui.data.read(|state| {
-        let family = Family::read(state, id);
-        let scope: Vec<&str> = std::iter::once(id.as_str()).chain(family.subtree(id.as_str())).collect();
-        let mut running: Vec<(usize, SessionID)> = scope
-            .iter()
-            .filter(|member| state.status(*member) == SessionStatus::Running)
-            .map(|member| (ancestors(state, &SessionID((*member).to_owned())).len(), SessionID((*member).to_owned())))
+/// How long each interrupt or job cancel a stop sends may take, so one stuck call does not hold up the rest.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a stop of a session tree did: how many sessions below the target were working, and how many operations
+/// succeeded or failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StopReport {
+    pub below: usize,
+    pub interrupted: usize,
+    pub cancelled: usize,
+    pub failed: usize,
+}
+
+/// The sessions to interrupt, deepest first, and the jobs to cancel for stopping one session tree.
+pub struct StopPlan {
+    /// Working sessions below the target.
+    pub below: usize,
+    sessions: Vec<SessionID>,
+    jobs: Vec<String>,
+}
+
+impl StopPlan {
+    /// Whether there is an operation to run.
+    pub fn pending(&self) -> bool {
+        !self.sessions.is_empty() || !self.jobs.is_empty()
+    }
+
+    /// Does not interrupt `session` itself, for a caller that handles it separately (the root prompt's take-back
+    /// interrupt); jobs still cancel.
+    pub fn without_session(mut self, session: &SessionID) -> Self {
+        self.sessions.retain(|member| member != session);
+        self
+    }
+
+    /// Interrupts every session and cancels every job concurrently, each bounded by [`STOP_TIMEOUT`]. Failures are
+    /// logged and counted instead of stopping the rest.
+    pub fn run(self, tui: &Tui) -> impl std::future::Future<Output = StopReport> + Send + 'static {
+        let client = tui.data.client().clone();
+        let interrupts: Vec<(SessionID, _)> = self
+            .sessions
+            .into_iter()
+            .map(|session| {
+                let client = client.clone();
+                let target = session.clone();
+                let request = async move {
+                    let input = SessionInterruptInput { session_id: target, resume: None };
+                    client.session_interrupt(&input).await
+                };
+                (session, request)
+            })
             .collect();
-        running.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+        let cancels: Vec<(String, _)> = self
+            .jobs
+            .into_iter()
+            .map(|id| {
+                let client = client.clone();
+                let target = id.clone();
+                let cancel = async move {
+                    let input = ExperimentalJobCancelInput { id: target, quiet: None };
+                    client.experimental_job_cancel(&input).await.map_err(|error| error.to_string())
+                };
+                (id, cancel)
+            })
+            .collect();
+        let below = self.below;
+        async move {
+            let (interrupts, cancels) = futures_util::future::join(
+                futures_util::future::join_all(interrupts.into_iter().map(|(session, request)| async move {
+                    match tokio::time::timeout(STOP_TIMEOUT, request).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(error)) => Err(format!("interrupt {}: {error}", session.0)),
+                        Err(_) => Err(format!("interrupt {}: timed out", session.0)),
+                    }
+                })),
+                futures_util::future::join_all(cancels.into_iter().map(|(id, cancel)| async move {
+                    match tokio::time::timeout(STOP_TIMEOUT, cancel).await {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(error)) => Err(format!("cancel job {id}: {error}")),
+                        Err(_) => Err(format!("cancel job {id}: timed out")),
+                    }
+                })),
+            )
+            .await;
+            let mut report = StopReport { below, ..StopReport::default() };
+            for result in interrupts {
+                match result {
+                    Ok(()) => report.interrupted += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        log::warn!("failed to {error}");
+                    }
+                }
+            }
+            for result in cancels {
+                match result {
+                    Ok(()) => report.cancelled += 1,
+                    Err(error) => {
+                        report.failed += 1;
+                        log::warn!("failed to {error}");
+                    }
+                }
+            }
+            report
+        }
+    }
+}
+
+/// Stops `id` and everything running below it, deepest first (HTTP interrupt does not cascade), and cancels their
+/// jobs. The scope follows both loaded children and the root's subagent job tree, including unplaced children.
+pub fn stop_tree(tui: &Tui, id: &SessionID) -> StopPlan {
+    tui.data.read(|state| {
+        let family = Family::read(state, id);
         let jobs = state.jobs(&SessionID(family.root.to_owned()));
+        // Every loaded child by parent, so children reached through a job tree are followed even when their parent
+        // is not loaded.
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for info in state.sessions() {
+            if let Some(parent) = &info.parent_id {
+                children.entry(parent.as_str()).or_default().push(info.id.as_str());
+            }
+        }
+        // A subagent job places its child under the session that started it, loaded or not.
+        for job in &jobs {
+            if let JobInfo::Subagent(job) = job {
+                children.entry(job.session_id.as_str()).or_default().push(job.child_session_id.as_str());
+            }
+        }
+        let mut scope: HashSet<&str> = HashSet::new();
+        let mut depths: HashMap<&str, usize> = HashMap::new();
+        let mut queue: std::collections::VecDeque<(&str, usize)> = std::collections::VecDeque::from([(id.as_str(), 0)]);
+        while let Some((current, depth)) = queue.pop_front() {
+            if !scope.insert(current) {
+                continue;
+            }
+            depths.insert(current, depth);
+            for &child in children.get(current).into_iter().flatten() {
+                if !scope.contains(child) {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+        let mut targets: Vec<(usize, SessionID)> = scope
+            .iter()
+            .filter(|member| family.working(state, member))
+            .map(|member| (depths.get(member).copied().unwrap_or(0), SessionID((*member).to_owned())))
+            .collect();
+        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+        let sessions: Vec<SessionID> = targets.into_iter().map(|(_, session)| session).collect();
+        let below = sessions.iter().filter(|member| *member != id).count();
         let cancels: Vec<String> = jobs
             .iter()
             .filter(|job| {
@@ -424,28 +561,12 @@ pub fn stop_tree(tui: &Tui, id: &SessionID) -> usize {
                     JobInfo::Subagent(job) => job.child_session_id.as_str(),
                     _ => job.session_id(),
                 };
-                scope.contains(&owner)
+                scope.contains(owner)
             })
             .map(|job| job.id().to_owned())
             .collect();
-        (running.into_iter().map(|(_, id)| id).collect::<Vec<_>>(), family.working_below(state, id.as_str()), cancels)
-    });
-    let client = tui.data.client().clone();
-    let cancels: Vec<_> = cancels.iter().map(|job| tui.data.job_cancel(job)).collect();
-    tui.app.runtime().spawn(async move {
-        for session in running {
-            let input = SessionInterruptInput { session_id: session, resume: None };
-            if let Err(error) = client.session_interrupt(&input).await {
-                log::warn!("failed to interrupt a subagent: {error}");
-            }
-        }
-        for cancel in cancels {
-            if let Err(error) = cancel.await {
-                log::warn!("failed to cancel a subagent's job: {error}");
-            }
-        }
-    });
-    below
+        StopPlan { below, sessions, jobs: cancels }
+    })
 }
 
 /// `1 agent`, `21 agents`, as the prompt footer and Quiet's line word them too.

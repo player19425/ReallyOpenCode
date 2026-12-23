@@ -398,7 +398,8 @@ fn session_json(s: usize) -> Value {
 fn immediate(req: &Req, deleted: &[bool], unexpected: &mut Vec<String>) -> Reply {
     match req.path.as_str() {
         "/api/session/active" => return ok(json!({ "data": {} })),
-        // What a reconnect reads besides the model's reads (`connection.rs` rehydrate, `location_sync_info`).
+        // What a reconnect reads besides the model's reads (`connection.rs` rehydrate, `location_sync_info`, job roots).
+        "/api/experimental/job" => return ok(json!({ "data": [] })),
         "/api/location" => {
             return ok(json!({
                 "directory": "/project",

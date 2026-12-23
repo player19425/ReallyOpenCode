@@ -512,10 +512,29 @@ impl Inner {
             return self.render();
         }
         self.armed.set(false);
-        let below = super::stop_tree(tui, &self.session);
+        let plan = super::stop_tree(tui, &self.session);
         let title = self.model.borrow().as_ref().map(|model| model.title.clone()).unwrap_or_default();
-        let extra = if below > 0 { format!(" + {below} below") } else { String::new() };
-        tui.toasts.show(ToastOptions::new(Variant::Info, format!("Stopping {}{extra}", cut(&title, 40))));
+        let extra = if plan.below > 0 { format!(" + {} below", plan.below) } else { String::new() };
+        let label = cut(&title, 40);
+        tui.toasts.show(ToastOptions::new(Variant::Info, format!("Stopping {label}{extra}")));
+        if plan.pending() {
+            let failed = label.clone();
+            tui.app.spawn(
+                plan.run(tui),
+                bind!(tui, |tui, _, report: super::StopReport| {
+                    if report.failed > 0 {
+                        log::warn!("failed to stop {failed}: {} operation(s) failed", report.failed);
+                        tui.toasts.show(
+                            ToastOptions::new(
+                                Variant::Error,
+                                format!("Failed to stop {failed}: {} operation(s) failed", report.failed),
+                            )
+                            .duration(Duration::from_millis(5000)),
+                        );
+                    }
+                }),
+            );
+        }
         self.render();
     }
 

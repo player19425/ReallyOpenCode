@@ -421,6 +421,10 @@ mod tests {
     const INFO: &str = "http://127.0.0.1:4096/api/info";
     const HEALTH: &str = r#"{"version":"2.0.0","pid":9,"urls":[],"paths":{"tmp":"/tmp"}}"#;
 
+    fn health(pid: u32) -> &'static str {
+        format!(r#"{{"version":"2.0.0","pid":{pid},"urls":[],"paths":{{"tmp":"/tmp"}}}}"#).leak()
+    }
+
     async fn run(server: Server, env: Env, options: Options) -> (Result<Connection, Error>, Arc<Server>) {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
@@ -493,17 +497,18 @@ mod tests {
     async fn a_registered_service_is_used_without_flags() {
         let dir = opencode_util::temp::tempdir().unwrap();
         let paths = paths(dir.path());
+        let pid = std::process::id();
         std::fs::write(
             paths.state.join("service-oc-x.json"),
-            r#"{"url":"http://127.0.0.1:4096","pid":9,"version":"2.0.0","password":"p"}"#,
+            format!(r#"{{"url":"http://127.0.0.1:4096","pid":{pid},"version":"2.0.0","password":"p"}}"#),
         )
         .unwrap();
-        let server: Arc<dyn Transport> = Arc::new(Server::default().reply(INFO, Reply::json(200, HEALTH)));
+        let server: Arc<dyn Transport> = Arc::new(Server::default().reply(INFO, Reply::json(200, health(pid))));
         let connection = resolve(server.clone(), &paths, &Env::default(), &options(None)).await.unwrap();
         assert_eq!(connection.version, "2.0.0");
         assert_eq!(
             connection.source,
-            Source::Service { channel: "oc-x".to_owned(), file: paths.state.join("service-oc-x.json"), pid: 9 }
+            Source::Service { channel: "oc-x".to_owned(), file: paths.state.join("service-oc-x.json"), pid }
         );
         assert_eq!(connection.warning, None);
         let endpoint = Endpoint::new(URL, None);
@@ -611,7 +616,7 @@ mod tests {
     // A registration of another channel whose service answers `replies` in order. The TS binary is
     // missing, so starting a service fails with "Failed to start server".
     async fn other_channel(replies: Vec<Reply>) -> Result<Connection, Error> {
-        registered(9, replies).await.0
+        registered(std::process::id(), replies).await.0
     }
 
     // `other_channel` for the process `pid`; also whether the registration is still there afterwards.
@@ -626,15 +631,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_starting_service_of_another_channel_is_waited_for() {
-        let starting = Reply::json(503, HEALTH);
-        let connection = other_channel(vec![starting.clone(), starting, Reply::json(200, HEALTH)]).await.unwrap();
+        let starting = Reply::json(503, health(std::process::id()));
+        let connection = other_channel(vec![starting.clone(), starting, Reply::json(200, health(std::process::id()))])
+            .await
+            .unwrap();
         assert_eq!(connection.endpoint.url, "http://127.0.0.1:4097");
         assert!(matches!(connection.source, Source::Service { channel, .. } if channel == "oc-x"));
     }
 
     #[tokio::test]
     async fn a_failed_or_incompatible_service_of_another_channel_is_reported() {
-        assert_eq!(message(other_channel(vec![Reply::json(500, HEALTH)]).await), "Background service failed to start");
+        assert_eq!(
+            message(other_channel(vec![Reply::json(500, health(std::process::id()))]).await),
+            "Background service failed to start"
+        );
         assert!(
             message(other_channel(vec![Reply::json(404, "")]).await)
                 .starts_with("Background service uses an incompatible health protocol.")

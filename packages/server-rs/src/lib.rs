@@ -5,6 +5,7 @@ pub mod commands;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod jobs;
 pub mod mcp;
 pub mod permission;
 pub mod providers;

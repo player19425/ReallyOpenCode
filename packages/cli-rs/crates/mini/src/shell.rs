@@ -24,6 +24,7 @@ use crate::replay::{self, Envelope, Incoming, Link, Output, Transcript};
 use crate::scrollback::{Flags, Writer};
 use crate::settings::{Change, MiniSettings};
 use crate::signals::{self, Trace};
+use crate::subagents;
 use crate::theme::{self, ThemeInput};
 use crate::variants::{ModelSelection, Provider};
 use crate::{Input, InputError};
@@ -1509,11 +1510,11 @@ impl Mini {
         self.paint_status();
     }
 
-    /// Two presses of Esc while the session runs interrupt it (`handleInterrupt`).
+    /// Two presses of Esc while the session or any descendant runs interrupt them (`handleInterrupt`).
     fn request_interrupt(self: &Rc<Self>) -> bool {
         let interrupt = {
             let mut state = self.state.borrow_mut();
-            if state.closed || !state.running {
+            if state.closed || (!state.running && self.footers.running_subagents() == 0) {
                 return false;
             }
             state.interrupt += 1;
@@ -1529,25 +1530,32 @@ impl Mini {
             return true;
         }
         self.patch(|state| state.interrupt = 0);
-        self.set_notice("interrupting");
         // A running shell holds no drain, so `session.interrupt` cannot reach it: its request is aborted instead,
         // and the command on the server keeps its own lifecycle.
         if self.shell.borrow().is_some() {
+            self.set_notice("aborting shell request");
             let mini = self.clone();
             self.app.defer(move |cx| mini.end_shell(cx));
             return true;
         }
+        self.set_notice("interrupting");
         let Some(session) = self.session.borrow().clone() else { return true };
         if let Some(transcript) = self.transcript.borrow_mut().as_mut() {
             transcript.interrupt_wait();
         }
         self.trace("send.interrupt", json!({ "sessionID": session.id }));
         let client = self.client.clone();
-        self.app.spawn(async move { replay::interrupt(&client, &session.id, Some(true)).await }, |_, result| {
-            if let Err(error) = result {
-                log::warn!("mini interrupt failed: {error}");
-            }
-        });
+        let mini = self.clone();
+        let timeout = subagents::STOP_TIMEOUT;
+        self.app.spawn(
+            async move { subagents::stop_tree(&client, &session.id, Some(true), timeout).await },
+            move |_, outcome| {
+                if let Some(failure) = outcome.failure() {
+                    log::warn!("mini interrupt failed: {failure}");
+                    mini.set_notice(&format!("interrupt failed: {failure}"));
+                }
+            },
+        );
         true
     }
 
@@ -1875,7 +1883,7 @@ impl Mini {
             keymap.shortcut(id).filter(|key| !key.is_empty()).map(|key| mono_shortcut(&key, self.settings.get().mono))
         };
         let interrupt = shortcut("session.interrupt").map(|key| if key == "escape" { "esc".to_owned() } else { key });
-        let busy = state.running;
+        let busy = state.running || self.footers.running_subagents() > 0;
         let armed = state.interrupt > 0;
         let exiting = state.exit > 0;
         let notice = state.notice.trim();

@@ -13,6 +13,7 @@ use opentui::widget::{DiffView, Textarea};
 use crate::prelude::*;
 
 const FULLSCREEN: &str = "permission.prompt.fullscreen";
+const FOCUS: &str = "alt+p";
 
 pub struct Permission(Rc<Inner>);
 
@@ -297,14 +298,14 @@ impl Inner {
             },
             None => Prompt::Hidden,
         };
-        self.show(tui, next);
+        self.show(next);
     }
 
     fn reject(self: &Rc<Self>, tui: &Tui, request: PermissionRequest) {
         let paints = Paints::default();
         let (view, field) = self.reject_view(tui, &tui.page(), tui.app.size().0 < 80, &paints);
         let _layer = self.layer(tui, self.reject_layer());
-        self.show(tui, Prompt::Rejecting { request, view, field, paints, _layer });
+        self.show(Prompt::Rejecting { request, view, field, paints, _layer });
     }
 
     fn layer(&self, tui: &Tui, layer: KeymapLayer<u32>) -> DeferredDisposer {
@@ -312,42 +313,71 @@ impl Inner {
         DeferredDisposer(tui.app.clone(), disposer.ok())
     }
 
-    /// Replaces the prompt, which drops the keys of the one before, and draws it.
-    fn show(self: &Rc<Self>, tui: &Tui, next: Prompt) {
-        let prompting = !matches!(next, Prompt::Hidden);
+    /// Replaces the prompt, which drops the keys of the one before, and draws it. A focused composer keeps focus:
+    /// an arriving request must not interrupt typing in it.
+    fn show(self: &Rc<Self>, next: Prompt) {
         drop(self.prompt.replace(next));
-        // The session prompt hides; it must not keep the keys. An open dialog keeps its own.
-        if prompting && !tui.dialogs.is_open() {
-            tui.app.blur();
-        }
         self.render();
         if let Prompt::Rejecting { field, .. } = &*self.prompt.borrow() {
             field.focus();
         }
     }
 
+    fn composer_focused(&self, tui: &Tui) -> bool {
+        tui.textarea
+            .borrow()
+            .as_ref()
+            .is_some_and(|textarea| tui.app.focused().is_some_and(|widget| widget.id() == textarea.id()))
+    }
+
+    /// Whether the permission prompt, not the session composer or an open dialog, owns the keys.
+    fn keys_active(&self, tui: &Tui) -> bool {
+        !self.composer_focused(tui) && !tui.dialogs.is_open()
+    }
+
+    fn keys_condition(self: &Rc<Self>) -> Condition {
+        Condition::when(bind!(self, |inner| inner.tui.upgrade().is_some_and(|tui| inner.keys_active(&tui))))
+    }
+
+    /// Deliberately moves the keys from the composer to the permission prompt.
+    fn focus(self: &Rc<Self>) {
+        let Some(tui) = self.tui.upgrade() else { return };
+        if let Prompt::Rejecting { field, .. } = &*self.prompt.borrow() {
+            field.focus();
+        } else if self.composer_focused(&tui) {
+            tui.app.blur();
+        }
+        self.render();
+    }
+
     fn question_layer(self: &Rc<Self>, request: &PermissionRequest) -> KeymapLayer<u32> {
+        let keys = self.keys_condition();
         let run = |action: fn(&Rc<Inner>)| bind!(self, |inner, _: Option<&str>, _: Option<&KeyEvent>| action(&inner));
         let mut commands = vec![
             TuiCommand::new("app.exit", run(Inner::dismiss))
                 .title("Reject permission")
                 .group("Permission")
-                .bind(Bind::Off),
+                .bind(Bind::Off)
+                .enabled(keys.clone()),
             TuiCommand::new(FULLSCREEN, run(Inner::toggle_fullscreen))
                 .title("Toggle permission fullscreen")
                 .group("Permission")
-                .bind(Bind::Off),
+                .bind(Bind::Off)
+                .enabled(keys.clone()),
+            TuiCommand::inline(FOCUS, run(Inner::focus)).title("Focus permission prompt").group("Permission"),
         ];
         if self.choices(request).len() > 1 {
             commands.push(
-                TuiCommand::inline("left,h", run(|inner| inner.move_selection(-1)))
+                TuiCommand::inline("left", run(|inner| inner.move_selection(-1)))
                     .title("Previous option")
-                    .group("Permission"),
+                    .group("Permission")
+                    .enabled(keys.clone()),
             );
             commands.push(
-                TuiCommand::inline("right,l", run(|inner| inner.move_selection(1)))
+                TuiCommand::inline("right", run(|inner| inner.move_selection(1)))
                     .title("Next option")
-                    .group("Permission"),
+                    .group("Permission")
+                    .enabled(keys.clone()),
             );
         }
         commands.push(
@@ -362,13 +392,20 @@ impl Inner {
                 }),
             )
             .title("Select option")
-            .group("Permission"),
+            .group("Permission")
+            .enabled(keys.clone()),
         );
-        commands.push(TuiCommand::inline("escape", run(Inner::dismiss)).title("Reject permission").group("Permission"));
+        commands.push(
+            TuiCommand::inline("escape", run(Inner::dismiss))
+                .title("Reject permission")
+                .group("Permission")
+                .enabled(keys.clone()),
+        );
         KeymapLayer::new(commands).bindings(vec!["app.exit".to_owned(), FULLSCREEN.to_owned()])
     }
 
     fn reject_layer(self: &Rc<Self>) -> KeymapLayer<u32> {
+        let keys = self.keys_condition();
         KeymapLayer::new(vec![
             TuiCommand::new(
                 "app.exit",
@@ -386,12 +423,18 @@ impl Inner {
                 }),
             )
             .title("Cancel permission rejection")
-            .group("Permission"),
+            .group("Permission")
+            .enabled(keys.clone()),
             TuiCommand::inline("escape", bind!(self, |inner, _, _| inner.cancel_reject()))
                 .title("Cancel permission rejection")
-                .group("Permission"),
+                .group("Permission")
+                .enabled(keys.clone()),
             TuiCommand::inline("return", bind!(self, |inner, _, _| inner.confirm_reject()))
                 .title("Confirm permission rejection")
+                .group("Permission")
+                .enabled(keys.clone()),
+            TuiCommand::inline(FOCUS, bind!(self, |inner, _, _| inner.focus()))
+                .title("Focus permission rejection")
                 .group("Permission"),
         ])
     }
@@ -605,13 +648,17 @@ impl Inner {
         let hints = View::new(app).row().gap(2).shrink(0.0);
         let fullscreen = tui.keymap.shortcut(FULLSCREEN);
         let mut said: Vec<(&str, &str)> = Vec::new();
-        if let Some(key) = &fullscreen {
-            said.push((key, if expanded { "minimize" } else { "fullscreen" }));
+        if self.keys_active(tui) {
+            if let Some(key) = &fullscreen {
+                said.push((key, if expanded { "minimize" } else { "fullscreen" }));
+            }
+            if choices.len() > 1 {
+                said.push(("⇆", "select"));
+            }
+            said.push(("enter", "confirm"));
+        } else {
+            said.push((FOCUS, "focus"));
         }
-        if choices.len() > 1 {
-            said.push(("⇆", "select"));
-        }
-        said.push(("enter", "confirm"));
         for (key, label) in &said {
             hints.add(&hint(app, theme, key, label));
         }
@@ -629,14 +676,16 @@ impl Inner {
         let room = column.saturating_sub(1 + 2 + 3);
         let narrow = narrow || choices_width + hints_width + 1 > room;
 
-        View::new(app)
+        let view = View::new(app)
             .column()
             .bg(theme.background.raised.base)
             .border(BorderStyle::Heavy)
             .border_sides(Sides::LEFT)
             .border_color(theme.background.action.primary.focused)
             .child(&content)
-            .child(&footer(app, theme, narrow).child(&actions).child(&hints))
+            .child(&footer(app, theme, narrow).child(&actions).child(&hints));
+        view.on_click(bind!(self, |inner, _, _| inner.focus()));
+        view
     }
 
     fn reject_view(self: &Rc<Self>, tui: &Tui, theme: &Theme, narrow: bool, paints: &Paints) -> (View, Textarea) {

@@ -13,6 +13,56 @@ use opencode_server::api;
 use opencode_server::service::{self, Registration, ServicePaths, ServiceRegistration};
 use opencode_server::{AppState, ServerOptions};
 
+async fn wait_any_shutdown(
+    mut service_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    mut stdio_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let service = async {
+        match service_rx.as_mut() {
+            Some(rx) => loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let stdio = async {
+        match stdio_rx.as_mut() {
+            Some(rx) => loop {
+                if *rx.borrow() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let terminate = async {
+        #[cfg(unix)]
+        {
+            if let Ok(mut signal) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                signal.recv().await;
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = service => {}
+        _ = stdio => {}
+        _ = terminate => {}
+    }
+}
+
 struct Args {
     options: ServerOptions,
     service: bool,
@@ -370,52 +420,39 @@ async fn async_main(args: Args, service_plan: Option<ServicePlan>) -> ExitCode {
         registration = Some(service_registration);
     }
 
+    let mut stdio_rx: Option<tokio::sync::watch::Receiver<bool>> = None;
     if options.stdio {
         let url = format!("http://{}:{}", options.hostname, local_addr.port());
         println!("{}", serde_json::json!({ "url": url }));
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        // The stdin lease: end the server when the parent closes the pipe.
+        // The stdin lease: end the server when the parent closes the pipe, through the same graceful
+        // shutdown path so active runs are settled and claims released.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        stdio_rx = Some(rx);
         tokio::spawn(async move {
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             while let Ok(Some(_)) = lines.next_line().await {}
-            std::process::exit(0);
+            let _ = tx.send(true);
         });
     }
 
     tracing::info!(port = local_addr.port(), directory = %options.directory.display(), "native server listening");
 
     if let Err(error) = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            match shutdown_rx {
-                Some(mut rx) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = async {
-                            loop {
-                                if *rx.borrow() {
-                                    break;
-                                }
-                                if rx.changed().await.is_err() {
-                                    break;
-                                }
-                            }
-                        } => {}
-                    }
-                }
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            }
-        })
+        .with_graceful_shutdown(wait_any_shutdown(shutdown_rx, stdio_rx))
         .await
     {
         eprintln!("error: server stopped: {error}");
+        state.sessions().shutdown_all().await;
+        state.mcp().shutdown();
         if let Some(registration) = &registration {
             registration.remove_if_ours();
         }
         return ExitCode::FAILURE;
     }
+    state.sessions().shutdown_all().await;
+    state.mcp().shutdown();
     if let Some(registration) = &registration {
         if registration.remove_if_ours() {
             tracing::info!(

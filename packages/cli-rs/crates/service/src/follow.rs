@@ -157,7 +157,11 @@ mod tests {
 
     const OLD: &str = "http://127.0.0.1:4096/api/info";
     const NEW: &str = "http://127.0.0.1:5000/api/info";
-    const HEALTH: &str = r#"{"version":"2.0.0","pid":9,"urls":[],"paths":{"tmp":"/tmp"}}"#;
+
+    fn health() -> &'static str {
+        let pid = std::process::id();
+        format!(r#"{{"version":"2.0.0","pid":{pid},"urls":[],"paths":{{"tmp":"/tmp"}}}}"#).leak()
+    }
 
     /// Paths in a fresh home, with its state directory; the directory lasts as long as the guard.
     fn home() -> (opencode_util::temp::TempDir, Paths) {
@@ -175,7 +179,7 @@ mod tests {
     fn register(paths: &Paths, port: u16, password: &str) {
         std::fs::write(
             paths.state.join("service-oc-x.json"),
-            format!(r#"{{"url":"http://127.0.0.1:{port}","pid":9,"password":"{password}"}}"#),
+            format!(r#"{{"url":"http://127.0.0.1:{port}","pid":{},"password":"{password}"}}"#, std::process::id()),
         )
         .unwrap();
     }
@@ -191,8 +195,8 @@ mod tests {
         // The old service answers discovery, then is gone; the new one answers from the start.
         let server = Arc::new(
             Server::default()
-                .replies(OLD, [Reply::json(200, HEALTH), Reply::Refused])
-                .reply(NEW, Reply::json(200, HEALTH)),
+                .replies(OLD, [Reply::json(200, health()), Reply::Refused])
+                .reply(NEW, Reply::json(200, health())),
         );
         let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
         let options = connect::Options::default();
@@ -228,9 +232,9 @@ mod tests {
         register(&paths, 4096, "old");
         let server = Arc::new(
             Server::default()
-                .reply(OLD, Reply::json(200, HEALTH))
+                .reply(OLD, Reply::json(200, health()))
                 .reply(OLD_TOKEN, Reply::Refused)
-                .reply(NEW, Reply::json(200, HEALTH))
+                .reply(NEW, Reply::json(200, health()))
                 .reply(NEW_TOKEN, Reply::json(200, r#"{"data":{"ticket":"t1","expires_in":60}}"#)),
         );
         let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
@@ -265,8 +269,8 @@ mod tests {
         register(&paths, 4096, "old");
         let server = Arc::new(
             Server::default()
-                .replies(OLD, [Reply::json(200, HEALTH), Reply::Refused])
-                .reply(NEW, Reply::json(200, HEALTH)),
+                .replies(OLD, [Reply::json(200, health()), Reply::Refused])
+                .reply(NEW, Reply::json(200, health())),
         );
         let env = Env { ts_bin: Some("/nonexistent/opencode-ts".to_owned()), ..Env::default() };
         let connection = connect::resolve(server.clone(), &paths, &env, &Default::default()).await.unwrap();

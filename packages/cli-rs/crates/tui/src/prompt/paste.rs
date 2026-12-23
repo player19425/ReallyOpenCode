@@ -184,11 +184,22 @@ fn unix_lines(text: String) -> String {
     out
 }
 
+/// Pasted text without terminal escape sequences or control characters other than tab and line breaks, as
+/// regular typing drops controls.
+fn sanitize_paste(text: &str) -> String {
+    // Drop C1 introducers before stripping sequences: a literal C1 character such as U+009F would otherwise
+    // start an unterminated control string that swallows every later character. Keep ST (U+009C) so an ESC
+    // control string terminated by it still ends there, then drop it below.
+    let controls = text
+        .chars()
+        .filter(|character| !('\u{80}'..='\u{9f}').contains(character) || *character == '\u{9c}')
+        .collect::<String>();
+    let stripped = if controls.contains('\x1b') { strip_ansi_sequences(&controls) } else { controls };
+    stripped.chars().filter(|character| !character.is_control() || matches!(character, '\t' | '\n' | '\r')).collect()
+}
+
 fn paste_input_text(prompt: &Rc<Inner>, text: String, before: Before) {
-    // Only an escape or a C1 control starts a sequence `strip_ansi_sequences` removes.
-    let escaped =
-        ['\x1b', '\u{90}', '\u{98}', '\u{9b}', '\u{9d}', '\u{9e}', '\u{9f}'].iter().any(|c| text.contains(*c));
-    let normalized = unix_lines(if escaped { strip_ansi_sequences(&text) } else { text });
+    let normalized = unix_lines(sanitize_paste(&text));
     let pasted = normalized.trim();
     let windows = cfg!(windows);
     let video = prompt.tui.upgrade().is_some_and(|tui| tui.rich_media());
@@ -459,6 +470,18 @@ fn expand_tracked(text: &str, mut ranges: Vec<(usize, usize, String)>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c1_controls_are_dropped_without_losing_the_rest_of_the_paste() {
+        for code in 0x80..=0x9f {
+            let character = char::from_u32(code).unwrap();
+            let pasted = format!("before{character}after");
+            assert_eq!(sanitize_paste(&pasted), "beforeafter", "U+{code:04X}");
+        }
+        assert_eq!(sanitize_paste("a\x1b[31mb\x1b[0mc"), "abc");
+        assert_eq!(sanitize_paste("a\x1b]0;title\u{9c}b"), "ab");
+        assert_eq!(sanitize_paste("a\tb\nc\r\x07d"), "a\tb\nc\rd");
+    }
 
     #[test]
     fn copied_labels_become_their_text_in_paste_order() {

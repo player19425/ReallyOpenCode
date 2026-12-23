@@ -149,6 +149,11 @@ pub fn router(state: AppState) -> Router {
             "/api/session/{sessionID}/revert/commit",
             post(handlers::session_no_content),
         )
+        .route("/api/experimental/job", get(handlers::job_list))
+        .route(
+            "/api/experimental/job/{id}/cancel",
+            post(handlers::job_cancel),
+        )
         .route(
             "/api/experimental/session/{sessionID}/wait",
             post(handlers::session_wait),

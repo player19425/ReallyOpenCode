@@ -15,6 +15,7 @@ pub mod fs;
 pub mod patch;
 pub mod search;
 pub mod shell;
+pub mod subagent;
 pub mod todo;
 pub mod web;
 

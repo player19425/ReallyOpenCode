@@ -5,10 +5,10 @@
 //! bus (every durable event is appended to the session's event log and published with its
 //! `durable` envelope).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -28,6 +28,7 @@ use crate::util::{new_id, now_ms};
 pub struct ActiveRun {
     pub abort: AbortHandle,
     pub started: f64,
+    pub generation: u64,
 }
 
 #[derive(Clone)]
@@ -38,7 +39,9 @@ pub struct SessionService {
     pub(crate) providers: Providers,
     pub(crate) tools: ToolRegistry,
     pub(crate) permissions: PermissionService,
-    pub(crate) active: Arc<tokio::sync::Mutex<HashMap<String, ActiveRun>>>,
+    pub(crate) active: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    /// Identity of this server process recorded in durable execution claims.
+    pub(crate) instance: Arc<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,8 +108,14 @@ impl SessionService {
             providers,
             tools,
             permissions,
-            active: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            instance: Arc::new(format!("{}-{}", std::process::id(), new_id("srv"))),
         }
+    }
+
+    /// Identity of this server process recorded in durable execution claims.
+    pub fn instance_owner(&self) -> &str {
+        &self.instance
     }
 
     // -------------------------------------------------------------------------------------------------
@@ -373,9 +382,11 @@ impl SessionService {
         }
         self.abort_active(id);
         self.permissions.clear_session(id);
+        let _ = self.db.release_claim(id);
         // Deleted is durable version 2 per the session event schema; the row (and its log) is removed
         // immediately afterwards, after subscribers see the event.
         self.publish_durable(id, "session.deleted", json!({ "sessionID": id }), 2)?;
+        crate::jobs::delete_jobs_for_session(&self.db, &self.events, id);
         self.db.delete_session(id)?;
         Ok(())
     }
@@ -640,9 +651,32 @@ impl SessionService {
         delivery: Option<String>,
         resume: Option<bool>,
     ) -> ApiResult<Value> {
+        self.synthetic_with_id(id, None, text, description, metadata, delivery, resume)
+    }
+
+    /// Admit a synthetic message, optionally with a caller-chosen stable ID. Existing messages or
+    /// inbox items with that ID are returned idempotently instead of duplicating or failing.
+    pub(crate) fn synthetic_with_id(
+        &self,
+        id: &str,
+        message_id: Option<String>,
+        text: String,
+        description: Option<String>,
+        metadata: Option<Value>,
+        delivery: Option<String>,
+        resume: Option<bool>,
+    ) -> ApiResult<Value> {
         self.load_session(id)?;
         let delivery = normalize_delivery(delivery.as_deref());
-        let msg_id = new_id("msg");
+        if let Some(existing_id) = message_id.as_deref() {
+            if let Some(existing) = self.db.get_message(id, existing_id)? {
+                return Ok(existing);
+            }
+            if let Some(existing) = self.find_inbox_item(id, existing_id)? {
+                return Ok(existing);
+            }
+        }
+        let msg_id = message_id.unwrap_or_else(|| new_id("msg"));
         let now = now_ms();
         let mut payload = Map::new();
         payload.insert("text".into(), json!(text));
@@ -878,10 +912,109 @@ impl SessionService {
     // Interrupt / active state
     // -------------------------------------------------------------------------------------------------
 
-    pub async fn interrupt(&self, id: &str) -> ApiResult<()> {
+    /// Stops `id` and every descendant session (deepest first), cancelling pending inbox items,
+    /// clearing pending permission requests, releasing claims and settling open messages. Returns whether
+    /// any active execution or stale in-flight state was found/cleaned.
+    pub async fn stop_tree(&self, id: &str, reason: &str) -> ApiResult<bool> {
         self.load_session(id)?;
-        crate::runner::interrupt(self, id);
+        let mut descendants: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::from([id.to_string()]);
+        let mut queue: VecDeque<String> = VecDeque::from([id.to_string()]);
+        while let Some(parent) = queue.pop_front() {
+            let children = self.db.list_sessions(SessionFilter {
+                parent_id: Some(Some(parent)),
+                limit: None,
+                ..Default::default()
+            })?;
+            for child in children {
+                if let Some(child_id) = child.get("id").and_then(Value::as_str) {
+                    if seen.insert(child_id.to_string()) {
+                        descendants.push(child_id.to_string());
+                        queue.push_back(child_id.to_string());
+                    }
+                }
+            }
+        }
+        descendants.reverse();
+        descendants.push(id.to_string());
+        // Stop tracking background jobs before interrupting children so their watchers cannot
+        // deliver late reports; stop-tree cancellation is quiet by contract.
+        let stopped: HashSet<String> = descendants.iter().cloned().collect();
+        crate::jobs::cancel_jobs_for_sessions(&self.db, &self.events, &stopped, true);
+        let mut interrupted = false;
+        for target in descendants {
+            interrupted |= crate::runner::stop_session(self, &target, reason).await;
+        }
+        Ok(interrupted)
+    }
+
+    pub async fn interrupt(&self, id: &str) -> ApiResult<()> {
+        self.stop_tree(id, "user").await?;
         Ok(())
+    }
+
+    /// Settles work left behind by a killed/restarted process. Runs once at startup before serving.
+    pub fn recover_on_startup(&self) -> usize {
+        let mut affected: HashSet<String> = self
+            .db
+            .list_claims()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|claim| {
+                claim
+                    .get("sessionID")
+                    .or_else(|| claim.get("session_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        if let Ok(sessions) = self.db.list_sessions(SessionFilter {
+            limit: None,
+            ..Default::default()
+        }) {
+            for session in sessions {
+                let Some(id) = session.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let outcome_missing = session.get("outcome").is_none_or(Value::is_null);
+                let busy = session
+                    .pointer("/time/busy")
+                    .is_some_and(|value| !value.is_null());
+                if outcome_missing && busy {
+                    affected.insert(id.to_string());
+                }
+            }
+        }
+        let mut recovered = 0usize;
+        for id in affected {
+            if crate::runner::settle_interrupted(
+                self,
+                &id,
+                "restart",
+                "Interrupted by server restart",
+            ) {
+                recovered += 1;
+            }
+        }
+        let _ = self.db.clear_stale_claims(self.instance_owner());
+        recovered
+    }
+
+    /// Interrupts every locally active session during graceful shutdown.
+    pub async fn shutdown_all(&self) {
+        let mut ids = self.active_ids();
+        if let Ok(claims) = self.db.list_claims() {
+            for claim in claims {
+                if let Some(id) = claim.get("sessionID").and_then(Value::as_str) {
+                    if !ids.iter().any(|active| active == id) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        for id in ids {
+            let _ = self.stop_tree(&id, "shutdown").await;
+        }
     }
 
     pub fn active(&self) -> Value {
@@ -982,12 +1115,17 @@ impl SessionService {
     }
 
     pub fn set_active(&self, id: &str, abort: AbortHandle) {
+        self.set_active_with_gen(id, abort, 0);
+    }
+
+    pub fn set_active_with_gen(&self, id: &str, abort: AbortHandle, generation: u64) {
         let mut guard = self.active_guard();
         guard.insert(
             id.to_string(),
             ActiveRun {
                 abort,
                 started: now_ms(),
+                generation,
             },
         );
     }
@@ -997,12 +1135,24 @@ impl SessionService {
         guard.remove(id);
     }
 
+    /// Clears the active entry only when it still belongs to `generation`, so an old aborted task
+    /// cannot erase a replacement run.
+    pub fn clear_active_if(&self, id: &str, generation: u64) {
+        let mut guard = self.active_guard();
+        if guard
+            .get(id)
+            .is_some_and(|run| run.generation == generation)
+        {
+            guard.remove(id);
+        }
+    }
+
     pub fn active_ids(&self) -> Vec<String> {
         let guard = self.active_guard();
         guard.keys().cloned().collect()
     }
 
-    fn is_active(&self, id: &str) -> bool {
+    pub fn is_active(&self, id: &str) -> bool {
         let guard = self.active_guard();
         guard.contains_key(id)
     }
@@ -1014,15 +1164,10 @@ impl SessionService {
         }
     }
 
-    fn active_guard(&self) -> tokio::sync::MutexGuard<'_, HashMap<String, ActiveRun>> {
-        // Every critical section is tiny and synchronous (never held across an await), so try_lock
-        // succeeds almost immediately; yield rather than block the runtime or panic in async code.
-        loop {
-            if let Ok(guard) = self.active.try_lock() {
-                return guard;
-            }
-            std::thread::yield_now();
-        }
+    fn active_guard(&self) -> MutexGuard<'_, HashMap<String, ActiveRun>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn load_session(&self, id: &str) -> ApiResult<Value> {

@@ -454,6 +454,44 @@ fn space_folds_a_branch_and_ctrl_d_twice_stops_it_and_its_children() {
     assert!(harness.wait(|harness| !harness.app.text().contains("Subagents")));
 }
 
+/// Root `esc` twice stops the whole tree even while the root itself is idle: an unplaced subagent job child is
+/// interrupted and its job cancelled, without interrupting the idle root.
+#[test]
+fn escape_twice_stops_an_unplaced_subagent_job_tree_from_an_idle_root() {
+    let job = json!({
+        "kind": "subagent", "id": "job_unplaced", "sessionID": "ses_a", "status": "running",
+        "time": { "started": 1 }, "childSessionID": "ses_unplaced", "agent": "explore", "description": "Dig",
+    });
+    let mut routes = vec![
+        MemoryRoute::json(
+            "GET",
+            "/api/session",
+            200,
+            &json!({ "data": [session("ses_a", None, "Fix the parser", 3)], "cursor": {} }),
+        ),
+        MemoryRoute::json("GET", "/api/session/active", 200, &json!({ "data": {} })),
+        MemoryRoute::json("GET", "/api/experimental/job", 200, &json!({ "data": [job] })),
+        MemoryRoute::json("POST", "/api/session/ses_unplaced/interrupt", 200, &json!({ "interrupted": true })),
+        MemoryRoute::body("POST", "/api/experimental/job/job_unplaced/cancel", 204, None, ""),
+    ];
+    routes.extend(self::routes());
+    let harness = mount_routes(None, routes);
+    assert!(harness.wait(|harness| harness.app.text().contains("esc interrupt")), "{}", harness.app.text());
+    harness.app.press("escape");
+    assert!(harness.wait(|harness| harness.app.text().contains("esc again to interrupt")), "{}", harness.app.text());
+    harness.app.press("escape");
+    assert!(harness.wait(|harness| {
+        let requests = harness.memory.requests();
+        requests.iter().any(|logged| logged.path == "/api/session/ses_unplaced/interrupt")
+            && requests.iter().any(|logged| logged.path == "/api/experimental/job/job_unplaced/cancel")
+    }));
+    let requests = harness.memory.requests();
+    assert!(
+        !requests.iter().any(|logged| logged.path == "/api/session/ses_a/interrupt"),
+        "the idle root was interrupted: {requests:?}"
+    );
+}
+
 impl support::Mounted for Harness {
     fn app(&self) -> &TestApp {
         &self.app

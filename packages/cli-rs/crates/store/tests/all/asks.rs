@@ -40,6 +40,9 @@ impl Server {
             let data: Vec<Value> = here.map(|(ask, n)| request(*ask, *n)).collect();
             return ok(json!({ "location": { "directory": at }, "data": data }));
         }
+        if req.path == "/api/experimental/job" {
+            return ok(json!({ "data": [] }));
+        }
         if let Some(parent) = req.param("parentID") {
             let children = self.sessions.iter().filter(|(_, (of, _))| of.is_some_and(|n| format!("ses_{n}") == parent));
             return ok(json!({ "data": children.map(|(n, _)| self.info(*n)).collect::<Vec<_>>(), "cursor": {} }));
@@ -72,7 +75,10 @@ async fn run(seed: u64, finished: u64) -> Vec<String> {
     let (server, log) = (Arc::new(Mutex::new(Server::default())), Log::<String>::default());
     let (shared, requests) = (server.clone(), log.clone());
     let answer = handler(move |req| {
-        requests.push(format!("{} {:?}", req.path, req.query));
+        // Reconnect job reads are unrelated to what waits in the tree.
+        if req.path != "/api/experimental/job" {
+            requests.push(format!("{} {:?}", req.path, req.query));
+        }
         std::future::ready(shared.lock().unwrap().answer(&req))
     });
     let data = data(answer, Options::default());

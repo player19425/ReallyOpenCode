@@ -339,7 +339,13 @@ impl State {
             Completion::Renamed { session, title } => self.rename(&session, title),
             Completion::Active(token, result) => self.complete_active(token, result, effects),
             Completion::Missing(id) => self.mark_deleted(&id),
-            Completion::Messages(read, result) => self.complete_messages(read, result, effects),
+            Completion::Messages(read, result) => {
+                let (session, ok) = (read.session.clone(), result.is_ok());
+                self.complete_messages(read, result, effects);
+                if ok {
+                    self.restore_local_idle(&session);
+                }
+            }
             Completion::Message { session, incarnation, result: Ok(item) } => {
                 self.complete_message(&session, incarnation, item)
             }
@@ -498,12 +504,18 @@ impl State {
             V2Event::SessionRetryScheduled(event) => self.on_retry_scheduled(&event.data),
             V2Event::SessionExecutionStarted(event) => self.on_execution_started(&event.data.session_id, effects),
             V2Event::SessionCompactionStarted(event) => self.on_compaction_started(event),
-            V2Event::SessionExecutionSucceeded(event) => {
-                self.on_execution_ended(&event.id, event.created, &event.data.session_id, Outcome::Succeeded, effects)
-            }
+            V2Event::SessionExecutionSucceeded(event) => self.on_execution_ended(
+                &event.id,
+                event.created,
+                event.metadata.clone(),
+                &event.data.session_id,
+                Outcome::Succeeded,
+                effects,
+            ),
             V2Event::SessionExecutionFailed(event) => self.on_execution_ended(
                 &event.id,
                 event.created,
+                event.metadata.clone(),
                 &event.data.session_id,
                 Outcome::Failed(&event.data.error),
                 effects,
@@ -511,6 +523,7 @@ impl State {
             V2Event::SessionExecutionInterrupted(event) => self.on_execution_ended(
                 &event.id,
                 event.created,
+                event.metadata.clone(),
                 &event.data.session_id,
                 Outcome::Interrupted { shutdown: event.data.reason == SessionExecutionInterruptedDataReason::Shutdown },
                 effects,

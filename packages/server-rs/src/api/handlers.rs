@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{ApiError, ApiResult};
+use crate::jobs::JobFilter;
 use crate::session::{CreateSessionInput, ListQuery, MessagesQuery, PromptRequest};
 use crate::state::AppState;
 use crate::util::{now_ms, random_token};
@@ -133,6 +134,10 @@ fn default_permissions() -> Value {
 }
 
 pub(crate) fn builtin_agents(state: &AppState) -> Vec<Value> {
+    builtin_agents_for_config(state.config())
+}
+
+pub(crate) fn builtin_agents_for_config(config: &crate::config::ConfigService) -> Vec<Value> {
     let empty_model = Value::Null;
     let mut agents: Vec<Value> = vec![
         json!({
@@ -171,7 +176,7 @@ pub(crate) fn builtin_agents(state: &AppState) -> Vec<Value> {
     ];
 
     // Config overrides/additions from `agent.*`.
-    for (id, cfg) in state.config().agents_config() {
+    for (id, cfg) in config.agents_config() {
         let existing = agents
             .iter_mut()
             .find(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()));
@@ -780,13 +785,8 @@ pub async fn session_interrupt(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Response> {
-    let was_active = state
-        .sessions()
-        .active_ids()
-        .iter()
-        .any(|id| id == &session_id);
-    state.sessions().interrupt(&session_id).await?;
-    Ok(json_response(json!({ "interrupted": was_active })))
+    let interrupted = state.sessions().stop_tree(&session_id, "user").await?;
+    Ok(json_response(json!({ "interrupted": interrupted })))
 }
 
 pub async fn session_background(
@@ -802,6 +802,65 @@ pub async fn session_wait(
     Path(session_id): Path<String>,
 ) -> ApiResult<Response> {
     state.sessions().get(&session_id)?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if !state.sessions().is_active(&session_id)
+            && state.db().get_claim(&session_id).ok().flatten().is_none()
+        {
+            return Ok(no_content());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(no_content());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct JobListParams {
+    #[serde(rename = "sessionID", alias = "session_id")]
+    pub session_id: Option<String>,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub descendants: Option<String>,
+}
+
+fn query_bool(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some("true") | Some("1") | Some("TRUE") | Some("True")
+    )
+}
+
+pub async fn job_list(
+    State(state): State<AppState>,
+    Query(params): Query<JobListParams>,
+) -> ApiResult<Response> {
+    let filter = JobFilter {
+        session_id: params.session_id.filter(|value| !value.is_empty()),
+        kind: params.kind.filter(|value| !value.is_empty()),
+        status: params.status.filter(|value| !value.is_empty()),
+        descendants: query_bool(params.descendants.as_deref()),
+    };
+    let jobs = state.jobs().list_jobs(filter);
+    Ok(json_response(json!({ "data": jobs })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct JobCancelParams {
+    pub quiet: Option<String>,
+}
+
+pub async fn job_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(params): Query<JobCancelParams>,
+) -> ApiResult<Response> {
+    let quiet = query_bool(params.quiet.as_deref());
+    state
+        .jobs()
+        .cancel_job(state.sessions(), &id, quiet)
+        .await?;
     Ok(no_content())
 }
 

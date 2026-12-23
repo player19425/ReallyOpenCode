@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS messages (
   data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_session_seq_idx ON messages(session_id, seq);
+CREATE INDEX IF NOT EXISTS messages_session_created_idx ON messages(session_id, created);
 CREATE TABLE IF NOT EXISTS inbox (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
@@ -59,6 +60,29 @@ DROP INDEX IF EXISTS session_events_session_seq_idx;
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  notification_id TEXT PRIMARY KEY,
+  id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  child_session_id TEXT,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created REAL NOT NULL,
+  updated REAL NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_session_idx ON jobs(session_id);
+CREATE INDEX IF NOT EXISTS jobs_child_session_idx ON jobs(child_session_id);
+CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs(status);
+CREATE TABLE IF NOT EXISTS execution_claims (
+  session_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  pid INTEGER NOT NULL DEFAULT 0,
+  started_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL,
+  start_seq INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0
 );
 "#;
 
@@ -503,6 +527,320 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // ---- jobs ------------------------------------------------------------
+
+    pub fn put_job(&self, job: &Value) -> Result<()> {
+        let notification_id = str_field(job, "notificationID")
+            .or_else(|| str_field(job, "id"))
+            .ok_or_else(|| anyhow!("job.notificationID is required"))?;
+        let id = str_field(job, "id").unwrap_or(notification_id);
+        let session_id =
+            str_field(job, "sessionID").ok_or_else(|| anyhow!("job.sessionID is required"))?;
+        let child_session_id = str_field(job, "childSessionID");
+        let kind = str_field(job, "kind").unwrap_or("");
+        let status = str_field(job, "status").unwrap_or("");
+        let created = job
+            .pointer("/time/created")
+            .and_then(Value::as_f64)
+            .or_else(|| job.get("created").and_then(Value::as_f64))
+            .unwrap_or_else(now_ms);
+        let updated = job
+            .pointer("/time/updated")
+            .and_then(Value::as_f64)
+            .or_else(|| job.get("updated").and_then(Value::as_f64))
+            .unwrap_or(created);
+        let data = serde_json::to_string(job)?;
+
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO jobs (notification_id, id, session_id, child_session_id, kind, status, created, updated, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(notification_id) DO UPDATE SET
+               id = excluded.id,
+               session_id = excluded.session_id,
+               child_session_id = excluded.child_session_id,
+               kind = excluded.kind,
+               status = excluded.status,
+               created = excluded.created,
+               updated = excluded.updated,
+               data = excluded.data",
+            rusqlite::params![
+                notification_id,
+                id,
+                session_id,
+                child_session_id,
+                kind,
+                status,
+                created,
+                updated,
+                data
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_job(&self, notification_id: &str) -> Result<Option<Value>> {
+        let data: Option<String> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT data FROM jobs WHERE notification_id = ?1",
+                [notification_id],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        match data {
+            Some(text) => Ok(Some(parse_json(&text)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<Value>> {
+        let rows: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT data FROM jobs ORDER BY created ASC, updated ASC, notification_id ASC",
+            )?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        rows.iter().map(|text| parse_json(text)).collect()
+    }
+
+    pub fn delete_job(&self, notification_id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM jobs WHERE notification_id = ?1",
+            [notification_id],
+        )?;
+        Ok(())
+    }
+
+    // ---- execution claims ------------------------------------------------
+
+    pub fn put_claim(
+        &self,
+        session_id: &str,
+        owner: &str,
+        pid: u32,
+        now: f64,
+        start_seq: i64,
+    ) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO execution_claims (session_id, owner, pid, started_at, heartbeat_at, start_seq, attempts)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, 0)
+             ON CONFLICT(session_id) DO UPDATE SET
+               owner = excluded.owner,
+               pid = excluded.pid,
+               heartbeat_at = excluded.heartbeat_at,
+               start_seq = excluded.start_seq",
+            rusqlite::params![session_id, owner, pid as i64, now, start_seq],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_claim(&self, session_id: &str) -> Result<Option<Value>> {
+        let row: Option<(String, i64, f64, f64, i64, i64)> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT owner, pid, started_at, heartbeat_at, start_seq, attempts
+                   FROM execution_claims WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+        Ok(row.map(
+            |(owner, pid, started_at, heartbeat_at, start_seq, attempts)| {
+                claim_json(
+                    session_id,
+                    &owner,
+                    pid,
+                    started_at,
+                    heartbeat_at,
+                    start_seq,
+                    attempts,
+                )
+            },
+        ))
+    }
+
+    pub fn list_claims(&self) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String, i64, f64, f64, i64, i64)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT session_id, owner, pid, started_at, heartbeat_at, start_seq, attempts
+                   FROM execution_claims ORDER BY started_at ASC, session_id ASC",
+            )?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows
+            .into_iter()
+            .map(
+                |(session_id, owner, pid, started_at, heartbeat_at, start_seq, attempts)| {
+                    claim_json(
+                        &session_id,
+                        &owner,
+                        pid,
+                        started_at,
+                        heartbeat_at,
+                        start_seq,
+                        attempts,
+                    )
+                },
+            )
+            .collect())
+    }
+
+    pub fn update_claim_attempts(&self, session_id: &str, attempts: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE execution_claims SET attempts = ?1 WHERE session_id = ?2",
+            rusqlite::params![attempts, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn heartbeat_claim(&self, session_id: &str, now: f64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE execution_claims SET heartbeat_at = ?1 WHERE session_id = ?2",
+            rusqlite::params![now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_claim(&self, session_id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM execution_claims WHERE session_id = ?1",
+            [session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_stale_claims(&self, owner: &str) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String, i64, f64, f64, i64, i64)> = {
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            let rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT session_id, owner, pid, started_at, heartbeat_at, start_seq, attempts
+                       FROM execution_claims WHERE owner <> ?1
+                      ORDER BY started_at ASC, session_id ASC",
+                )?;
+                stmt.query_map([owner], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute("DELETE FROM execution_claims WHERE owner <> ?1", [owner])?;
+            tx.commit()?;
+            rows
+        };
+        Ok(rows
+            .into_iter()
+            .map(
+                |(session_id, owner, pid, started_at, heartbeat_at, start_seq, attempts)| {
+                    claim_json(
+                        &session_id,
+                        &owner,
+                        pid,
+                        started_at,
+                        heartbeat_at,
+                        start_seq,
+                        attempts,
+                    )
+                },
+            )
+            .collect())
+    }
+
+    // ---- message sequence helpers ---------------------------------------
+
+    pub fn last_message_seq(&self, session_id: &str) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn last_assistant_message_after(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+    ) -> Result<Option<Value>> {
+        let data: Option<String> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT data FROM messages
+                  WHERE session_id = ?1 AND seq > ?2
+                    AND CASE WHEN json_valid(data) THEN
+                          COALESCE(json_extract(data, '$.type'), json_extract(data, '$.role'))
+                        END = 'assistant'
+                  ORDER BY seq DESC, id DESC LIMIT 1",
+                rusqlite::params![session_id, after_seq],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        match data {
+            Some(text) => Ok(Some(parse_json(&text)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn claim_json(
+    session_id: &str,
+    owner: &str,
+    pid: i64,
+    started_at: f64,
+    heartbeat_at: f64,
+    start_seq: i64,
+    attempts: i64,
+) -> Value {
+    serde_json::json!({
+        "sessionID": session_id,
+        "owner": owner,
+        "pid": pid,
+        "startedAt": started_at,
+        "heartbeatAt": heartbeat_at,
+        "startSeq": start_seq,
+        "attempts": attempts,
+    })
 }
 
 fn parse_json(text: &str) -> Result<Value> {
@@ -829,6 +1167,187 @@ mod tests {
         assert_eq!(
             store.kv_get("obj").unwrap(),
             Some(json!({ "a": [1, 2, 3] }))
+        );
+    }
+
+    #[test]
+    fn jobs_crud_persistence_and_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.db");
+        let store = Store::open(&path).unwrap();
+
+        let first = json!({
+            "notificationID": "job_n1",
+            "id": "job_1",
+            "sessionID": "ses_owner",
+            "childSessionID": "ses_child",
+            "kind": "subagent",
+            "status": "running",
+            "time": { "created": 10.0, "updated": 20.0 },
+            "payload": { "n": 1 }
+        });
+        let second = json!({
+            "id": "job_2",
+            "sessionID": "ses_owner",
+            "kind": "background",
+            "status": "completed",
+            "time": { "created": 5.0, "updated": 30.0 }
+        });
+
+        store.put_job(&first).unwrap();
+        store.put_job(&second).unwrap();
+        assert!(store.put_job(&json!({ "id": "job_x" })).is_err());
+
+        let jobs = store.list_jobs().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0]["id"], json!("job_2"));
+        assert_eq!(jobs[1], first);
+        assert_eq!(store.get_job("job_n1").unwrap(), Some(first.clone()));
+        // Falls back to `id` when notificationID is absent.
+        assert_eq!(store.get_job("job_2").unwrap(), Some(second.clone()));
+        assert_eq!(store.get_job("missing").unwrap(), None);
+
+        let updated = json!({
+            "notificationID": "job_n1",
+            "id": "job_1",
+            "sessionID": "ses_owner",
+            "childSessionID": "ses_other_child",
+            "kind": "subagent",
+            "status": "completed",
+            "time": { "created": 10.0, "updated": 40.0 },
+            "payload": { "n": 2 }
+        });
+        store.put_job(&updated).unwrap();
+        assert_eq!(store.get_job("job_n1").unwrap(), Some(updated.clone()));
+        assert_eq!(store.list_jobs().unwrap().len(), 2);
+
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_job("job_n1").unwrap(), Some(updated));
+        assert_eq!(reopened.get_job("job_2").unwrap(), Some(second.clone()));
+
+        reopened.delete_job("job_n1").unwrap();
+        assert_eq!(reopened.get_job("job_n1").unwrap(), None);
+        assert_eq!(reopened.list_jobs().unwrap(), vec![second]);
+        reopened.delete_job("job_n1").unwrap();
+    }
+
+    #[test]
+    fn execution_claims_upsert_attempts_heartbeat_release() {
+        let store = Store::open_memory().unwrap();
+        assert_eq!(store.get_claim("ses_1").unwrap(), None);
+        assert!(store.list_claims().unwrap().is_empty());
+
+        store.put_claim("ses_1", "owner_a", 100, 1000.0, 3).unwrap();
+        let claim = store.get_claim("ses_1").unwrap().unwrap();
+        assert_eq!(
+            claim,
+            json!({
+                "sessionID": "ses_1",
+                "owner": "owner_a",
+                "pid": 100,
+                "startedAt": 1000.0,
+                "heartbeatAt": 1000.0,
+                "startSeq": 3,
+                "attempts": 0
+            })
+        );
+
+        // Re-claim by another owner updates owner/pid/heartbeat/start_seq but keeps started_at and attempts.
+        store.update_claim_attempts("ses_1", 2).unwrap();
+        store.put_claim("ses_1", "owner_b", 200, 1500.0, 7).unwrap();
+        let claim = store.get_claim("ses_1").unwrap().unwrap();
+        assert_eq!(claim["owner"], json!("owner_b"));
+        assert_eq!(claim["pid"], json!(200));
+        assert_eq!(claim["startedAt"], json!(1000.0));
+        assert_eq!(claim["heartbeatAt"], json!(1500.0));
+        assert_eq!(claim["startSeq"], json!(7));
+        assert_eq!(claim["attempts"], json!(2));
+
+        store.heartbeat_claim("ses_1", 2000.0).unwrap();
+        assert_eq!(
+            store.get_claim("ses_1").unwrap().unwrap()["heartbeatAt"],
+            json!(2000.0)
+        );
+
+        store.put_claim("ses_2", "owner_a", 300, 1100.0, 0).unwrap();
+        store.put_claim("ses_3", "owner_c", 400, 1200.0, 1).unwrap();
+        let claims = store.list_claims().unwrap();
+        assert_eq!(claims.len(), 3);
+        assert_eq!(claims[0]["sessionID"], json!("ses_1"));
+        assert_eq!(claims[1]["sessionID"], json!("ses_2"));
+        assert_eq!(claims[2]["sessionID"], json!("ses_3"));
+
+        let stale = store.clear_stale_claims("owner_a").unwrap();
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[0]["sessionID"], json!("ses_1"));
+        assert_eq!(stale[0]["owner"], json!("owner_b"));
+        assert_eq!(stale[1]["sessionID"], json!("ses_3"));
+        assert_eq!(store.get_claim("ses_1").unwrap(), None);
+        assert!(store.get_claim("ses_2").unwrap().is_some());
+        assert_eq!(store.get_claim("ses_3").unwrap(), None);
+
+        store.release_claim("ses_2").unwrap();
+        assert_eq!(store.get_claim("ses_2").unwrap(), None);
+        store.release_claim("ses_2").unwrap();
+        assert!(store.list_claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn message_seq_and_last_assistant_after() {
+        let store = Store::open_memory().unwrap();
+        assert_eq!(store.last_message_seq("ses_m").unwrap(), 0);
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 0).unwrap(),
+            None
+        );
+
+        let u1 = json!({ "id": "msg_u1", "type": "user", "time": { "created": 1.0 } });
+        let a1 = json!({ "id": "msg_a1", "type": "assistant", "time": { "created": 2.0 } });
+        let u2 = json!({ "id": "msg_u2", "type": "user", "time": { "created": 3.0 } });
+        let a2 = json!({ "id": "msg_a2", "type": "assistant", "time": { "created": 4.0 } });
+        store.insert_message("ses_m", &u1).unwrap();
+        store.insert_message("ses_m", &a1).unwrap();
+        store.insert_message("ses_m", &u2).unwrap();
+        store.insert_message("ses_m", &a2).unwrap();
+        store
+            .insert_message("ses_other", &json!({ "id": "msg_o", "type": "assistant" }))
+            .unwrap();
+
+        assert_eq!(store.last_message_seq("ses_m").unwrap(), 4);
+        assert_eq!(store.last_message_seq("ses_other").unwrap(), 1);
+        assert_eq!(store.last_message_seq("missing").unwrap(), 0);
+
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 0).unwrap(),
+            Some(a2.clone())
+        );
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 2).unwrap(),
+            Some(a2.clone())
+        );
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 4).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 1).unwrap(),
+            Some(a2)
+        );
+        // Only user messages after the assistant: none.
+        store
+            .insert_message(
+                "ses_m",
+                &json!({ "id": "msg_u3", "type": "user", "time": { "created": 5.0 } }),
+            )
+            .unwrap();
+        assert_eq!(
+            store.last_assistant_message_after("ses_m", 4).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.last_assistant_message_after("ses_other", 0).unwrap(),
+            Some(json!({ "id": "msg_o", "type": "assistant" }))
         );
     }
 }

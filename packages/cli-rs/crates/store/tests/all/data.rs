@@ -208,6 +208,86 @@ async fn reconciles_a_stale_running_tool_when_execution_settles() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
+/// Shutdown interruption does the same cleanup as a user interruption: it settles running jobs, re-reads a live
+/// tool, revalidates the session, and keeps an interrupted idle marker marked as a shutdown.
+#[tokio::test(flavor = "local")]
+async fn shutdown_interruption_settles_jobs_live_tools_and_the_transcript() {
+    let completed = Arc::new(AtomicBool::new(false));
+    let (done, requests) = (completed.clone(), Log::<String>::default());
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            let completed = done.load(Ordering::SeqCst);
+            let log = log.clone();
+            log.push(req.path.clone());
+            async move {
+                if req.path.ends_with("/job") {
+                    return ok(json!({ "data": [] }));
+                }
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({ "data": session(0) }));
+                }
+                let state = if completed {
+                    json!({ "status": "completed", "input": {}, "metadata": {}, "content": [] })
+                } else {
+                    json!({ "status": "running", "input": {}, "metadata": {} })
+                };
+                let mut time = json!({ "created": 1 });
+                let mut tool_time = json!({ "created": 1, "ran": 1 });
+                if completed {
+                    time["completed"] = 2.into();
+                    tool_time["completed"] = 2.into();
+                }
+                ok(json!({
+                    "data": [{
+                        "id": "msg_assistant", "type": "assistant", "agent": "build",
+                        "model": { "providerID": "provider", "id": "model" }, "time": time,
+                        "content": [{ "type": "tool", "id": "call_execute", "name": "execute", "time": tool_time, "state": state }],
+                    }],
+                    "cursor": {},
+                }))
+            }
+        }),
+        Options::default(),
+    );
+    data.remember(info(session(0)));
+    data.set_status(&id(SESSION), SessionStatus::Running);
+    data.message_sync(&id(SESSION)).await.unwrap();
+    let job = json!({
+        "kind": "subagent", "id": "job_child", "sessionID": "ses_parent", "childSessionID": SESSION,
+        "agent": "general", "description": "Nested", "status": "running", "time": { "started": 1 },
+    });
+    emit(
+        &data,
+        json!({
+            "id": "evt_job", "created": 2, "type": "experimental.job.updated", "data": { "info": job },
+        }),
+    );
+    assert!(!data.read(|state| state.jobs(&id(SESSION)).is_empty()));
+    assert_eq!(data.read(|state| state.status(&id(SESSION))), SessionStatus::Running);
+    completed.store(true, Ordering::SeqCst);
+    let mut event = durable(
+        "session.execution.interrupted",
+        "evt_shutdown",
+        3,
+        json!({ "sessionID": SESSION, "reason": "shutdown" }),
+    );
+    event["metadata"] = json!({ "server": "restart" });
+    emit(&data, event);
+    assert_eq!(data.read(|state| state.status(&id(SESSION))), SessionStatus::Idle);
+    assert!(data.read(|state| state.jobs(&id(SESSION)).is_empty()), "subagent jobs end on shutdown");
+    wait(|| message(&data, SESSION, "msg_assistant")["content"][0]["state"]["status"] == "completed").await;
+    let idle = message(&data, SESSION, "msg_shutdown");
+    assert_eq!(idle["type"], "idle");
+    assert_eq!(idle["outcome"], "interrupted");
+    assert_eq!(idle["metadata"]["reason"], "shutdown");
+    assert_eq!(idle["metadata"]["server"], "restart");
+    assert!(requests.get().iter().any(|path| path == &format!("/api/session/{SESSION}/message")));
+    assert!(
+        requests.get().iter().filter(|path| path.as_str() == &format!("/api/session/{SESSION}/message")).count() >= 2
+    );
+}
+
 #[tokio::test(flavor = "local")]
 async fn omits_inline_tool_result_file_payloads_from_read_and_live_tool_results_when_asked() {
     let screenshot = format!("data:image/png;base64,{}", "A".repeat(4096));
@@ -697,6 +777,88 @@ async fn terminal_or_new_step_clears_a_completed_assistants_retry() {
         emit(&data, durable(terminal, "evt_4", 4, payload));
         assert!(message(&data, SESSION, "msg_a")["retry"].is_null(), "{terminal}");
     }
+}
+
+#[tokio::test(flavor = "local")]
+async fn reconnect_reconciles_running_sessions_missing_from_the_snapshot() {
+    let requests = Log::<String>::default();
+    let log = requests.clone();
+    let data = data(
+        handler(move |req: Req| {
+            let log = log.clone();
+            log.push(req.path.clone());
+            async move {
+                if req.path == "/api/session/active" {
+                    return ok(json!({ "data": {} }));
+                }
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({ "data": session(0) }));
+                }
+                if req.path == format!("/api/session/{SESSION}/message") {
+                    return ok(json!({ "data": [], "cursor": {} }));
+                }
+                if req.path.ends_with("/job") {
+                    return ok(json!({ "data": [] }));
+                }
+                ok(json!({ "location": { "directory": "/project" }, "data": [] }))
+            }
+        }),
+        Options::default(),
+    );
+    connected(&data);
+    settle().await;
+    data.remember(info(session(0)));
+    data.set_status(&id(SESSION), SessionStatus::Running);
+    data.message_sync(&id(SESSION)).await.unwrap();
+    let count = |path: &str| requests.get().iter().filter(|item| item.as_str() == path).count();
+    let messages = format!("/api/session/{SESSION}/message");
+    let before_messages = count(&messages);
+    let before_jobs = requests.get().iter().filter(|path| path.ends_with("/job")).count();
+    connected(&data);
+    wait(|| data.read(|state| state.status(&id(SESSION))) == SessionStatus::Idle).await;
+    wait(|| {
+        count(&messages) > before_messages
+            && requests.get().iter().filter(|path| path.ends_with("/job")).count() > before_jobs
+    })
+    .await;
+    assert!(count(&messages) > before_messages, "a stale running transcript is read again");
+    assert!(
+        requests.get().iter().filter(|path| path.ends_with("/job")).count() > before_jobs,
+        "a stale running job tree is read again"
+    );
+}
+
+#[tokio::test(flavor = "local")]
+async fn transient_snapshot_failures_retry_until_running_status_clears() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let count = active.clone();
+    let data = data(
+        handler(move |req: Req| {
+            let active = count.clone();
+            async move {
+                if req.path == "/api/session/active" {
+                    let attempt = active.fetch_add(1, Ordering::SeqCst);
+                    return if attempt == 0 { Reply::Fail("offline".into()) } else { ok(json!({ "data": {} })) };
+                }
+                if req.path == format!("/api/session/{SESSION}") {
+                    return ok(json!({ "data": session(0) }));
+                }
+                if req.path == format!("/api/session/{SESSION}/message") {
+                    return ok(json!({ "data": [], "cursor": {} }));
+                }
+                if req.path.ends_with("/job") {
+                    return ok(json!({ "data": [] }));
+                }
+                ok(json!({ "location": { "directory": "/project" }, "data": [] }))
+            }
+        }),
+        Options::default(),
+    );
+    data.remember(info(session(0)));
+    data.set_status(&id(SESSION), SessionStatus::Running);
+    connected(&data);
+    wait(|| data.read(|state| state.status(&id(SESSION))) == SessionStatus::Idle).await;
+    assert!(active.load(Ordering::SeqCst) >= 2, "the failed snapshot was retried");
 }
 
 #[tokio::test(flavor = "local")]

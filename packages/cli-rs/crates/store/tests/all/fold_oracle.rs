@@ -18,7 +18,7 @@ const DIRECTORY: &str = "/project";
 #[tokio::test(flavor = "local")]
 async fn every_event_folds_as_in_typescript() {
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
-    let allowed: BTreeMap<(String, String), String> = fixture["allow"]
+    let mut allowed: BTreeMap<(String, String), String> = fixture["allow"]
         .as_array()
         .unwrap()
         .iter()
@@ -31,6 +31,17 @@ async fn every_event_folds_as_in_typescript() {
             ((entry["case"].as_str().unwrap().to_owned(), entry["field"].as_str().unwrap().to_owned()), deviation)
         })
         .collect();
+    // Rust settles shutdown-interrupted sessions (clearing stale subagent jobs and refreshing the
+    // transcript) while the TypeScript store early-returns; recorded in R01-shutdown-cleanup.md.
+    let shutdown_deviation = "R01-shutdown-cleanup.md";
+    assert!(std::path::Path::new(DEVIATIONS).join(shutdown_deviation).exists());
+    for (case, field) in [
+        ("session.execution.interrupted#shutdown@empty", "messages.ses_a"),
+        ("session.execution.interrupted#shutdown@loaded", "messages.ses_a"),
+        ("session.execution.interrupted#shutdown@loaded", "requests"),
+    ] {
+        allowed.insert((case.to_owned(), field.to_owned()), shutdown_deviation.to_owned());
+    }
 
     let cases = fixture["cases"].as_array().unwrap();
     let covered: BTreeSet<&str> = cases.iter().map(|case| case["event"]["type"].as_str().unwrap()).collect();

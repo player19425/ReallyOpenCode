@@ -9,7 +9,7 @@ use crate::changes::Touched;
 use crate::core::{Effect, Jobs, Ticket};
 use crate::reads::{Read, SessionRead};
 use crate::sessions::SessionKey;
-use crate::state::{Error, Overlay, State};
+use crate::state::{Error, Overlay, SessionStatus, State};
 
 impl State {
     /// Running jobs owned by `session` or any session below it: a synced tree's listed members, plus jobs whose
@@ -116,11 +116,27 @@ impl State {
         }
     }
 
-    /// Reads the synced trees again, after `server.connected`.
+    /// Reads the synced trees again, after `server.connected`: trees synced before, loaded session roots, active
+    /// sessions, and owners of cached jobs. A cold or failed tree was never recorded as synced, and a restart must
+    /// still clear its stale jobs and running statuses.
     pub(crate) fn job_roots(&mut self, effects: &mut Vec<Effect>) {
-        for session in self.sessions.iter_mut().filter(|session| session.job_tree.is_some()) {
-            session.reads[SessionRead::Jobs].invalidate();
-            effects.push(Effect::Jobs(session.id.clone()));
+        let mut roots: HashSet<SessionID> = HashSet::new();
+        for session in self.sessions.iter() {
+            if session.life.deleted().is_some() {
+                continue;
+            }
+            let loaded_root = session.info.as_ref().is_some_and(|info| info.parent_id.is_none());
+            if session.job_tree.is_some() || loaded_root || session.status == Some(SessionStatus::Running) {
+                roots.insert(session.id.clone());
+            }
+        }
+        for job in self.jobs.values() {
+            roots.insert(SessionID(job.session_id().to_owned()));
+        }
+        for id in roots {
+            let key = self.sessions.entry(&id);
+            self.sessions[key].reads[SessionRead::Jobs].invalidate();
+            effects.push(Effect::Jobs(id));
         }
     }
 

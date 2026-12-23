@@ -106,6 +106,34 @@ async fn a_subagent_job_is_owned_up_its_tree_and_by_the_child_it_runs() {
     assert_eq!(owned("ses_grandchild"), ["job_grandchild", "job_subagent"]);
 }
 
+/// A loaded session root that never synced jobs still re-fetches them on reconnect, so a job a restart cleared does
+/// not linger on its Busy count.
+#[tokio::test(flavor = "local")]
+async fn reconnect_lists_jobs_for_a_cold_loaded_root() {
+    let (data, lists) = setup();
+    let root_info = json!({
+        "id": "ses_root", "projectID": "project", "cost": 0,
+        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+        "time": { "created": 0, "updated": 0 }, "location": { "directory": "/project" },
+    });
+    data.remember(serde_json::from_value(root_info).unwrap());
+    update(&data, running("job_cached"));
+    assert_eq!(ids(&data), ["job_cached"]);
+    emit(&data, json!({ "id": "evt_connected", "created": 3, "type": "server.connected", "data": {} }));
+    request(&lists, 0).await.resolve(json!([]));
+    wait(|| ids(&data).is_empty()).await;
+}
+
+/// A running session with no loaded info also re-fetches its jobs on reconnect.
+#[tokio::test(flavor = "local")]
+async fn reconnect_lists_jobs_for_an_active_session() {
+    let (data, lists) = setup();
+    data.set_status(&root(), opencode_store::SessionStatus::Running);
+    emit(&data, json!({ "id": "evt_connected", "created": 3, "type": "server.connected", "data": {} }));
+    request(&lists, 0).await.resolve(json!([running("job_live")]));
+    wait(|| ids(&data) == ["job_live"]).await;
+}
+
 #[tokio::test(flavor = "local")]
 async fn applies_job_events_that_arrive_while_the_list_is_in_flight() {
     let (data, lists) = setup();

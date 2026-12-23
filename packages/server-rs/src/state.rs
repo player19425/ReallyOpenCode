@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::commands::CommandsService;
 use crate::config::ConfigService;
 use crate::events::EventBus;
+use crate::jobs::JobService;
 use crate::mcp::McpManager;
 use crate::permission::PermissionService;
 use crate::providers::Providers;
@@ -53,6 +54,7 @@ pub struct Inner {
     pub tools: ToolRegistry,
     pub permissions: PermissionService,
     pub sessions: SessionService,
+    pub jobs: JobService,
     pub skills: SkillsService,
     pub commands: CommandsService,
     pub mcp: McpManager,
@@ -96,6 +98,31 @@ impl AppState {
             tools.clone(),
             permissions.clone(),
         );
+        let jobs = JobService::new(db.clone(), events.clone());
+        tools.register(Arc::new(crate::tools::subagent::SubagentTool::new(
+            "subagent",
+            sessions.clone(),
+            jobs.clone(),
+        )));
+        tools.register(Arc::new(crate::tools::subagent::SubagentTool::new(
+            "task",
+            sessions.clone(),
+            jobs.clone(),
+        )));
+        let recovered = sessions.recover_on_startup();
+        if recovered > 0 {
+            tracing::info!(
+                recovered,
+                "settled interrupted sessions left by a previous process"
+            );
+        }
+        let recovered_jobs = jobs.recover_on_startup(&sessions);
+        if recovered_jobs > 0 {
+            tracing::info!(
+                recovered_jobs,
+                "reconciled background jobs left by a previous process"
+            );
+        }
         let inner = Inner {
             options,
             db,
@@ -105,6 +132,7 @@ impl AppState {
             tools,
             permissions,
             sessions,
+            jobs,
             skills,
             commands,
             mcp,
@@ -138,6 +166,9 @@ impl AppState {
     }
     pub fn sessions(&self) -> &SessionService {
         &self.inner.sessions
+    }
+    pub fn jobs(&self) -> &JobService {
+        &self.inner.jobs
     }
     pub fn skills(&self) -> &SkillsService {
         &self.inner.skills

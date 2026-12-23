@@ -97,13 +97,104 @@ fn enter_allows_once_and_the_prompt_returns() {
     assert!(screen.contains("Allow once"), "{screen}");
     assert!(screen.contains("Reject"), "{screen}");
     assert!(!screen.contains("Always allow"), "no save patterns:\n{screen}");
-    assert!(screen.contains("ctrl+f fullscreen"), "{screen}");
-    assert!(!screen.contains("╹▀"), "the prompt hides:\n{screen}");
+    assert!(screen.contains("alt+p focus"), "{screen}");
+    assert!(screen.contains("╹▀"), "the composer stays visible:\n{screen}");
 
+    // Focus the permission prompt explicitly; the bare letter `l` neither selects nor confirms.
+    harness.app.press("alt+p");
+    harness.wait_for("ctrl+f fullscreen");
+    harness.app.press("l");
     harness.app.press("enter");
     assert_eq!(harness.replies(1), [reply("per_1", "ses_root", json!({ "decision": "once" }))]);
     harness.wait_for("╹▀");
     assert!(!harness.app.text().contains("Permission required"));
+}
+
+#[test]
+fn a_permission_request_does_not_steal_a_focused_composer() {
+    use opencode_api::memory::{Memory, Route as MemoryRoute};
+    use opentui::widget::Widget;
+    let root = session("ses_root", None);
+    let empty = || support::list("/project", json!([]));
+    let mut routes = vec![
+        MemoryRoute::json("GET", "/api/session", 200, &json!({ "data": [&root], "cursor": {} })),
+        MemoryRoute::json("GET", "/api/location", 200, &support::location("/project")),
+        MemoryRoute::json(
+            "GET",
+            "/api/agent",
+            200,
+            &support::list("/project", json!([support::agent("build", "primary", false)])),
+        ),
+        MemoryRoute::json(
+            "GET",
+            "/api/model",
+            200,
+            &support::list("/project", json!([support::model("p", "m", "Model M")])),
+        ),
+        MemoryRoute::json("GET", "/api/provider", 200, &empty()),
+        MemoryRoute::json("GET", "/api/integration", 200, &empty()),
+        MemoryRoute::json("GET", "/api/form", 200, &empty()),
+        MemoryRoute::json("GET", "/api/command", 200, &empty()),
+        MemoryRoute::json("GET", "/api/skill", 200, &empty()),
+        MemoryRoute::json("GET", "/api/reference", 200, &empty()),
+        MemoryRoute::body("POST", "/api/session/ses_root/permission/per_1/reply", 204, None, ""),
+    ];
+    routes.extend(support::session_routes(&root));
+    let memory = Memory::new(routes);
+    let deps = Deps {
+        directory: "/project".into(),
+        route: support::session_route("ses_root"),
+        events: true,
+        config: support::config(support::decode(r#"{"animations": false, "tabs": {"mode": "off"}}"#)),
+        ..support::deps(Arc::new(memory.clone()))
+    };
+    let h = support::mount(100, 30, deps);
+    let composer_focused = || {
+        let textarea = h.tui.textarea.borrow().clone();
+        let focused = h.tui.app.focused().map(|widget| widget.id());
+        textarea.is_some_and(|textarea| Some(textarea.id()) == focused)
+    };
+    assert!(h.app.wait_until(WAIT, composer_focused), "the composer did not start focused");
+    h.wait("permissions synced", || memory.requests().iter().any(|seen| seen.path == "/api/permission/request"));
+    h.wait_for("Build · Model M p");
+    h.app.advance(std::time::Duration::from_millis(50));
+    h.app.type_text("draft");
+    h.wait_for("draft");
+
+    let request = request("per_1", "ses_root", "shell", &["git status"], &["git *"]);
+    memory.emit(&json!({ "id": "evt_asked", "created": 1, "type": "permission.asked", "data": request }));
+    let screen = h.wait_for("Permission required");
+    assert!(screen.contains("alt+p focus"), "{screen}");
+    assert!(composer_focused(), "the arriving permission stole the composer's focus");
+
+    h.app.type_text("ll");
+    let screen = h.wait_for("draftll");
+    assert!(screen.contains("Permission required"), "{screen}");
+    h.app.press("right");
+    h.app.press("left");
+    h.app.press("return");
+    h.app.advance(std::time::Duration::from_millis(50));
+    assert!(
+        !memory.requests().iter().any(|seen| seen.path.contains("/permission/per_1/reply")),
+        "typing arrows and enter answered the permission"
+    );
+
+    // Only an explicit focus (or click) gives the prompt the keys; then the keyboard flow still answers it.
+    h.app.press("alt+p");
+    h.wait_for("ctrl+f fullscreen");
+    h.app.press("right");
+    let screen = h.wait_for("This will always allow");
+    assert!(screen.contains("Permission required"), "{screen}");
+    h.app.press("return");
+    h.wait("permission replied", || {
+        memory.requests().iter().any(|seen| seen.path == "/api/session/ses_root/permission/per_1/reply")
+    });
+    let reply = memory
+        .requests()
+        .into_iter()
+        .find(|seen| seen.path == "/api/session/ses_root/permission/per_1/reply")
+        .expect("the permission reply was sent");
+    assert_eq!(reply.body.as_ref().unwrap()["decision"], json!("always"));
 }
 
 #[test]
@@ -116,6 +207,7 @@ fn always_shows_the_saved_patterns_and_replies_always() {
         Permissions::Prompt,
     );
     harness.wait_for("Always allow");
+    harness.app.press("alt+p");
     harness.app.press("right");
     let screen = harness.wait_for("This will always allow the following patterns");
     assert!(screen.contains("- git *"), "{screen}");
@@ -157,6 +249,8 @@ fn a_newer_root_permission_does_not_replace_the_shown_subagent_permission() {
     assert!(screen.contains("echo CHILD_FIRST"), "{screen}");
     assert!(!screen.contains("echo ROOT_SECOND"), "{screen}");
 
+    // The composer was focused when the request arrived, so typing belongs to it until permission is focused.
+    h.app.press("alt+p");
     h.app.press("return");
     h.wait("child replied", || {
         memory.requests().iter().any(|seen| seen.path == "/api/session/ses_permission_child/permission/per_child/reply")
@@ -179,6 +273,7 @@ fn escape_rejects_a_root_request() {
     );
     let screen = harness.wait_for("Read /etc/hosts");
     assert!(screen.contains("Path: /etc/hosts"), "{screen}");
+    harness.app.press("alt+p");
     harness.app.press("escape");
     assert_eq!(harness.replies(1), [reply("per_1", "ses_root", json!({ "decision": "reject" }))]);
 }
@@ -195,15 +290,17 @@ fn a_subagent_rejection_asks_what_to_do_differently() {
     harness.tui.data.remember(child);
     harness.wait_for("Grep \"TODO\"");
 
-    // A request from below ends with `View`, which `h` wraps to; `l` moves from "Allow once" to "Reject".
+    // A request from below ends with `View`, which the arrows wrap through; `right` moves from "Allow once" to "Reject".
     harness.wait_for("Allow once   Reject   View");
-    harness.app.press("l");
+    harness.app.press("alt+p");
+    harness.app.press("right");
     harness.app.press("enter");
     harness.wait_for("Tell OpenCode what to do differently");
     // Escape goes back to the question without replying.
     harness.app.press("escape");
     harness.wait_for("Grep \"TODO\"");
-    harness.app.press("l");
+    harness.app.press("alt+p");
+    harness.app.press("right");
     harness.app.press("enter");
     harness.wait_for("Reject permission");
 
@@ -235,7 +332,8 @@ fn a_theme_switch_keeps_the_rejection_and_its_reason() {
             let child: SessionInfo = serde_json::from_value(session("ses_child", Some("ses_root"))).unwrap();
             harness.tui.data.remember(child);
             harness.wait_for("Grep \"TODO\"");
-            harness.app.press("l");
+            harness.app.press("alt+p");
+            harness.app.press("right");
             harness.app.press("enter");
             harness.wait_for("Reject permission");
             harness.app.type_text("use rg");
@@ -250,6 +348,8 @@ fn ctrl_f_toggles_fullscreen_and_escape_minimizes_first() {
         Fixture { root: vec![request("per_1", "ses_root", "webfetch", &[], &[])], ..Fixture::default() },
         Permissions::Prompt,
     );
+    harness.wait_for("Permission required");
+    harness.app.press("alt+p");
     harness.wait_for("ctrl+f fullscreen");
     harness.app.press("ctrl+f");
     harness.wait_for("ctrl+f minimize");
@@ -324,6 +424,7 @@ fn autoaccept_prompts_for_required_requests_and_approves_ordinary_ones() {
         assert!(!opencode_tui::routes::session::permission::tool_pending(&harness.tui, state, &session, "call_1"));
         assert!(opencode_tui::routes::session::permission::tool_pending(&harness.tui, state, &session, "call_2"));
     });
+    harness.app.press("alt+p");
     harness.app.press("enter");
     assert_eq!(harness.replies(1), [reply("per_2", "ses_root", json!({ "decision": "once" }))]);
 }
@@ -645,7 +746,7 @@ mod model {
         fn keys(&self) -> &'static [&'static str] {
             match self.shown {
                 Shown::Hidden => &[],
-                Shown::Asking { .. } => &["left", "right", "h", "l", "ctrl+f", "escape", "ctrl+c", "enter"],
+                Shown::Asking { .. } => &["left", "right", "ctrl+f", "escape", "ctrl+c", "enter"],
                 Shown::Rejecting { .. } => &["z", "h", "l", "ctrl+c", "escape", "enter"],
             }
         }
@@ -666,12 +767,12 @@ mod model {
                         _ => "reject",
                     };
                     let select = match key {
-                        "left" | "h" => {
+                        "left" => {
                             self.shown =
                                 Shown::Asking { id: id.clone(), selected: (selected + count - 1) % count, expanded };
                             None
                         }
-                        "right" | "l" => {
+                        "right" => {
                             self.shown = Shown::Asking { id: id.clone(), selected: (selected + 1) % count, expanded };
                             None
                         }
@@ -941,6 +1042,13 @@ mod model {
             let mut want = run.apply(&mut model, &event);
             history.push(event);
             let observation = model.observation();
+            // Permission prompts are passive while the composer is focused. Focus one explicitly before the step's
+            // observation, as a user would with `alt+p`, so random key steps meet the prompt's keys.
+            if matches!(model.shown, Shown::Asking { .. }) {
+                let shown = run.app.wait_until(WAIT, || observe(&run.app, &run.tui).question);
+                assert!(shown, "seed {seed}, step {step}: the permission prompt never appeared");
+                run.app.press("alt+p");
+            }
             // The store must hold what the server holds: a request asked or answered in a session the screen
             // does not show changes nothing visible, and the next step would act on the store before it. A reply
             // the step should not cause lands in this step's replies or the next one's, which the model never

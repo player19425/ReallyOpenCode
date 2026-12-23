@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -15,7 +15,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::config::ConfigService;
 use crate::tools::{
@@ -33,6 +33,27 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONNECT_ATTEMPTS: usize = 5;
+const RECONNECT_ATTEMPTS: usize = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
+
+fn call_timeout() -> Duration {
+    std::env::var("OPENCODE_MCP_CALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(CALL_TIMEOUT)
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() > 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
 
 /// Owns background MCP connections and exposes configured server statuses for `GET /api/mcp`.
 #[derive(Clone)]
@@ -42,11 +63,11 @@ pub struct McpManager {
 
 struct Inner {
     /// Latest wire status object (`Mcp.Status`) by server name.
-    statuses: Mutex<HashMap<String, Value>>,
+    statuses: Arc<Mutex<HashMap<String, Value>>>,
     /// Configuration order, used to return statuses deterministically.
     order: Vec<String>,
-    /// Live handles kept alive so background connections (and stdio processes) outlive their startup task.
-    connections: Mutex<HashMap<String, Arc<ServerHandle>>>,
+    /// Live connection slots kept alive so background connections (and stdio processes) outlive their startup task.
+    connections: Mutex<HashMap<String, Arc<ServerSlot>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Model-facing tool names already claimed by MCP servers.
     #[allow(dead_code)]
@@ -63,7 +84,7 @@ impl McpManager {
         let used_names = Arc::new(Mutex::new(HashSet::new()));
         let manager = Self {
             inner: Arc::new(Inner {
-                statuses: Mutex::new(HashMap::new()),
+                statuses: Arc::new(Mutex::new(HashMap::new())),
                 order,
                 connections: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Vec::new()),
@@ -94,43 +115,17 @@ impl McpManager {
                         &name,
                         json!({ "status": "pending" }),
                     );
-                    let inner = manager.inner.clone();
-                    let tools = tools.clone();
-                    let directory = directory.clone();
-                    let used_names = used_names.clone();
-                    let server_name = name.clone();
+                    let slot = Arc::new(ServerSlot::new(
+                        name.clone(),
+                        server_config,
+                        directory.clone(),
+                        tools.clone(),
+                        used_names.clone(),
+                        manager.inner.statuses.clone(),
+                    ));
+                    lock_or_recover(&manager.inner.connections).insert(name.clone(), slot.clone());
                     let task = tokio::spawn(async move {
-                        match connect_and_register(
-                            &server_name,
-                            server_config,
-                            &directory,
-                            &tools,
-                            used_names.as_ref(),
-                        )
-                        .await
-                        {
-                            Ok(handle) => {
-                                lock_or_recover(&inner.connections)
-                                    .insert(server_name.clone(), handle);
-                                set_status(
-                                    &inner.statuses,
-                                    &server_name,
-                                    json!({ "status": "connected" }),
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    server = %server_name,
-                                    error = %error,
-                                    "MCP server failed to connect"
-                                );
-                                set_status(
-                                    &inner.statuses,
-                                    &server_name,
-                                    json!({ "status": "failed", "error": error }),
-                                );
-                            }
-                        }
+                        supervise_connection(slot).await;
                     });
                     lock_or_recover(&manager.inner.tasks).push(task);
                 }
@@ -164,17 +159,12 @@ impl McpManager {
                 task.abort();
             }
         }
-        let handles: Vec<Arc<ServerHandle>> = {
+        let slots: Vec<Arc<ServerSlot>> = {
             let mut connections = lock_or_recover(&self.inner.connections);
-            connections.drain().map(|(_, handle)| handle).collect()
+            connections.drain().map(|(_, slot)| slot).collect()
         };
-        for handle in handles {
-            handle.mark_closed();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    handle.close().await;
-                });
-            }
+        for slot in slots {
+            slot.shutdown();
         }
     }
 }
@@ -306,29 +296,52 @@ struct ServerHandle {
 }
 
 enum Transport {
-    Stdio(Arc<AsyncMutex<StdioConn>>),
+    Stdio(Arc<StdioTransport>),
     Http(Arc<HttpTransport>),
 }
 
+impl Transport {
+    fn is_closed(&self) -> bool {
+        match self {
+            Transport::Stdio(connection) => connection.is_closed(),
+            Transport::Http(http) => http.is_closed(),
+        }
+    }
+
+    fn mark_closed(&self) {
+        match self {
+            Transport::Stdio(connection) => connection.mark_closed(),
+            Transport::Http(http) => http.mark_closed(),
+        }
+    }
+}
+
 impl ServerHandle {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.transport.is_closed()
+    }
+
     async fn request(
         &self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_closed() {
             return Err("MCP server connection is closed".to_string());
         }
-        match &self.transport {
-            Transport::Stdio(connection) => {
-                let mut guard = connection.lock().await;
-                if self.closed.load(Ordering::SeqCst) {
-                    return Err("MCP server connection is closed".to_string());
-                }
-                guard.request(method, params, timeout).await
+        let operation = async {
+            match &self.transport {
+                Transport::Stdio(connection) => connection.request(method, params, timeout).await,
+                Transport::Http(http) => http.request(method, params, timeout).await,
             }
-            Transport::Http(http) => http.request(method, params, timeout).await,
+        };
+        match tokio::time::timeout(timeout, operation).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "MCP request `{method}` timed out after {}",
+                format_timeout(timeout)
+            )),
         }
     }
 
@@ -338,32 +351,33 @@ impl ServerHandle {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<(), String> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.is_closed() {
             return Err("MCP server connection is closed".to_string());
         }
-        match &self.transport {
-            Transport::Stdio(connection) => {
-                let mut guard = connection.lock().await;
-                if self.closed.load(Ordering::SeqCst) {
-                    return Err("MCP server connection is closed".to_string());
-                }
-                guard.notify(method, params, timeout).await
+        let operation = async {
+            match &self.transport {
+                Transport::Stdio(connection) => connection.notify(method, params, timeout).await,
+                Transport::Http(http) => http.notify(method, params, timeout).await,
             }
-            Transport::Http(http) => http.notify(method, params, timeout).await,
+        };
+        match tokio::time::timeout(timeout, operation).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "MCP notification `{method}` timed out after {}",
+                format_timeout(timeout)
+            )),
         }
     }
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.transport.mark_closed();
     }
 
     async fn close(&self) {
         self.mark_closed();
         match &self.transport {
-            Transport::Stdio(connection) => {
-                let mut guard = connection.lock().await;
-                guard.close().await;
-            }
+            Transport::Stdio(connection) => connection.close().await,
             Transport::Http(http) => http.close().await,
         }
     }
@@ -377,7 +391,7 @@ async fn open_handle(
     let transport = match config {
         ServerConfig::Local(local) => {
             let connection = spawn_stdio(server_name, local, directory).await?;
-            Transport::Stdio(Arc::new(AsyncMutex::new(connection)))
+            Transport::Stdio(Arc::new(connection))
         }
         ServerConfig::Remote(remote) => Transport::Http(Arc::new(HttpTransport::new(remote)?)),
     };
@@ -387,15 +401,7 @@ async fn open_handle(
     })
 }
 
-async fn connect_and_register(
-    server_name: &str,
-    config: ServerConfig,
-    directory: &Path,
-    tools: &ToolRegistry,
-    used_names: &Mutex<HashSet<String>>,
-) -> Result<Arc<ServerHandle>, String> {
-    let handle = Arc::new(open_handle(server_name, &config, directory).await?);
-
+async fn initialize_handle(handle: &ServerHandle) -> Result<(), String> {
     let initialize_params = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
@@ -412,45 +418,136 @@ async fn connect_and_register(
         .notify("notifications/initialized", None, HANDSHAKE_TIMEOUT)
         .await
         .map_err(|error| format!("initialized notification failed: {error}"))?;
+    Ok(())
+}
 
-    let mut cursor: Option<String> = None;
-    let mut pages = 0usize;
-    let mut seen_tools = HashSet::new();
-    let mut registered = 0usize;
+/// One configured MCP server. Owns reconnection state so registered tools can survive transport loss.
+struct ServerSlot {
+    name: String,
+    config: ServerConfig,
+    directory: PathBuf,
+    tools: ToolRegistry,
+    used_names: Arc<Mutex<HashSet<String>>>,
+    statuses: Arc<Mutex<HashMap<String, Value>>>,
+    current: Mutex<Option<Arc<ServerHandle>>>,
+    connect_lock: AsyncMutex<()>,
+    shutting_down: AtomicBool,
+}
 
-    loop {
-        if pages >= MAX_LIST_PAGES {
-            tracing::warn!(
-                server = %server_name,
-                pages,
-                "MCP tools/list page limit reached"
-            );
-            break;
+impl ServerSlot {
+    fn new(
+        name: String,
+        config: ServerConfig,
+        directory: PathBuf,
+        tools: ToolRegistry,
+        used_names: Arc<Mutex<HashSet<String>>>,
+        statuses: Arc<Mutex<HashMap<String, Value>>>,
+    ) -> Self {
+        Self {
+            name,
+            config,
+            directory,
+            tools,
+            used_names,
+            statuses,
+            current: Mutex::new(None),
+            connect_lock: AsyncMutex::new(()),
+            shutting_down: AtomicBool::new(false),
         }
-        pages += 1;
-        let params = match &cursor {
-            Some(cursor) => json!({ "cursor": cursor }),
-            None => json!({}),
-        };
-        let result = handle
-            .request("tools/list", Some(params), CATALOG_TIMEOUT)
-            .await
-            .map_err(|error| format!("tools/list failed: {error}"))?;
-        let page = parse_tools_page(&result)
-            .map_err(|error| format!("invalid tools/list response: {error}"))?;
+    }
 
+    fn current_handle(&self) -> Option<Arc<ServerHandle>> {
+        lock_or_recover(&self.current)
+            .clone()
+            .filter(|handle| !handle.is_closed())
+    }
+
+    async fn establish(&self) -> Result<Arc<ServerHandle>, String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("MCP server connection is closed".to_string());
+        }
+        let handle = Arc::new(open_handle(&self.name, &self.config, &self.directory).await?);
+        if let Err(error) = initialize_handle(&handle).await {
+            handle.close().await;
+            return Err(error);
+        }
+        Ok(handle)
+    }
+
+    async fn connect_and_register(self: &Arc<Self>) -> Result<(), String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("MCP server connection is closed".to_string());
+        }
+        let _guard = self.connect_lock.lock().await;
+        if self.current_handle().is_some() {
+            return Ok(());
+        }
+        let handle = self.establish().await?;
+        let listed = match self.list_all_tools(&handle).await {
+            Ok(listed) => listed,
+            Err(error) => {
+                handle.close().await;
+                return Err(error);
+            }
+        };
+        self.register_tools(listed);
+        *lock_or_recover(&self.current) = Some(handle);
+        set_status(&self.statuses, &self.name, json!({ "status": "connected" }));
+        Ok(())
+    }
+
+    async fn list_all_tools(&self, handle: &ServerHandle) -> Result<Vec<ListedTool>, String> {
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        let mut seen_tools = HashSet::new();
+        let mut listed = Vec::new();
+        loop {
+            if pages >= MAX_LIST_PAGES {
+                tracing::warn!(
+                    server = %self.name,
+                    pages,
+                    "MCP tools/list page limit reached"
+                );
+                break;
+            }
+            pages += 1;
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let result = handle
+                .request("tools/list", Some(params), CATALOG_TIMEOUT)
+                .await
+                .map_err(|error| format!("tools/list failed: {error}"))?;
+            let page = parse_tools_page(&result)
+                .map_err(|error| format!("invalid tools/list response: {error}"))?;
+            for tool in page.tools {
+                if seen_tools.insert(tool.name.clone()) {
+                    listed.push(tool);
+                }
+            }
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            if next.is_empty() || cursor.as_deref() == Some(next.as_str()) {
+                break;
+            }
+            cursor = Some(next);
+        }
+        Ok(listed)
+    }
+
+    fn register_tools(self: &Arc<Self>, listed: Vec<ListedTool>) {
+        let mut registered = 0usize;
         for ListedTool {
             name: tool_name,
             description,
             input_schema,
-        } in page.tools
+        } in listed
         {
-            if !seen_tools.insert(tool_name.clone()) {
-                continue;
-            }
-            let base = sanitize_tool_name(server_name, &tool_name);
+            let base = sanitize_tool_name(&self.name, &tool_name);
             let exposed = {
-                let mut used = lock_or_recover(used_names);
+                let mut used = lock_or_recover(&self.used_names);
                 unique_tool_name(&base, &mut used)
             };
             let description = match description {
@@ -458,9 +555,9 @@ async fn connect_and_register(
                 _ => format!("MCP tool {tool_name}"),
             };
             let schema = build_input_schema(input_schema.as_ref());
-            tools.register(Arc::new(McpTool {
-                handle: handle.clone(),
-                server_name: server_name.to_string(),
+            self.tools.register(Arc::new(McpTool {
+                slot: self.clone(),
+                server_name: self.name.clone(),
                 tool_name,
                 exposed_name: exposed,
                 description,
@@ -468,40 +565,226 @@ async fn connect_and_register(
             }));
             registered += 1;
         }
-
-        let Some(next) = page.next_cursor else {
-            break;
-        };
-        if next.is_empty() || cursor.as_deref() == Some(next.as_str()) {
-            break;
-        }
-        cursor = Some(next);
+        tracing::info!(server = %self.name, tools = registered, "MCP server connected");
     }
 
-    tracing::info!(server = %server_name, tools = registered, "MCP server connected");
-    Ok(handle)
+    async fn acquire_handle(&self) -> Result<Arc<ServerHandle>, String> {
+        if let Some(handle) = self.current_handle() {
+            return Ok(handle);
+        }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("MCP server connection is closed".to_string());
+        }
+        let stale = lock_or_recover(&self.current).take();
+        if let Some(stale) = stale {
+            stale.close().await;
+        }
+        let _guard = self.connect_lock.lock().await;
+        if let Some(handle) = self.current_handle() {
+            return Ok(handle);
+        }
+        let mut last_error = "MCP server connection is closed".to_string();
+        for attempt in 1..=RECONNECT_ATTEMPTS {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(last_error);
+            }
+            match self.establish().await {
+                Ok(handle) => {
+                    *lock_or_recover(&self.current) = Some(handle.clone());
+                    set_status(&self.statuses, &self.name, json!({ "status": "connected" }));
+                    tracing::info!(server = %self.name, attempt, "MCP server reconnected");
+                    return Ok(handle);
+                }
+                Err(error) => {
+                    last_error = error;
+                    if attempt < RECONNECT_ATTEMPTS {
+                        let delay = RETRY_BASE_DELAY
+                            .saturating_mul(1u32 << (attempt - 1).min(8))
+                            .min(RETRY_MAX_DELAY);
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+        set_status(
+            &self.statuses,
+            &self.name,
+            json!({ "status": "failed", "error": last_error }),
+        );
+        Err(last_error)
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let operation = async {
+            let handle = self.acquire_handle().await?;
+            handle.request(method, params, timeout).await
+        };
+        match tokio::time::timeout(timeout, operation).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "MCP request `{method}` timed out after {}",
+                format_timeout(timeout)
+            )),
+        }
+    }
+
+    fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let handle = lock_or_recover(&self.current).take();
+        let Some(handle) = handle else {
+            return;
+        };
+        handle.mark_closed();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, handle.close()).await;
+            });
+        }
+    }
+}
+
+async fn supervise_connection(slot: Arc<ServerSlot>) {
+    let mut delay = RETRY_BASE_DELAY;
+    for attempt in 1..=MAX_CONNECT_ATTEMPTS {
+        match slot.connect_and_register().await {
+            Ok(()) => return,
+            Err(error) => {
+                set_status(
+                    &slot.statuses,
+                    &slot.name,
+                    json!({ "status": "failed", "error": error }),
+                );
+                if attempt >= MAX_CONNECT_ATTEMPTS {
+                    tracing::warn!(
+                        server = %slot.name,
+                        attempt,
+                        error = %error,
+                        "MCP server failed to connect; giving up"
+                    );
+                    return;
+                }
+                tracing::warn!(
+                    server = %slot.name,
+                    attempt,
+                    error = %error,
+                    "MCP server failed to connect; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RETRY_MAX_DELAY);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Stdio transport
 // ---------------------------------------------------------------------------
 
-struct StdioConn {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
+type PendingMap = Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>;
+
+struct StdioShared {
+    pending: PendingMap,
+    closed: AtomicBool,
+    reason: Mutex<Option<String>>,
+    child: Mutex<Option<Child>>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl StdioConn {
+impl StdioShared {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn fail_all(&self, reason: &str, mark_closed: bool) {
+        if mark_closed {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        {
+            let mut stored = lock_or_recover(&self.reason);
+            if stored.is_none() {
+                *stored = Some(reason.to_string());
+            }
+        }
+        let senders: Vec<oneshot::Sender<Result<Value, String>>> = {
+            let mut pending = lock_or_recover(&self.pending);
+            pending.drain().map(|(_, sender)| sender).collect()
+        };
+        for sender in senders {
+            let _ = sender.send(Err(reason.to_string()));
+        }
+    }
+
+    fn closed_message(&self) -> String {
+        match &*lock_or_recover(&self.reason) {
+            Some(reason) => reason.clone(),
+            None => "MCP server connection is closed".to_string(),
+        }
+    }
+}
+
+impl Drop for StdioShared {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        if let Ok(mut task) = self.reader_task.lock() {
+            if let Some(task) = task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+struct PendingGuard<'a> {
+    shared: &'a StdioShared,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock_or_recover(&self.shared.pending).remove(&self.id);
+    }
+}
+
+struct StdioTransport {
+    stdin: AsyncMutex<ChildStdin>,
+    next_id: AtomicU64,
+    shared: Arc<StdioShared>,
+}
+
+impl StdioTransport {
+    fn is_closed(&self) -> bool {
+        self.shared.is_closed()
+    }
+
+    fn mark_closed(&self) {
+        self.shared
+            .fail_all("MCP server connection is closed", true);
+        if let Ok(mut child) = self.shared.child.lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+
     async fn request(
-        &mut self,
+        &self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
+        if self.shared.is_closed() {
+            return Err(self.shared.closed_message());
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let mut object = Map::new();
         object.insert("jsonrpc".to_string(), json!("2.0"));
         object.insert("id".to_string(), json!(id));
@@ -510,25 +793,47 @@ impl StdioConn {
             object.insert("params".to_string(), params);
         }
         let message = Value::Object(object);
+        let (sender, receiver) = oneshot::channel();
+        lock_or_recover(&self.shared.pending).insert(id, sender);
+        let _guard = PendingGuard {
+            shared: &self.shared,
+            id,
+        };
         let operation = async {
-            self.write_message(&message).await?;
-            self.read_response(id).await
+            {
+                let mut stdin = self.stdin.lock().await;
+                if self.shared.is_closed() {
+                    return Err(self.shared.closed_message());
+                }
+                if let Err(error) = write_message(&mut stdin, &message).await {
+                    let reason = format!("failed to write to MCP server: {error}");
+                    self.shared.fail_all(&reason, true);
+                    return Err(reason);
+                }
+            }
+            match receiver.await {
+                Ok(result) => result,
+                Err(_) => Err(self.shared.closed_message()),
+            }
         };
         match tokio::time::timeout(timeout, operation).await {
             Ok(result) => result,
             Err(_) => Err(format!(
-                "MCP request `{method}` timed out after {}s",
-                timeout.as_secs()
+                "MCP request `{method}` timed out after {}",
+                format_timeout(timeout)
             )),
         }
     }
 
     async fn notify(
-        &mut self,
+        &self,
         method: &str,
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<(), String> {
+        if self.shared.is_closed() {
+            return Err(self.shared.closed_message());
+        }
         let mut object = Map::new();
         object.insert("jsonrpc".to_string(), json!("2.0"));
         object.insert("method".to_string(), json!(method));
@@ -536,69 +841,132 @@ impl StdioConn {
             object.insert("params".to_string(), params);
         }
         let message = Value::Object(object);
-        match tokio::time::timeout(timeout, self.write_message(&message)).await {
+        let operation = async {
+            let mut stdin = self.stdin.lock().await;
+            if self.shared.is_closed() {
+                return Err(self.shared.closed_message());
+            }
+            if let Err(error) = write_message(&mut stdin, &message).await {
+                let reason = format!("failed to write to MCP server: {error}");
+                self.shared.fail_all(&reason, true);
+                return Err(reason);
+            }
+            Ok(())
+        };
+        match tokio::time::timeout(timeout, operation).await {
             Ok(result) => result,
             Err(_) => Err(format!(
-                "MCP notification `{method}` timed out after {}s",
-                timeout.as_secs()
+                "MCP notification `{method}` timed out after {}",
+                format_timeout(timeout)
             )),
         }
     }
 
-    async fn write_message(&mut self, message: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(message)
-            .map_err(|error| format!("failed to encode JSON-RPC message: {error}"))?;
-        line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| format!("failed to write to MCP server: {error}"))?;
-        self.stdin
-            .flush()
-            .await
-            .map_err(|error| format!("failed to flush MCP server input: {error}"))?;
-        Ok(())
+    async fn close(&self) {
+        self.shared
+            .fail_all("MCP server connection is closed", true);
+        let child = lock_or_recover(&self.shared.child).take();
+        if let Some(mut child) = child {
+            let kill = child.kill();
+            if tokio::time::timeout(CLOSE_TIMEOUT, kill).await.is_err() {
+                tracing::debug!("timed out waiting for MCP server process to exit");
+            }
+        }
+        let task = lock_or_recover(&self.shared.reader_task).take();
+        if let Some(task) = task {
+            task.abort();
+        }
     }
+}
 
-    async fn read_response(&mut self, expected_id: u64) -> Result<Value, String> {
-        loop {
+async fn write_message(stdin: &mut ChildStdin, message: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(message)
+        .map_err(|error| format!("failed to encode JSON-RPC message: {error}"))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|error| format!("{error}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|error| format!("failed to flush MCP server input: {error}"))?;
+    Ok(())
+}
+
+fn spawn_stdio_reader(shared: &Arc<StdioShared>, stdout: ChildStdout) {
+    let weak: Weak<StdioShared> = Arc::downgrade(shared);
+    let task = tokio::spawn(async move {
+        let mut stdout = BufReader::new(stdout);
+        let reason = loop {
             let mut line = String::new();
-            let read = self
-                .stdout
-                .read_line(&mut line)
-                .await
-                .map_err(|error| format!("failed to read from MCP server: {error}"))?;
-            if read == 0 {
-                return Err(self.closed_message());
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let message: Value = match serde_json::from_str(trimmed) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::debug!(error = %error, "ignoring non-JSON line from MCP server");
-                    continue;
+            match stdout.read_line(&mut line).await {
+                Ok(0) => break "MCP server closed stdout".to_string(),
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let message: Value = match serde_json::from_str(trimmed) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error,
+                                "ignoring non-JSON line from MCP server"
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(shared) = weak.upgrade() else {
+                        return;
+                    };
+                    dispatch_stdio_message(&shared, &message);
                 }
-            };
-            if let Some(outcome) = match_json_rpc_response(&message, expected_id) {
-                return outcome;
+                Err(error) => break format!("failed to read from MCP server: {error}"),
             }
-        }
-    }
+        };
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let reason = match lock_or_recover(&shared.child).as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => format!("MCP server process exited ({status})"),
+                _ => reason,
+            },
+            None => reason,
+        };
+        shared.fail_all(&reason, true);
+    });
+    *lock_or_recover(&shared.reader_task) = Some(task);
+}
 
-    fn closed_message(&mut self) -> String {
-        match self.child.try_wait() {
-            Ok(Some(status)) => format!("MCP server process exited ({status})"),
-            Ok(None) => "MCP server closed stdout".to_string(),
-            Err(error) => format!("MCP server closed stdout ({error})"),
-        }
+fn dispatch_stdio_message(shared: &StdioShared, message: &Value) {
+    let Some(object) = message.as_object() else {
+        return;
+    };
+    if object.contains_key("method") {
+        return;
     }
-
-    async fn close(&mut self) {
-        let kill = self.child.kill();
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, kill).await;
+    let Some(id_value) = object.get("id") else {
+        return;
+    };
+    let id = match id_value {
+        Value::Number(number) => match number.as_u64() {
+            Some(id) => id,
+            None => return,
+        },
+        Value::String(text) => match text.parse::<u64>() {
+            Ok(id) => id,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+    let Some(outcome) = match_json_rpc_response(message, id) else {
+        return;
+    };
+    let sender = lock_or_recover(&shared.pending).remove(&id);
+    if let Some(sender) = sender {
+        let _ = sender.send(outcome);
     }
 }
 
@@ -606,7 +974,7 @@ async fn spawn_stdio(
     server_name: &str,
     config: &LocalConfig,
     directory: &Path,
-) -> Result<StdioConn, String> {
+) -> Result<StdioTransport, String> {
     let Some((program, args)) = config.command.split_first() else {
         return Err("local MCP server command is empty".to_string());
     };
@@ -636,11 +1004,18 @@ async fn spawn_stdio(
         .take()
         .ok_or_else(|| "MCP process stdout was not piped".to_string())?;
     tracing::debug!(server = %server_name, program = %program, "spawned MCP server process");
-    Ok(StdioConn {
-        child,
-        stdin,
-        stdout: BufReader::new(stdout),
-        next_id: 1,
+    let shared = Arc::new(StdioShared {
+        pending: Mutex::new(HashMap::new()),
+        closed: AtomicBool::new(false),
+        reason: Mutex::new(None),
+        child: Mutex::new(Some(child)),
+        reader_task: Mutex::new(None),
+    });
+    spawn_stdio_reader(&shared, stdout);
+    Ok(StdioTransport {
+        stdin: AsyncMutex::new(stdin),
+        next_id: AtomicU64::new(1),
+        shared,
     })
 }
 
@@ -707,6 +1082,14 @@ impl HttpTransport {
             client,
             closed: AtomicBool::new(false),
         })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     async fn request(
@@ -1123,7 +1506,7 @@ fn unique_tool_name(base: &str, used: &mut HashSet<String>) -> String {
 // ---------------------------------------------------------------------------
 
 struct McpTool {
-    handle: Arc<ServerHandle>,
+    slot: Arc<ServerSlot>,
     server_name: String,
     tool_name: String,
     exposed_name: String,
@@ -1158,8 +1541,8 @@ impl Tool for McpTool {
                 "arguments": arguments,
             });
             let result = self
-                .handle
-                .request("tools/call", Some(params), CALL_TIMEOUT)
+                .slot
+                .request("tools/call", Some(params), call_timeout())
                 .await
                 .map_err(|error| {
                     ToolError::new(format!("MCP tool `{}` failed: {error}", self.exposed_name))
@@ -1534,5 +1917,295 @@ mod tests {
             Err(error) => assert_eq!(error.message, "boom"),
             Ok(_) => panic!("expected tool error"),
         }
+    }
+
+    #[test]
+    fn stdio_fixture() {
+        if std::env::var_os("OPENCODE_MCP_TEST_FIXTURE").is_none() {
+            return;
+        }
+        use std::io::{BufRead, Write};
+
+        if let Ok(marker) = std::env::var("OPENCODE_MCP_TEST_INIT_FAIL_ONCE") {
+            if !Path::new(&marker).exists() {
+                let _ = std::fs::write(&marker, b"1");
+                std::process::exit(2);
+            }
+        }
+        let partial_fail = std::env::var_os("OPENCODE_MCP_TEST_LIST_PARTIAL_FAIL").is_some();
+        let stdin = std::io::stdin();
+        let mut stdout = std::io::stdout();
+        // Terminate any prefix line emitted by the libtest harness before JSON-RPC lines.
+        let _ = writeln!(stdout);
+        let _ = stdout.flush();
+
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = message.get("id").cloned();
+            match method {
+                "initialize" => {
+                    if let Some(id) = id {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "serverInfo": { "name": "fixture", "version": "0.1.0" }
+                            }
+                        });
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+                        let _ = stdout.flush();
+                    }
+                }
+                "notifications/initialized" => {}
+                "tools/list" => {
+                    let cursor = message
+                        .get("params")
+                        .and_then(|params| params.get("cursor"))
+                        .and_then(Value::as_str);
+                    if let Some(id) = id {
+                        let response = if partial_fail && cursor == Some("page2") {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "page2 failed" }
+                            })
+                        } else if partial_fail && cursor.is_none() {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "echo",
+                                        "description": "Echo",
+                                        "inputSchema": { "type": "object" }
+                                    }],
+                                    "nextCursor": "page2"
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "echo",
+                                        "description": "Echo",
+                                        "inputSchema": { "type": "object" }
+                                    }]
+                                }
+                            })
+                        };
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+                        let _ = stdout.flush();
+                    }
+                }
+                "tools/call" => {
+                    let name = message
+                        .get("params")
+                        .and_then(|params| params.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if name == "crash" {
+                        let _ = stdout.flush();
+                        std::process::exit(2);
+                    }
+                    if name == "hang" {
+                        continue;
+                    }
+                    if let Some(id) = id {
+                        let text = message
+                            .get("params")
+                            .and_then(|params| params.get("arguments"))
+                            .and_then(|arguments| arguments.get("message"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok");
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("echo:{text}") }]
+                            }
+                        });
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+                        let _ = stdout.flush();
+                    }
+                }
+                _ => {
+                    if let Some(id) = id {
+                        let response = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        });
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(&response).unwrap());
+                        let _ = stdout.flush();
+                    }
+                }
+            }
+        }
+    }
+
+    fn fixture_local(extra: Vec<(&str, String)>) -> LocalConfig {
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut environment = vec![("OPENCODE_MCP_TEST_FIXTURE".to_string(), "1".to_string())];
+        for (key, value) in extra {
+            environment.push((key.to_string(), value));
+        }
+        LocalConfig {
+            command: vec![
+                exe.to_string_lossy().into_owned(),
+                "mcp::tests::stdio_fixture".to_string(),
+                "--exact".to_string(),
+                "--nocapture".to_string(),
+            ],
+            environment,
+            cwd: None,
+        }
+    }
+
+    fn fixture_slot(local: LocalConfig) -> Arc<ServerSlot> {
+        Arc::new(ServerSlot::new(
+            "fixture".to_string(),
+            ServerConfig::Local(local),
+            std::env::temp_dir(),
+            ToolRegistry::from_map(HashMap::new()),
+            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+        ))
+    }
+
+    #[tokio::test]
+    async fn partial_tools_list_failure_registers_nothing_and_closes_handle() {
+        let slot = fixture_slot(fixture_local(vec![(
+            "OPENCODE_MCP_TEST_LIST_PARTIAL_FAIL",
+            "1".to_string(),
+        )]));
+        let error = slot.connect_and_register().await.unwrap_err();
+        assert!(error.contains("tools/list failed"), "{error}");
+        assert!(slot.tools.names().is_empty());
+        assert!(lock_or_recover(&slot.used_names).is_empty());
+        assert!(lock_or_recover(&slot.current).is_none());
+    }
+
+    #[tokio::test]
+    async fn process_exit_fails_inflight_and_reconnects_on_demand() {
+        let slot = fixture_slot(fixture_local(Vec::new()));
+        slot.connect_and_register().await.unwrap();
+        assert_eq!(slot.tools.names(), vec!["fixture_echo".to_string()]);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            slot.request(
+                "tools/call",
+                Some(json!({ "name": "crash", "arguments": {} })),
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("in-flight request should fail promptly")
+        .unwrap_err();
+        assert!(
+            error.contains("exited") || error.contains("closed") || error.contains("failed"),
+            "{error}"
+        );
+        let old_handle = lock_or_recover(&slot.current).clone().unwrap();
+        assert!(old_handle.is_closed());
+
+        let result = slot
+            .request(
+                "tools/call",
+                Some(json!({ "name": "echo", "arguments": { "message": "back" } })),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "echo:back");
+        let new_handle = slot.current_handle().unwrap();
+        assert!(!Arc::ptr_eq(&old_handle, &new_handle));
+        slot.shutdown();
+    }
+
+    #[tokio::test]
+    async fn request_timeout_clears_pending_and_keeps_connection() {
+        let slot = fixture_slot(fixture_local(Vec::new()));
+        slot.connect_and_register().await.unwrap();
+        let error = slot
+            .request(
+                "tools/call",
+                Some(json!({ "name": "hang", "arguments": {} })),
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        let handle = slot.current_handle().expect("connection should stay open");
+        match &handle.transport {
+            Transport::Stdio(connection) => {
+                assert!(lock_or_recover(&connection.shared.pending).is_empty());
+            }
+            _ => panic!("expected stdio transport"),
+        }
+        let result = slot
+            .request(
+                "tools/call",
+                Some(json!({ "name": "echo", "arguments": { "message": "after timeout" } })),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "echo:after timeout");
+        slot.shutdown();
+    }
+
+    #[tokio::test]
+    async fn retries_initial_connect_with_bounded_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("attempted");
+        let slot = fixture_slot(fixture_local(vec![(
+            "OPENCODE_MCP_TEST_INIT_FAIL_ONCE",
+            marker.to_string_lossy().into_owned(),
+        )]));
+        let task = tokio::spawn({
+            let slot = slot.clone();
+            async move {
+                supervise_connection(slot).await;
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if slot.current_handle().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(marker.exists(), "first attempt should have run");
+        assert!(
+            slot.current_handle().is_some(),
+            "supervisor should retry and connect"
+        );
+        assert!(slot.tools.names().contains(&"fixture_echo".to_string()));
+        task.await.unwrap();
+        slot.shutdown();
+    }
+
+    #[tokio::test]
+    async fn shutdown_marks_handle_closed() {
+        let slot = fixture_slot(fixture_local(Vec::new()));
+        slot.connect_and_register().await.unwrap();
+        let handle = slot.current_handle().unwrap();
+        slot.shutdown();
+        assert!(handle.is_closed());
     }
 }

@@ -7,13 +7,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
+use futures_util::FutureExt;
 use opencode_ai::{
     AssistantContentPart, FinishDetails, FinishReason, Message, Request, StreamEvent, TextPart,
     ToolCallPart, ToolResultPart, ToolResultValue, Usage,
 };
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::events::EventBus;
@@ -36,11 +40,20 @@ const MAX_STEPS: usize = 25;
 /// Persist streamed partial updates at most this often (milliseconds).
 const PERSIST_INTERVAL_MS: f64 = 120.0;
 
-/// Process-local abort handles for running sessions, keyed by session ID.
-fn active_handles() -> &'static Mutex<HashMap<String, AbortHandle>> {
-    static HANDLES: OnceLock<Mutex<HashMap<String, AbortHandle>>> = OnceLock::new();
-    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+/// One live execution: its abort handle, generation and completion signal.
+struct RunEntry {
+    generation: u64,
+    abort: AbortHandle,
+    done: watch::Receiver<bool>,
 }
+
+/// Process-local executions keyed by session ID; the single source of truth for liveness.
+fn active_runs() -> &'static Mutex<HashMap<String, RunEntry>> {
+    static RUNS: OnceLock<Mutex<HashMap<String, RunEntry>>> = OnceLock::new();
+    RUNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -48,57 +61,127 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Start an execution for `session_id` when it is not already active.
 pub fn start(svc: SessionService, session_id: String) {
-    if svc.active_ids().iter().any(|id| id == &session_id) {
-        return;
-    }
-    {
-        let mut handles = lock(active_handles());
-        if let Some(existing) = handles.get(&session_id) {
-            if !existing.is_finished() {
-                return;
-            }
-            handles.remove(&session_id);
-        }
-    }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         tracing::error!(session = %session_id, "cannot start runner: no tokio runtime");
         return;
     };
-
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     // The task waits for a start signal so the abort handle is registered before any work runs.
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = watch::channel(false);
     let task_svc = svc.clone();
     let task_id = session_id.clone();
     let wrapper_svc = svc.clone();
     let wrapper_id = session_id.clone();
-    let join = runtime.spawn(async move {
-        if rx.await.is_err() {
-            return;
+    {
+        let mut runs = lock(active_runs());
+        if let Some(existing) = runs.get(&session_id) {
+            if !existing.abort.is_finished() {
+                return;
+            }
+            runs.remove(&session_id);
         }
-        run(task_svc, task_id).await;
-        wrapper_svc.clear_active(&wrapper_id);
-        lock(active_handles()).remove(&wrapper_id);
-    });
-
-    svc.set_active(&session_id, join.abort_handle());
-    lock(active_handles()).insert(session_id.clone(), join.abort_handle());
+        let join = runtime.spawn(async move {
+            if rx.await.is_err() {
+                let _ = done_tx.send(true);
+                return;
+            }
+            let outcome = std::panic::AssertUnwindSafe(run(task_svc, task_id.clone()))
+                .catch_unwind()
+                .await;
+            if outcome.is_err() {
+                tracing::error!(session = %task_id, "runner task panicked");
+                settle_interrupted(
+                    &wrapper_svc,
+                    &task_id,
+                    "user",
+                    "Interrupted after internal runner error",
+                );
+            }
+            wrapper_svc.clear_active_if(&wrapper_id, generation);
+            {
+                let mut runs = lock(active_runs());
+                if runs
+                    .get(&wrapper_id)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    runs.remove(&wrapper_id);
+                }
+            }
+            let _ = done_tx.send(true);
+        });
+        let abort = join.abort_handle();
+        runs.insert(
+            session_id.clone(),
+            RunEntry {
+                generation,
+                abort: abort.clone(),
+                done: done_rx,
+            },
+        );
+        svc.set_active_with_gen(&session_id, abort, generation);
+    }
     let _ = tx.send(());
 }
 
-/// Abort the active execution of `session_id`, if any, and publish the interrupt.
-pub fn interrupt(svc: &SessionService, session_id: &str) {
-    let handle = lock(active_handles()).remove(session_id);
-    let aborted = handle.is_some();
-    let listed = svc.active_ids().iter().any(|id| id.as_str() == session_id);
-    if let Some(handle) = handle {
-        handle.abort();
+fn interrupted_message(reason: &str) -> &'static str {
+    match reason {
+        "shutdown" => "Interrupted by server shutdown",
+        "restart" => "Interrupted by server restart",
+        _ => "Interrupted",
     }
-    if !listed && !aborted {
-        svc.clear_active(session_id);
-        return;
-    }
+}
 
-    svc.clear_active(session_id);
+/// Stops `session_id` (aborting a live task and waiting briefly for it), then settles durable state.
+/// Returns whether there was a live task or stale in-flight state to clean.
+pub(crate) async fn stop_session(svc: &SessionService, session_id: &str, reason: &str) -> bool {
+    let entry = lock(active_runs()).remove(session_id);
+    let mut had_active = entry.is_some();
+    if let Some(entry) = entry {
+        entry.abort.abort();
+        let mut done = entry.done;
+        if !*done.borrow() {
+            let _ = tokio::time::timeout(Duration::from_millis(750), async {
+                let _ = done.changed().await;
+            })
+            .await;
+        }
+    }
+    if svc.is_active(session_id) {
+        had_active = true;
+        svc.clear_active(session_id);
+    }
+    let cleaned = settle_interrupted(svc, session_id, reason, interrupted_message(reason));
+    had_active || cleaned
+}
+
+/// Settles an interrupted/stale session: closes open assistant/tool/shell/compaction records, cancels
+/// queued inbox items, rejects pending permissions, releases the execution claim, and emits terminal
+/// events. Safe to call when the session is already clean (returns false and only clears leftovers).
+pub(crate) fn settle_interrupted(
+    svc: &SessionService,
+    session_id: &str,
+    reason: &str,
+    message: &str,
+) -> bool {
+    let Ok(Some(session)) = svc.db.get_session(session_id) else {
+        let _ = svc.db.release_claim(session_id);
+        return false;
+    };
+    let claim = svc.db.get_claim(session_id).ok().flatten().is_some();
+    let busy = session
+        .pointer("/time/busy")
+        .is_some_and(|value| !value.is_null());
+    let outcome_missing = session.get("outcome").is_none_or(Value::is_null);
+    let open_message = finalize_interrupted_message(svc, session_id, message);
+    let running_messages = settle_orphaned_messages(svc, session_id, message);
+    svc.permissions.clear_session(session_id);
+    cancel_pending_inbox(svc, session_id);
+    let _ = svc.db.release_claim(session_id);
+    let cleaned = claim || open_message || running_messages || (busy && outcome_missing);
+    if !cleaned {
+        return false;
+    }
     let now = now_ms();
     update_session(svc, session_id, |session| {
         if let Some(time) = time_object(session) {
@@ -109,20 +192,117 @@ pub fn interrupt(svc: &SessionService, session_id: &str) {
             obj.insert("outcome".into(), json!("interrupted"));
         }
     });
-    finalize_interrupted_message(svc, session_id);
     emit_durable(
         svc,
         session_id,
         "session.execution.interrupted",
-        json!({ "sessionID": session_id, "reason": "user" }),
+        json!({ "sessionID": session_id, "reason": reason }),
     );
     emit_status(svc, session_id, "idle");
+    true
+}
+
+/// Marks persisted running shell/compaction messages as failed and closes them.
+fn settle_orphaned_messages(svc: &SessionService, session_id: &str, message: &str) -> bool {
+    let Ok(messages) = svc.db.list_messages(session_id) else {
+        return false;
+    };
+    let now = now_ms();
+    let error = json!({ "type": "aborted", "message": message });
+    let mut changed = false;
+    for mut entry in messages {
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        let running = match kind {
+            "shell" => entry.get("status").and_then(Value::as_str) == Some("running"),
+            "compaction" => entry.get("status").and_then(Value::as_str) == Some("running"),
+            _ => false,
+        };
+        if !running {
+            continue;
+        }
+        let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        changed = true;
+        if kind == "shell" {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("status".into(), json!("error"));
+                obj.insert("error".into(), error.clone());
+            }
+            set_time(&mut entry, "completed", now);
+            let shell = entry.clone();
+            if let Err(err) = svc.db.update_message(session_id, &entry) {
+                tracing::warn!(session = %session_id, error = %err, "failed to settle shell message");
+            }
+            emit_durable(
+                svc,
+                session_id,
+                "session.shell.ended",
+                json!({
+                    "sessionID": session_id,
+                    "shell": {
+                        "id": id,
+                        "status": "error",
+                        "command": shell.get("command").cloned().unwrap_or(Value::Null),
+                        "cwd": shell.get("cwd").cloned().unwrap_or(Value::Null),
+                        "shell": shell.get("shell").cloned().unwrap_or(Value::Null),
+                        "file": shell.get("file").cloned().unwrap_or(json!("")),
+                        "metadata": shell.get("metadata").cloned().unwrap_or(json!({})),
+                        "time": shell.get("time").cloned().unwrap_or(json!({})),
+                    },
+                    "output": shell.get("output").cloned().unwrap_or(json!("")),
+                }),
+            );
+        } else {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("status".into(), json!("failed"));
+                obj.insert("error".into(), error.clone());
+            }
+            set_time(&mut entry, "completed", now);
+            if let Err(err) = svc.db.update_message(session_id, &entry) {
+                tracing::warn!(session = %session_id, error = %err, "failed to settle compaction message");
+            }
+            emit_durable(
+                svc,
+                session_id,
+                "session.compaction.finished",
+                json!({
+                    "sessionID": session_id,
+                    "id": id,
+                    "status": "failed",
+                    "error": error,
+                }),
+            );
+        }
+    }
+    changed
+}
+
+/// Cancels every queued inbox item for a stopped session and publishes the cancellations.
+fn cancel_pending_inbox(svc: &SessionService, session_id: &str) {
+    let Ok(items) = svc.db.list_inbox(session_id) else {
+        return;
+    };
+    for item in items {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(svc.db.remove_inbox(session_id, id), Ok(true)) {
+            emit_durable(
+                svc,
+                session_id,
+                "session.inbox.cancelled",
+                json!({ "sessionID": session_id, "inboxID": id }),
+            );
+        }
+    }
 }
 
 /// Best-effort: close the in-flight assistant message and any live tool parts after an interrupt.
-fn finalize_interrupted_message(svc: &SessionService, session_id: &str) {
+/// Returns whether an open assistant message was found.
+fn finalize_interrupted_message(svc: &SessionService, session_id: &str, description: &str) -> bool {
     let Ok(messages) = svc.db.list_messages(session_id) else {
-        return;
+        return false;
     };
     let Some(mut message) = messages.into_iter().rev().find(|message| {
         message.get("type").and_then(Value::as_str) == Some("assistant")
@@ -130,17 +310,17 @@ fn finalize_interrupted_message(svc: &SessionService, session_id: &str) {
                 .pointer("/time/completed")
                 .is_none_or(Value::is_null)
     }) else {
-        return;
+        return false;
     };
     let Some(message_id) = message
         .get("id")
         .and_then(Value::as_str)
         .map(str::to_string)
     else {
-        return;
+        return false;
     };
     let now = now_ms();
-    let error = json!({ "type": "aborted", "message": "Interrupted" });
+    let error = json!({ "type": "aborted", "message": description });
     let mut live_tools: Vec<String> = Vec::new();
     if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
         for item in content.iter_mut() {
@@ -198,6 +378,7 @@ fn finalize_interrupted_message(svc: &SessionService, session_id: &str) {
             }),
         );
     }
+    true
 }
 
 /// Run one execution to completion.
@@ -213,6 +394,16 @@ async fn run(svc: SessionService, session_id: String) {
         }
     });
     emit_status(&svc, &session_id, "busy");
+    let start_seq = svc.db.last_message_seq(&session_id).unwrap_or(0);
+    if let Err(err) = svc.db.put_claim(
+        &session_id,
+        svc.instance_owner(),
+        std::process::id(),
+        now,
+        start_seq,
+    ) {
+        tracing::warn!(session = %session_id, error = %err, "failed to persist execution claim");
+    }
     emit_durable(
         &svc,
         &session_id,
@@ -292,6 +483,7 @@ async fn run(svc: SessionService, session_id: String) {
             break;
         }
         step += 1;
+        let _ = svc.db.heartbeat_claim(&session_id, now_ms());
 
         let mut compacted_manual = false;
         while let Some(input_id) = deliver_inbox(&svc, &session_id) {
@@ -1041,10 +1233,22 @@ async fn execute_tool_call(
     assistant: &mut Value,
     call: &PendingToolCall,
 ) {
+    let action = if call.name == "task" {
+        "subagent"
+    } else {
+        call.name.as_str()
+    };
     let resource = permission_resource(&call.name, &call.input);
     let decision = svc
         .permissions
-        .authorize(session_id, agent, &call.name, &[resource], None)
+        .authorize_in(
+            session_id,
+            agent,
+            action,
+            &[resource],
+            None,
+            directory.to_str(),
+        )
         .await;
 
     let outcome = match decision {
@@ -1563,6 +1767,7 @@ fn emit_first_token(svc: &SessionService, session_id: &str, assistant_id: &str, 
 
 fn finish_session(svc: &SessionService, session_id: &str, outcome: &str) {
     let now = now_ms();
+    let _ = svc.db.release_claim(session_id);
     update_session(svc, session_id, |session| {
         if let Some(time) = time_object(session) {
             time.insert("idle".into(), json!(now));
@@ -1685,6 +1890,7 @@ fn permission_resource(name: &str, input: &Value) -> String {
         "grep" | "glob" => pick(&["path", "pattern"]),
         "bash" => pick(&["command"]),
         "webfetch" => pick(&["url"]),
+        "subagent" | "task" => pick(&["agent"]),
         _ => None,
     };
     specific.unwrap_or_else(|| {
@@ -2185,6 +2391,10 @@ mod tests {
         assert_eq!(
             permission_resource("grep", &json!({ "pattern": "TODO" })),
             "TODO"
+        );
+        assert_eq!(
+            permission_resource("subagent", &json!({ "agent": "general", "prompt": "x" })),
+            "general"
         );
         assert_eq!(permission_resource("custom", &json!({})), "{}");
     }

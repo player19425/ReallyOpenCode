@@ -103,14 +103,23 @@ pub fn put_primary(app: &App, text: &str) -> bool {
 }
 
 fn handle_key(tui: &Tui, cx: &mut Cx<'_>, key: &KeyEvent) {
-    let Some(text) = tui.app.selected_text() else { return };
-    // A keyboard selection in the prompt takes precedence over the mouse selection.
-    let editing = tui.textarea.borrow().as_ref().is_some_and(|textarea| {
-        tui.app.focused().is_some_and(|widget| widget.id() == textarea.id()) && !textarea.selected_text().is_empty()
+    // A keyboard selection in the prompt takes precedence over the mouse selection and is not part of
+    // `App::selected_text`, since OpenTUI keeps it in the focused textarea alone.
+    let editing = tui.textarea.borrow().as_ref().and_then(|textarea| {
+        (tui.app.focused().is_some_and(|widget| widget.id() == textarea.id()))
+            .then(|| textarea.selected_text())
+            .filter(|text| !text.is_empty())
     });
     // Shortcuts match Kitty's base-layout key, so a non-Latin layout's C counts too.
     if key.matches("ctrl+c") {
-        if copy_on_select(tui) && !editing {
+        if let Some(text) = editing {
+            copy(tui, &crate::prompt::paste::clipboard_text(tui, &text), "Copied to clipboard");
+            cx.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        let Some(text) = tui.app.selected_text() else { return };
+        if copy_on_select(tui) {
             tui.app.clear_selection();
             return;
         }
@@ -119,13 +128,16 @@ fn handle_key(tui: &Tui, cx: &mut Cx<'_>, key: &KeyEvent) {
         cx.stop_propagation();
         return;
     }
+    if tui.app.selected_text().is_none() {
+        return;
+    }
     if key.matches("escape") {
         tui.app.clear_selection();
         cx.prevent_default();
         cx.stop_propagation();
         return;
     }
-    if !editing {
+    if editing.is_none() {
         tui.app.clear_selection();
     }
 }

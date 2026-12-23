@@ -383,8 +383,16 @@ impl Prompt {
                 complete.sync();
             }
         }
-        if changes.has(session, Touched::INFO | Touched::STATUS) {
-            if changes.has(session, Touched::STATUS) && !self.inner.running(tui) {
+        let family_changed = (changes.all() || changes.any(Touched::INFO | Touched::STATUS | Touched::JOBS))
+            && tui.data.read(|state| {
+                let root = state.root(session);
+                changes.all()
+                    || changes
+                        .sessions_with(state, Touched::INFO | Touched::STATUS | Touched::JOBS)
+                        .any(|id| state.root(id) == root)
+            });
+        if changes.has(session, Touched::INFO | Touched::STATUS) || family_changed {
+            if changes.has(session, Touched::STATUS) && !self.inner.stoppable(tui) {
                 self.inner.interrupt.set(0);
             }
             self.inner.refresh(tui);
@@ -801,6 +809,15 @@ impl Inner {
             .is_some_and(|session| tui.data.read(|state| state.status(session)) == SessionStatus::Running)
     }
 
+    /// Root working, or anything below it working: loaded descendants, its subagent job tree, or background jobs.
+    fn stoppable(&self, tui: &Tui) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            tui.data.read(|state| {
+                state.status(session) == SessionStatus::Running || crate::subagents::Busy::read(state, session).any()
+            })
+        })
+    }
+
     /// Whether the footer shows the directory and branch, which a click opens: on the home screen. A session leaves them
     /// to the sidebar's footer.
     fn shows_location(&self) -> bool {
@@ -906,16 +923,17 @@ impl Inner {
         }
 
         let running = self.running(tui);
-        self.busy.set(running);
+        let stoppable = self.stoppable(tui);
+        self.busy.set(stoppable);
         let quiet_mode = self.is_quiet(tui);
         // In Quiet, Living 3×3 above the prompt owns the working indicator; drop the redundant left-side scanner.
         let show_scanner = running && !quiet_mode;
         self.show_spinner(tui, &theme, show_scanner, agent_color.unwrap_or(theme.border.base));
         self.running.visible(show_scanner);
         self.footer.margin_edge(Edge::Left, if running && !show_scanner { 1 } else { 0 });
-        let staged = !running && self.staging.render(&theme);
+        let staged = !stoppable && self.staging.render(&theme);
         self.footer.visible(!staged);
-        let footer: Vec<Span> = if running {
+        let footer: Vec<Span> = if stoppable {
             let armed = self.interrupt.get() > 0;
             let (key, label) = if armed {
                 (theme.text.feedback.warning.base, theme.text.feedback.warning.base)
@@ -1121,10 +1139,36 @@ impl Inner {
             }),
         )));
         if self.interrupt.get() >= 2 {
-            // A draft or a pending prompt means the user has moved on to something else, so keep the plain interrupt.
-            let take_back =
-                self.textarea.text().trim().is_empty() && tui.data.read(|state| state.pending(&session).is_empty());
-            tui.prompt.interrupt(tui, session, take_back);
+            let root_running = tui.data.read(|state| state.status(&session) == SessionStatus::Running);
+            let mut plan = crate::subagents::stop_tree(tui, &session);
+            if root_running {
+                // A draft, a pending prompt or a hidden read-only prompt keeps the plain interrupt.
+                let take_back = self.shown()
+                    && !self.disabled.get()
+                    && self.textarea.text().trim().is_empty()
+                    && tui.data.read(|state| state.pending(&session).is_empty());
+                tui.prompt.interrupt(tui, session.clone(), take_back);
+                plan = plan.without_session(&session);
+            }
+            if plan.pending() {
+                let title = self.session_info(tui).map(|info| crate::subagents::title(&info)).unwrap_or_default();
+                let failed = crate::subagents::cut(&title, 40);
+                tui.app.spawn(
+                    plan.run(tui),
+                    bind!(tui, |tui, _, report: crate::subagents::StopReport| {
+                        if report.failed > 0 {
+                            log::warn!("failed to stop {failed}: {} operation(s) failed", report.failed);
+                            tui.toasts.show(
+                                ToastOptions::new(
+                                    Variant::Error,
+                                    format!("Failed to stop {failed}: {} operation(s) failed", report.failed),
+                                )
+                                .duration(Duration::from_millis(5000)),
+                            );
+                        }
+                    }),
+                );
+            }
             self.interrupt.set(0);
         }
         tui.dialogs.clear();
@@ -1284,11 +1328,12 @@ fn install_layers(tui: &Tui, inner: &Rc<Inner>) {
             .palette()
             .enabled(when(|prompt, tui| super::attach::has_media(tui, prompt))),
             command("session.interrupt", "Interrupt session", "Session", |prompt, tui| {
-                if prompt.focused() {
+                if prompt.busy.get() {
                     prompt.interrupt(tui);
                 }
                 true
             })
+            .palette()
             .enabled(when(|prompt, _| prompt.busy.get())),
             command("session.background", "Background blocking tools", "Session", |prompt, tui| {
                 // An open completion keeps the key (`auto()?.visible`).
