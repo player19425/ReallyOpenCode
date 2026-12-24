@@ -51,7 +51,15 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
             std::env::set_var("OPENCODE_NATIVE_EPHEMERAL", "1");
         }
     }
-    let standalone = context.server.standalone || args.ephemeral;
+    // The fork's client keeps its native server to itself by default: a private `--stdio` server has no
+    // registration file or fixed port, so the original TypeScript client/server can run beside it without
+    // either side replacing the other (and a TypeScript restart cannot take the fork's chat down). Pass
+    // `OPENCODE_NATIVE_SERVICE=1` for the old shared background-service behaviour.
+    let native_private = env.native_server()
+        && context.server.server.is_none()
+        && opencode_local::servers::active(&paths).ok().flatten().is_none()
+        && std::env::var_os("OPENCODE_NATIVE_SERVICE").is_none_or(|value| value.is_empty());
+    let standalone = context.server.standalone || args.ephemeral || native_private;
     let connection = runtime.block_on(connect::resolve(
         transport.clone(),
         &paths,

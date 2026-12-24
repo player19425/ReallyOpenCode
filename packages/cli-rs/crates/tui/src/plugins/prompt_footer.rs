@@ -188,6 +188,9 @@ struct Model {
     glyphs: Glyphs,
     /// The pixel ring of the context's percent, in place of the ring's glyph, and the rings decoded ahead.
     pie: Shown,
+    /// Short server badge (`Rust 0.2.1` / `TS 2.5.1`) and its semantic color token.
+    server: Option<String>,
+    server_color: &'static str,
 }
 
 /// The glyph set the ring is drawn with.
@@ -281,6 +284,9 @@ impl Footer {
             self.printed = last.update(read, changed, fresh);
         }
         let last = self.last.as_ref();
+        let info = read.info();
+        let server = info.server_short();
+        let server_color = info.server_color();
         let hidden = if quiet && let Some(session) = input.session_id.as_deref() {
             if self.away.is_empty() {
                 self.away = format!("{AWAY}{session}");
@@ -339,6 +345,8 @@ impl Footer {
                 glyphs => glyphs,
             },
             pie: pie(self.printed.and_then(|snapshot| snapshot.usage?.percent), hovered),
+            server,
+            server_color,
         };
         if !full && !fresh && self.shown.as_ref() == Some(&model) {
             return kept(ROOT);
@@ -388,7 +396,11 @@ fn view(model: &Model, session: &str) -> Node {
         .map(|(label, _)| 2 + string_width(label))
         .or_else(|| model.status_label.as_ref().map(|label| 2 + string_width(label)))
         .unwrap_or(0);
-    let budget = room(model.width).saturating_sub(if live_width > 0 { live_width + 2 } else { 0 });
+    let server = model.server.as_ref().filter(|_| model.width >= 70);
+    let server_width = server.map_or(0, |label| string_width(label) + 2);
+    let budget = room(model.width)
+        .saturating_sub(if live_width > 0 { live_width + 2 } else { 0 })
+        .saturating_sub(if server_width > 0 { server_width + 2 } else { 0 });
     let hint_fits = commands.is_some() && hint_width <= budget;
     let usage_room = if hint_fits { budget.saturating_sub(hint_width + 2) } else { budget };
     let numbers = model.usage.map_or_else(Vec::new, |snapshot| {
@@ -473,6 +485,16 @@ fn view(model: &Model, session: &str) -> Node {
     }
     if let Some(key) = commands.filter(|_| details && shortcuts) {
         children.push(hint(key, "commands"));
+    }
+    if let Some(label) = server {
+        children.push(
+            Node::text([
+                Span::new("● ").fg(model.server_color),
+                Span::new(label.clone()).fg(model.server_color),
+            ])
+            .wrap(Wrap::None)
+            .layout(Layout::default().shrink(false)),
+        );
     }
     if children.is_empty() && model.quiet { hidden(ROOT) } else { root(busy && shrink, children) }
 }

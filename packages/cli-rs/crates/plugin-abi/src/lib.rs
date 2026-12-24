@@ -1212,6 +1212,24 @@ impl Info {
             _ => "text.muted",
         }
     }
+
+    /// A short badge for the prompt footer, e.g. `Rust 0.2.1` or `TS 2.5.1`.
+    pub fn server_short(&self) -> Option<String> {
+        let kind = self.server_kind.as_deref()?;
+        let name = match kind {
+            "rust" => "Rust",
+            "typescript" => "TS",
+            "remote" => "Remote",
+            _ => "Server",
+        };
+        let version = self
+            .server_version
+            .as_deref()
+            .filter(|version| !version.is_empty())
+            .map(|version| format!(" {version}"))
+            .unwrap_or_default();
+        Some(format!("{name}{version}"))
+    }
 }
 
 /// A text as the host's text layout counts it, from [`Read::measure`]: the cells it takes in a row, and its graphemes

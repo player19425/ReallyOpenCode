@@ -422,19 +422,24 @@ impl SessionService {
         };
         if let Some(subpath) = query.subpath.as_deref() {
             let trimmed = subpath.trim_matches('/');
-            sessions.retain(|session| {
-                if session.get("subpath").and_then(Value::as_str) == Some(trimmed) {
-                    return true;
-                }
-                session
-                    .pointer("/location/directory")
-                    .and_then(Value::as_str)
-                    .map(|dir| {
-                        let normalized = dir.replace('\\', "/");
-                        normalized.ends_with(&format!("/{trimmed}")) || normalized == trimmed
-                    })
-                    .unwrap_or(false)
-            });
+            // An empty subpath is the project root: every session in the project is in it.
+            if !trimmed.is_empty() {
+                let needle = trimmed.replace('\\', "/").to_ascii_lowercase();
+                let suffix = format!("/{needle}");
+                sessions.retain(|session| {
+                    if session.get("subpath").and_then(Value::as_str) == Some(trimmed) {
+                        return true;
+                    }
+                    session
+                        .pointer("/location/directory")
+                        .and_then(Value::as_str)
+                        .map(|dir| {
+                            let normalized = dir.replace('\\', "/").to_ascii_lowercase();
+                            normalized.ends_with(&suffix) || normalized == needle
+                        })
+                        .unwrap_or(false)
+                });
+            }
             if let Some(limit) = query.limit {
                 sessions.truncate(limit);
             }

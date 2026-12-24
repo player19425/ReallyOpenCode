@@ -117,6 +117,7 @@ impl Session {
             .child(&composer_top)
             .child(&rest)
             .child(chrome.strip());
+        log::info!("session view opened session={}", id.0);
         let frame = crate::frame::SessionFrame::new(tui, &id, &column);
         let sidebar = sidebar::mount(tui, &frame.root(), &id);
         let synced = (tui.data.session_sync(&id, true), tui.data.message_sync(&id));
