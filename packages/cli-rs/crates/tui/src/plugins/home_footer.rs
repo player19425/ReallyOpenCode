@@ -62,8 +62,17 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         row.push(Node::slot(slot::HOME_FOOTER_STATUS));
         row.push(Node::column(Vec::new()).layout(Layout::default().grow()));
         if width >= 64 {
-            let version = Node::text([Span::new(info.version)]).fg("text.muted");
+            let version = Node::text([Span::new(info.version.clone())]).fg("text.muted");
             row.push(Node::column(vec![version]).layout(Layout::default().shrink(false)));
+        }
+        if let Some(label) = info.server_label() {
+            let badge = Node::text([
+                Span::new("● ").fg(info.server_color()),
+                Span::new(label).fg(info.server_color()),
+            ])
+            .wrap(abi::Wrap::None)
+            .truncate();
+            row.push(Node::column(vec![badge]).layout(Layout::default().shrink(false)));
         }
         let full = Layout::default().width(Width::Percent(100.0)).shrink(false);
         let top = if height < 16 { 0 } else { 1 };

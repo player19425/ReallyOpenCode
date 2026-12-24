@@ -298,6 +298,7 @@ mod tests {
         let connection = Connection {
             endpoint: Endpoint::new("http://127.0.0.1:4096", Some("pw".to_owned())),
             version: String::new(),
+            runtime: None,
             source: Source::Server,
             warning: None,
             profile: None,
@@ -327,6 +328,7 @@ mod tests {
         let connection = Connection {
             endpoint: Endpoint::new(url, None),
             version: String::new(),
+            runtime: None,
             source: Source::Service { channel: "oc-x".to_owned(), file, pid: 9 },
             warning: None,
             profile: None,

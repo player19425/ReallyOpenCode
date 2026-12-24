@@ -683,7 +683,13 @@ pub(super) fn definitions() -> Vec<(&'static str, Value)> {
             "Info",
             object!(Info, "The host's version, size and location.", {
                 version: string(), size: pair(uint16(), uint16()), location: reference("LocationRef"),
-            } { failed_plugins: uint64(), locale: nullable(string()) }),
+            } {
+                failed_plugins: uint64(),
+                locale: nullable(string()),
+                server_kind: nullable(string()),
+                server_version: nullable(string()),
+                server_mode: nullable(string())
+            }),
         ),
         (
             "Measure",

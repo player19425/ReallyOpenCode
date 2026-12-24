@@ -26,6 +26,9 @@ pub struct ServerInfo {
     pub paths: ServerInfoPaths,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ServerInfoCapabilities>,
+    /// The server implementation: `rust` for the native `opencode-server`; absent on the TypeScript server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
 }
 
 /// Output of `Client::server_info`.
@@ -14619,8 +14622,10 @@ pub struct ConfigEntryDocumentInfoProvidersValueModelsValue {
     pub body: Option<IndexMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ConfigModelCapabilities>,
+    /// A list of variants (the canonical config shape) or a map keyed by variant id (the legacy
+    /// `variants: { "low": { ... } }` shape used by OpenCode configs), kept as it arrived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub variants: Option<Vec<ConfigEntryDocumentInfoProvidersValueModelsValueVariantsItem>>,
+    pub variants: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ConfigEntryDocumentInfoProvidersValueModelsValueCost>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

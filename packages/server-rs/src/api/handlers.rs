@@ -108,7 +108,8 @@ pub async fn server_info(State(state): State<AppState>) -> ApiResult<Response> {
         "hostname": hostname,
         "urls": urls,
         "paths": { "tmp": tmp },
-        "capabilities": { "persistentPty": false }
+        "capabilities": { "persistentPty": false },
+        "runtime": "rust"
     })))
 }
 

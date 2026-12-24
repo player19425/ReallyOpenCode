@@ -72,6 +72,9 @@ pub struct LocalService {
     pub state: State,
     /// False when the server has no `/api/info` (an incompatible health protocol).
     pub compatible: bool,
+    /// The server implementation reported by `/api/info` (`rust` for `opencode-server`; `None` for the
+    /// TypeScript server, which predates the field).
+    pub runtime: Option<String>,
 }
 
 /// The result of one probe. `timed_out` tells an unresponsive service from one that is gone.
@@ -136,7 +139,7 @@ pub async fn probe(transport: &dyn Transport, registration: &Registration, timeo
 
 struct Answer {
     status: u16,
-    info: Option<(String, u32)>,
+    info: Option<(String, u32, Option<String>)>,
 }
 
 async fn answer(transport: &dyn Transport, endpoint: &Endpoint) -> Option<Answer> {
@@ -156,13 +159,14 @@ async fn answer(transport: &dyn Transport, endpoint: &Endpoint) -> Option<Answer
 
 fn classify(registration: &Registration, endpoint: Endpoint, answer: Answer) -> Option<LocalService> {
     // A missing health endpoint identifies protocol incompatibility, not an older version.
-    let Some((version, pid)) = answer.info else {
+    let Some((version, pid, runtime)) = answer.info else {
         return Some(LocalService {
             registration: registration.clone(),
             endpoint,
             version: registration.version.clone(),
             state: State::Ready,
             compatible: false,
+            runtime: None,
         });
     };
     if pid != registration.pid {
@@ -176,15 +180,23 @@ fn classify(registration: &Registration, endpoint: Endpoint, answer: Answer) -> 
         500 => State::Failed,
         _ => State::Waiting,
     };
-    Some(LocalService { registration: registration.clone(), endpoint, version: Some(version), state, compatible: true })
+    Some(LocalService {
+        registration: registration.clone(),
+        endpoint,
+        version: Some(version),
+        state,
+        compatible: true,
+        runtime,
+    })
 }
 
 // `version` a string and `pid` a non-negative JavaScript integer (`decodeInfo`).
-fn decode_info(body: &serde_json::Value) -> Option<(String, u32)> {
+fn decode_info(body: &serde_json::Value) -> Option<(String, u32, Option<String>)> {
     let version = body.get("version")?.as_str()?.to_owned();
     let pid =
         body.get("pid")?.as_f64().filter(|pid| pid.fract() == 0.0 && *pid >= 0.0 && *pid <= f64::from(u32::MAX))?;
-    Some((version, pid as u32))
+    let runtime = body.get("runtime").and_then(|value| value.as_str()).map(str::to_owned);
+    Some((version, pid as u32, runtime))
 }
 
 #[cfg(test)]
@@ -205,6 +217,7 @@ mod tests {
             version: version.map(str::to_owned),
             state,
             compatible,
+            runtime: None,
         }
     }
 

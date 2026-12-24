@@ -42,7 +42,7 @@ fn view(read: &dyn abi::Read, session: &str) -> Node {
     let location = read
         .session(session)
         .map(|session| abi::LocationRef { directory: session.info.location.directory.0, workspace: None })
-        .unwrap_or(info.location);
+        .unwrap_or_else(|| info.location.clone());
     let branch = read.vcs(Some(&location)).and_then(|vcs| vcs.branch.current);
     let dismissed = read.storage_get(KEY).and_then(|value| value.get("dismissed")?.as_bool()).unwrap_or(false);
     let mut children = Vec::new();
@@ -63,6 +63,15 @@ fn view(read: &dyn abi::Read, session: &str) -> Node {
         .truncate()
         .on_click(Click::command("workspace.directory").input(location.directory));
     children.push(Node::column(vec![path]));
+    if let Some(label) = info.server_label() {
+        let badge = Node::text([
+            Span::new("● ").fg(info.server_color()),
+            Span::new(label).fg(info.server_color()),
+        ])
+        .wrap(Wrap::None)
+        .truncate();
+        children.push(Node::column(vec![badge]));
+    }
     Node::column(children).gap(1)
 }
 

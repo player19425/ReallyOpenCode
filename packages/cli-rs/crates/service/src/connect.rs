@@ -127,6 +127,9 @@ pub struct Connection {
     pub endpoint: Endpoint,
     /// The version the server reported.
     pub version: String,
+    /// The server implementation reported by `/api/info`: `rust` for `opencode-server`; `None` for the
+    /// TypeScript server, which does not report one.
+    pub runtime: Option<String>,
     pub source: Source,
     /// A warning already printed for an explicit server. A discovered service's version mismatch is only logged.
     pub warning: Option<String>,
@@ -193,19 +196,19 @@ pub async fn resolve(
         return Err(Error::new("--server and --standalone cannot be combined"));
     }
     if options.standalone {
-        return start_standalone(env).await;
+        return start_standalone(transport, env).await;
     }
     if let Some(url) = &options.server {
         if let Some(connection) = profile_connection(transport.clone(), paths, env, options, url).await? {
             return Ok(connection);
         }
         let endpoint = Endpoint::new(url, env.password.clone());
-        let version = server_version(transport, &endpoint).await?;
+        let (version, runtime) = server_version(transport, &endpoint).await?;
         let warning = mismatch(env, &endpoint, &version, options);
         if let Some(warning) = &warning {
             eprintln!("{warning}");
         }
-        return Ok(Connection { endpoint, version, source: Source::Server, warning, profile: None });
+        return Ok(Connection { endpoint, version, runtime, source: Source::Server, warning, profile: None });
     }
     if !options.local_only
         && let Some(connection) = active_profile_connection(transport.clone(), paths, env, options).await?
@@ -223,7 +226,7 @@ pub async fn resolve(
                 "The local background service is disabled; enable it or choose a remote server",
             ));
         }
-        return start_standalone(env).await;
+        return start_standalone(transport, env).await;
     }
     let own = registration::Files::new(paths, &channels.channel).file;
     let found = match discover::discover_with(
@@ -235,7 +238,7 @@ pub async fn resolve(
     .await
     {
         Ok(found) => found,
-        Err(_) if options.standalone_fallback => return start_standalone(env).await,
+        Err(_) if options.standalone_fallback => return start_standalone(transport, env).await,
         Err(missing) => {
             ensure_missing(transport.clone(), paths, env, &config, own.clone(), options.on_start, missing).await?
         }
@@ -243,15 +246,45 @@ pub async fn resolve(
     // TS's `local` build registers in channel `local`, so it never restarts the shared service. This client's channel
     // defaults to `latest`, and no TS binary there reports `local`: a `local` build restarts only in channel `local`.
     let local = options.client_version == "local" && channels.channel != "local";
-    let newer = match options.replace && !local && found.file == own {
-        true => newer_binary(env, &found).await,
-        false => None,
-    };
-    let found = match newer {
-        Some(version) => {
-            run_ensure(transport, paths, env, &config, found.file, Some(version), options.on_start).await?
+    let server_command = env.ts();
+    let native_server = server_command.is_native_server();
+    // A fork client ships `opencode-server`, which is not API-version-comparable to the TypeScript server
+    // (2.5.1 vs 0.2.0). Never reuse the original TypeScript service: its config/models shape and database path
+    // differ. Stop it (handing off terminals) and start our native service in this channel instead.
+    let foreign_service = native_server
+        && found.service.runtime.as_deref() != Some("rust")
+        && !discover::runs(&server_command, found.service.registration.pid);
+    let found = if foreign_service {
+        log::info!(
+            "replacing background service pid={} version={} with native opencode-server",
+            found.service.registration.pid,
+            found.service.version.as_deref().unwrap_or("unknown")
+        );
+        if found.file == own {
+            if let Err(error) = crate::stop::replace(
+                transport.clone(),
+                &found.file,
+                &found.service.registration,
+                crate::stop::Pty::Handoff,
+                crate::stop::Poll::default(),
+            )
+            .await
+            {
+                log::warn!("failed to stop the non-native background service: {error}");
+            }
         }
-        None => found,
+        run_ensure(transport, paths, env, &config, own, None, options.on_start).await?
+    } else {
+        let newer = match options.replace && !local && found.file == own {
+            true => newer_binary(env, &found).await,
+            false => None,
+        };
+        match newer {
+            Some(version) => {
+                run_ensure(transport, paths, env, &config, found.file, Some(version), options.on_start).await?
+            }
+            None => found,
+        }
     };
     log::info!(
         "service connected channel={} file={} url={}",
@@ -264,9 +297,11 @@ pub async fn resolve(
         log::warn!("{warning}");
     }
     let pid = found.service.registration.pid;
+    let runtime = found.service.runtime.clone();
     Ok(Connection {
         endpoint: found.service.endpoint,
         version,
+        runtime,
         source: Source::Service { channel: found.channel, file: found.file, pid },
         warning: None,
         profile: None,
@@ -318,12 +353,12 @@ async fn connect_profile(
         remote_url
     };
     let endpoint = Endpoint::new(url, credential.or_else(|| env.password.clone()));
-    let version = server_version(transport, &endpoint).await?;
+    let (version, runtime) = server_version(transport, &endpoint).await?;
     let warning = mismatch(env, &endpoint, &version, options);
     if let Some(warning) = &warning {
         eprintln!("{warning}");
     }
-    Ok(Connection { endpoint, version, source: Source::Server, warning, profile: Some(profile) })
+    Ok(Connection { endpoint, version, runtime, source: Source::Server, warning, profile: Some(profile) })
 }
 
 fn local_url(remote: &str, local_port: u16) -> Result<String, Error> {
@@ -433,10 +468,13 @@ fn mismatch(env: &Env, endpoint: &Endpoint, version: &str, options: &Options) ->
     })
 }
 
-async fn server_version(transport: Arc<dyn Transport>, endpoint: &Endpoint) -> Result<String, Error> {
+async fn server_version(
+    transport: Arc<dyn Transport>,
+    endpoint: &Endpoint,
+) -> Result<(String, Option<String>), Error> {
     let client = endpoint.client(transport).map_err(|error| connect_error(endpoint, &error))?;
     match tokio::time::timeout(SERVER_TIMEOUT, client.server_info()).await {
-        Ok(Ok(info)) => Ok(info.version),
+        Ok(Ok(info)) => Ok((info.version, info.runtime)),
         Ok(Err(error)) => Err(connect_error(endpoint, &error)),
         // The abort signal of the TypeScript client fails the fetch as a transport error.
         Err(_) => Err(Error::new(format!("Could not reach server at {}: The operation timed out.", endpoint.url))),
@@ -457,16 +495,21 @@ fn connect_error(endpoint: &Endpoint, error: &ApiError) -> Error {
     Error::new(format!("Server at {url} did not provide a compatible V2 health response: {error}"))
 }
 
-async fn start_standalone(env: &Env) -> Result<Connection, Error> {
+async fn start_standalone(transport: Arc<dyn Transport>, env: &Env) -> Result<Connection, Error> {
+    let command = env.ts();
     let directory = std::env::current_dir()
         .map_err(|error| Error::new(format!("Failed to read the working directory: {error}")))?;
-    let server = standalone::start(&env.ts().standalone(), &directory, env.print_logs)
+    let server = standalone::start(&command.standalone(), &directory, env.print_logs)
         .await
         .map_err(|error| Error::new(error.0))?;
+    let (version, runtime) = match server_version(transport, &server.endpoint).await {
+        Ok((version, runtime)) => (version, runtime),
+        Err(_) => (String::new(), command.is_native_server().then(|| "rust".to_owned())),
+    };
     Ok(Connection {
         endpoint: server.endpoint.clone(),
-        // The child is the TS binary this client runs; its version is not asked for.
-        version: String::new(),
+        version,
+        runtime,
         source: Source::Standalone(Arc::new(server)),
         warning: None,
         profile: None,
@@ -576,6 +619,7 @@ mod tests {
         let connection = |source| Connection {
             endpoint: Endpoint::new(URL, None),
             version: String::new(),
+            runtime: None,
             source,
             warning: None,
             profile: None,

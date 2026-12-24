@@ -968,6 +968,9 @@ impl abi::Read for Reader<'_> {
             location: abi::LocationRef { directory: location.directory, workspace: location.workspace_id },
             failed_plugins: failed + server_failed(&self.tui.reads.server.borrow().1),
             locale: opencode_plugin::facts::locale(),
+            server_kind: self.tui.startup.args.server_kind.clone(),
+            server_version: self.tui.startup.args.server_version.clone(),
+            server_mode: self.tui.startup.args.server_mode.clone(),
         }
     }
 

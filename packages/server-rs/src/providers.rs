@@ -1573,22 +1573,25 @@ fn model_info_value(
     let cost = config_cost(model_cfg)
         .or_else(|| resolved.and_then(cost_from_model))
         .unwrap_or_default();
-    // Model variants configured for the model (for example ApiX reasoning levels low/medium/high).
-    let variants: Vec<ModelVariant> = model_cfg
-        .and_then(|value| value.get("variants"))
-        .and_then(Value::as_object)
-        .map(|variants| {
-            variants
-                .keys()
-                .map(|id| ModelVariant {
-                    id: id.clone(),
-                    settings: None,
-                    headers: None,
-                    body: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Model variants configured for the model (for example ApiX reasoning levels low/medium/high),
+    // either in the legacy map form or the canonical array of `{ id, settings, ... }` items.
+    let variants: Vec<ModelVariant> = match model_cfg.and_then(|value| value.get("variants")) {
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(id, value)| ModelVariant {
+                id: id.clone(),
+                settings: serde_json::from_value(value.clone()).ok(),
+                headers: None,
+                body: None,
+            })
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| serde_json::from_value::<ModelVariant>(item.clone()).ok())
+            .filter(|variant| !variant.id.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
     let info = ModelInfo {
         id: model_id.to_string(),
         model_id: model_id.to_string(),

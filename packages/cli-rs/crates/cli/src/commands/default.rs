@@ -111,6 +111,41 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
     let storage_key = connection.profile.as_ref().map(|profile| profile.storage_key.clone()).or_else(|| {
         context.server.server.as_deref().and_then(|server| storage_key(&paths.state, &channels.storage, server))
     });
+    let server_executable = connection.executable();
+    let server_mode = match &connection.source {
+        Source::Standalone(_) => "standalone",
+        Source::Service { .. } => "service",
+        Source::Server => {
+            if connection.profile.is_some() {
+                "remote"
+            } else {
+                "server"
+            }
+        }
+    };
+    let server_kind = if connection.runtime.as_deref() == Some("rust") {
+        "rust".to_owned()
+    } else if let Some(stem) = server_executable
+        .as_deref()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+    {
+        if stem.eq_ignore_ascii_case("opencode-server") {
+            "rust".to_owned()
+        } else if stem.eq_ignore_ascii_case("opencode") || stem.eq_ignore_ascii_case("opencode-native") {
+            "typescript".to_owned()
+        } else {
+            connection.runtime.clone().unwrap_or_else(|| "unknown".to_owned())
+        }
+    } else if connection.profile.is_some() {
+        "remote".to_owned()
+    } else if connection.version == crate::help::VERSION {
+        "rust".to_owned()
+    } else if connection.version.starts_with("2.") {
+        "typescript".to_owned()
+    } else {
+        connection.runtime.clone().unwrap_or_else(|| "unknown".to_owned())
+    };
     let tui_args = Args {
         version: crate::help::VERSION.to_owned(),
         prompt: args.prompt.clone(),
@@ -120,7 +155,7 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         standalone,
         cwd: directory.to_str().map(str::to_owned),
         managed: matches!(connection.source, Source::Service { .. }),
-        server_executable: connection.executable(),
+        server_executable,
         auto: args.permissions.auto(),
         environment: local.then(opencode_store::environment::session_environment),
         no_plugins: args.no_plugins,
@@ -128,6 +163,9 @@ pub fn run(context: &Context, args: &RootArgs) -> error::Result<()> {
         skip_initial_loading: std::env::var_os("OPENCODE_FAST_BOOT").is_some_and(|value| !value.is_empty()),
         storage_key,
         server_profile: connection.profile.as_ref().map(|profile| profile.name.clone()),
+        server_kind: Some(server_kind),
+        server_version: (!connection.version.is_empty()).then(|| connection.version.clone()),
+        server_mode: Some(server_mode.to_owned()),
         ..Args::default()
     };
     let plugins = External { config_dir: paths.config.clone(), cwd: directory.clone() };

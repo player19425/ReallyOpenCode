@@ -38,6 +38,12 @@ pub struct Args {
     pub server_profile: Option<String>,
     /// `skipInitialLoading` (`OPENCODE_FAST_BOOT`): no loading indicator shows while `--continue` or `--fork` resolves.
     pub skip_initial_loading: bool,
+    /// The connected server's implementation: `rust`, `typescript`, `remote` or `unknown`.
+    pub server_kind: Option<String>,
+    /// The connected server's reported version.
+    pub server_version: Option<String>,
+    /// How the client reached the server: `service`, `standalone`, `server` or `remote`.
+    pub server_mode: Option<String>,
 }
 
 impl Default for Args {
@@ -62,7 +68,36 @@ impl Default for Args {
             storage_key: None,
             server_profile: None,
             skip_initial_loading: false,
+            server_kind: None,
+            server_version: None,
+            server_mode: None,
         }
+    }
+}
+
+impl Args {
+    /// A compact badge for the connected server, matching [`opencode_plugin_abi::Info::server_label`].
+    pub fn server_label(&self) -> Option<String> {
+        let kind = self.server_kind.as_deref()?;
+        let name = match kind {
+            "rust" => "Rust server",
+            "typescript" => "Original TS server",
+            "remote" => "Remote server",
+            _ => "Server",
+        };
+        let version = self
+            .server_version
+            .as_deref()
+            .filter(|version| !version.is_empty())
+            .map(|version| format!(" {version}"))
+            .unwrap_or_default();
+        let mode = match self.server_mode.as_deref() {
+            Some("service") => " · background",
+            Some("standalone") => " · standalone",
+            Some("remote") if kind != "remote" => " · remote",
+            _ => "",
+        };
+        Some(format!("{name}{version}{mode}"))
     }
 }
 

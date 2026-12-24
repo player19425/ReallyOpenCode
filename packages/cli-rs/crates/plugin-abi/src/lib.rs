@@ -1166,6 +1166,52 @@ pub struct Info {
     /// plugin picks its own strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locale: Option<String>,
+    /// The connected server's implementation: `rust` for the native `opencode-server`, `typescript` for the original
+    /// OpenCode server, `remote` for a remote server when the runtime is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_kind: Option<String>,
+    /// The connected server's reported version, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    /// How the client reached the server: `service`, `standalone`, `server` or `remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_mode: Option<String>,
+}
+
+impl Info {
+    /// A compact badge for the connected server, e.g. `Rust server 0.2.0 · background` or
+    /// `Original TS server 2.5.1 · background`.
+    pub fn server_label(&self) -> Option<String> {
+        let kind = self.server_kind.as_deref()?;
+        let name = match kind {
+            "rust" => "Rust server",
+            "typescript" => "Original TS server",
+            "remote" => "Remote server",
+            _ => "Server",
+        };
+        let version = self
+            .server_version
+            .as_deref()
+            .filter(|version| !version.is_empty())
+            .map(|version| format!(" {version}"))
+            .unwrap_or_default();
+        let mode = match self.server_mode.as_deref() {
+            Some("service") => " · background",
+            Some("standalone") => " · standalone",
+            Some("remote") if kind != "remote" => " · remote",
+            _ => "",
+        };
+        Some(format!("{name}{version}{mode}"))
+    }
+
+    /// The semantic color token for the server badge.
+    pub fn server_color(&self) -> &'static str {
+        match self.server_kind.as_deref() {
+            Some("rust") => "text.feedback.success.base",
+            Some("typescript") => "text.feedback.warning.base",
+            _ => "text.muted",
+        }
+    }
 }
 
 /// A text as the host's text layout counts it, from [`Read::measure`]: the cells it takes in a row, and its graphemes

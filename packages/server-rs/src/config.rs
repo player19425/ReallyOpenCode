@@ -812,7 +812,33 @@ fn migrate_model_entry(model: &mut Value) {
             cache.entry("write".to_string()).or_insert(write);
             cost.insert("cache".to_string(), Value::Object(cache));
         }
-        obj.insert("cost".to_string(), Value::Object(cost));
+        obj.insert("cost".to_string(), Value::Array(vec![Value::Object(cost)]));
+    }
+    // Canonical config lists variants as `[{ "id": ..., "settings": ... }]`; OpenCode configs also
+    // write them as a map keyed by id. Normalize the map so `/api/config` matches the canonical
+    // schema the TUI/API clients decode (while provider resolution accepts either).
+    if let Some(Value::Object(variants)) = obj.get("variants").cloned() {
+        let items: Vec<Value> = variants
+            .into_iter()
+            .map(|(id, value)| {
+                let mut item = Map::new();
+                item.insert("id".to_string(), Value::String(id));
+                match value {
+                    Value::Object(mut settings) => {
+                        if let Some(nested) = settings.remove("settings") {
+                            item.insert("settings".to_string(), nested);
+                        } else {
+                            item.insert("settings".to_string(), Value::Object(settings));
+                        }
+                    }
+                    other => {
+                        item.insert("settings".to_string(), other);
+                    }
+                }
+                Value::Object(item)
+            })
+            .collect();
+        obj.insert("variants".to_string(), Value::Array(items));
     }
 }
 
@@ -2048,6 +2074,62 @@ mod tests {
         assert_eq!(two["name"], "Two");
         assert_eq!(two["settings"]["baseURL"], "http://two");
         assert_eq!(two["settings"]["apiKey"], "k2");
+    }
+
+    #[test]
+    fn config_entries_normalize_legacy_model_variants_and_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+        std::fs::write(
+            global.path().join("opencode.json"),
+            r#"{
+                "provider": {
+                    "shub": {
+                        "settings": { "baseURL": "http://shub" },
+                        "models": {
+                            "deepseek": {
+                                "reasoning": true,
+                                "variants": {
+                                    "low": { "reasoningEffort": "low" },
+                                    "high": { "reasoningEffort": "high" }
+                                },
+                                "cost": { "input": 0.1, "output": 0.2, "cache_read": 0.01 }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let service = ConfigService::load_with_global(dir.path(), global.path()).unwrap();
+        let entries = service.entries();
+        let document = entries
+            .iter()
+            .find(|entry| entry["type"] == "document")
+            .expect("config document entry");
+        let model = &document["info"]["providers"]["shub"]["models"]["deepseek"];
+        let variants = model["variants"].as_array().expect("canonical variants array");
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["id"], "low");
+        assert_eq!(variants[0]["settings"]["reasoningEffort"], "low");
+        assert_eq!(variants[1]["id"], "high");
+        let cost = model["cost"].as_array().expect("canonical cost array");
+        assert_eq!(cost[0]["input"], 0.1);
+        assert_eq!(cost[0]["cache"]["read"], 0.01);
+        // Provider resolution accepts the canonical array shape too.
+        let providers = crate::providers::Providers::new(service.clone());
+        let model_info = providers
+            .list_models()
+            .into_iter()
+            .find(|model| model["providerID"] == "shub" && model["id"] == "deepseek")
+            .expect("model listed");
+        let ids: Vec<_> = model_info["variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|variant| variant["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["low", "high"]);
     }
 
     #[test]

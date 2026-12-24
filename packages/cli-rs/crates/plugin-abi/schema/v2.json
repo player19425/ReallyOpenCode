@@ -5,7 +5,11 @@
   "x-abi": {
     "major": 2,
     "minor": 0,
-    "features": ["image-bounds", "focus-input", "fence-node"]
+    "features": [
+      "image-bounds",
+      "focus-input",
+      "fence-node"
+    ]
   },
   "x-messages": {
     "call": {
@@ -34,7 +38,10 @@
         "$ref": "#/$defs/Handled"
       },
       "command": {
-        "enum": [null, "pass"]
+        "enum": [
+          null,
+          "pass"
+        ]
       },
       "search": {
         "type": "array",
@@ -585,7 +592,9 @@
               "type": "boolean"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -655,7 +664,10 @@
               "const": "text"
             }
           },
-          "required": ["type", "spans"]
+          "required": [
+            "type",
+            "spans"
+          ]
         },
         {
           "type": "object",
@@ -667,7 +679,10 @@
               "const": "slot"
             }
           },
-          "required": ["type", "path"]
+          "required": [
+            "type",
+            "path"
+          ]
         },
         {
           "type": "object",
@@ -689,7 +704,10 @@
               "const": "markdown"
             }
           },
-          "required": ["type", "source"]
+          "required": [
+            "type",
+            "source"
+          ]
         },
         {
           "type": "object",
@@ -711,7 +729,10 @@
               "const": "spinner"
             }
           },
-          "required": ["type", "label"]
+          "required": [
+            "type",
+            "label"
+          ]
         },
         {
           "type": "object",
@@ -770,7 +791,9 @@
               "const": "scroll"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -823,7 +846,10 @@
               "const": "diff"
             }
           },
-          "required": ["type", "content"]
+          "required": [
+            "type",
+            "content"
+          ]
         },
         {
           "type": "object",
@@ -875,7 +901,9 @@
               "const": "input"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -919,7 +947,9 @@
               "const": "list"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -957,7 +987,10 @@
               "const": "code"
             }
           },
-          "required": ["type", "content"]
+          "required": [
+            "type",
+            "content"
+          ]
         },
         {
           "type": "object",
@@ -985,7 +1018,10 @@
               "const": "image"
             }
           },
-          "required": ["type", "content"]
+          "required": [
+            "type",
+            "content"
+          ]
         },
         {
           "type": "object",
@@ -997,7 +1033,10 @@
               "const": "keep"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -1027,7 +1066,9 @@
               "const": "canvas"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -1059,7 +1100,9 @@
               "const": "fence"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "A node of a surface's tree."
@@ -1076,16 +1119,25 @@
           "maximum": 65535
         }
       },
-      "required": ["node"],
+      "required": [
+        "node"
+      ],
       "description": "An item of a list: a node with an id, and the rows assumed until it is laid out."
     },
     "Edge": {
       "type": "string",
-      "enum": ["top", "bottom"]
+      "enum": [
+        "top",
+        "bottom"
+      ]
     },
     "Fit": {
       "type": "string",
-      "enum": ["contain", "cover", "fill"]
+      "enum": [
+        "contain",
+        "cover",
+        "fill"
+      ]
     },
     "Anchor": {
       "type": "object",
@@ -1097,7 +1149,9 @@
           "type": "string"
         }
       },
-      "required": ["group"],
+      "required": [
+        "group"
+      ],
       "description": "One of a named group of a scroll's anchors."
     },
     "Split": {
@@ -1114,7 +1168,9 @@
           "maximum": 65535
         }
       },
-      "required": ["at"],
+      "required": [
+        "at"
+      ],
       "description": "A row whose first child the user resizes."
     },
     "Source": {
@@ -1126,7 +1182,9 @@
               "type": "string"
             }
           },
-          "required": ["text"],
+          "required": [
+            "text"
+          ],
           "additionalProperties": false
         },
         {
@@ -1136,7 +1194,9 @@
               "$ref": "#/$defs/ContentRef"
             }
           },
-          "required": ["content"],
+          "required": [
+            "content"
+          ],
           "additionalProperties": false
         },
         {
@@ -1146,7 +1206,9 @@
               "$ref": "#/$defs/PartRef"
             }
           },
-          "required": ["part-output"],
+          "required": [
+            "part-output"
+          ],
           "additionalProperties": false
         }
       ],
@@ -1168,12 +1230,18 @@
           "type": "string"
         }
       },
-      "required": ["session", "part"],
+      "required": [
+        "session",
+        "part"
+      ],
       "description": "A tool call of a session, whose output a node shows."
     },
     "DiffView": {
       "type": "string",
-      "enum": ["unified", "split"]
+      "enum": [
+        "unified",
+        "split"
+      ]
     },
     "SurfaceInput": {
       "type": "object",
@@ -1218,7 +1286,11 @@
           ]
         }
       },
-      "required": ["width", "height", "palette"],
+      "required": [
+        "width",
+        "height",
+        "palette"
+      ],
       "description": "What a surface's view gets besides the plugin's own state."
     },
     "SlotInput": {
@@ -1268,7 +1340,10 @@
           "type": "boolean"
         }
       },
-      "required": ["shell", "show_details"],
+      "required": [
+        "shell",
+        "show_details"
+      ],
       "description": "The prompt's mode, and whether its details show."
     },
     "Changed": {
@@ -1341,7 +1416,9 @@
           ]
         }
       },
-      "required": ["directory"],
+      "required": [
+        "directory"
+      ],
       "description": "A location: a directory, and a workspace in it."
     },
     "PanelInput": {
@@ -1362,7 +1439,11 @@
           "type": "boolean"
         }
       },
-      "required": ["width", "fullscreen", "focused"],
+      "required": [
+        "width",
+        "fullscreen",
+        "focused"
+      ],
       "description": "How a panel surface shows."
     },
     "Frame": {
@@ -1385,12 +1466,22 @@
           "$ref": "#/$defs/Duration"
         }
       },
-      "required": ["width", "height", "cause", "dt"],
+      "required": [
+        "width",
+        "height",
+        "cause",
+        "dt"
+      ],
       "description": "The frame a canvas draws for: its size in cells, why, and the animation's time."
     },
     "Cause": {
       "type": "string",
-      "enum": ["first", "resized", "version", "animate"]
+      "enum": [
+        "first",
+        "resized",
+        "version",
+        "animate"
+      ]
     },
     "Duration": {
       "type": "object",
@@ -1406,7 +1497,10 @@
           "maximum": 999999999
         }
       },
-      "required": ["secs", "nanos"],
+      "required": [
+        "secs",
+        "nanos"
+      ],
       "description": "A span of time in whole seconds and nanoseconds, as serde writes `std::time::Duration`, which refuses a field it does not know.",
       "additionalProperties": false
     },
@@ -1423,12 +1517,18 @@
           }
         }
       },
-      "required": ["mode", "colors"],
+      "required": [
+        "mode",
+        "colors"
+      ],
       "description": "Every token of the page theme, by its path."
     },
     "Mode": {
       "type": "string",
-      "enum": ["dark", "light"]
+      "enum": [
+        "dark",
+        "light"
+      ]
     },
     "MountId": {
       "type": "object",
@@ -1445,7 +1545,11 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["surface", "key", "generation"],
+      "required": [
+        "surface",
+        "key",
+        "generation"
+      ],
       "description": "One mount of a surface; a new generation each time."
     },
     "Span": {
@@ -1500,7 +1604,9 @@
           ]
         }
       },
-      "required": ["text"],
+      "required": [
+        "text"
+      ],
       "description": "Styled text."
     },
     "Color": {
@@ -1690,7 +1796,9 @@
               "maximum": 65535
             }
           },
-          "required": ["cells"],
+          "required": [
+            "cells"
+          ],
           "additionalProperties": false
         },
         {
@@ -1700,7 +1808,9 @@
               "type": "number"
             }
           },
-          "required": ["percent"],
+          "required": [
+            "percent"
+          ],
           "additionalProperties": false
         }
       ],
@@ -1803,27 +1913,54 @@
     },
     "BorderStyle": {
       "type": "string",
-      "enum": ["single", "double", "rounded", "heavy"]
+      "enum": [
+        "single",
+        "double",
+        "rounded",
+        "heavy"
+      ]
     },
     "TitleAlign": {
       "type": "string",
-      "enum": ["left", "center", "right"]
+      "enum": [
+        "left",
+        "center",
+        "right"
+      ]
     },
     "Overflow": {
       "type": "string",
-      "enum": ["visible", "hidden"]
+      "enum": [
+        "visible",
+        "hidden"
+      ]
     },
     "Justify": {
       "type": "string",
-      "enum": ["start", "end", "center", "space-between", "space-around"]
+      "enum": [
+        "start",
+        "end",
+        "center",
+        "space-between",
+        "space-around"
+      ]
     },
     "Align": {
       "type": "string",
-      "enum": ["stretch", "start", "center", "end"]
+      "enum": [
+        "stretch",
+        "start",
+        "center",
+        "end"
+      ]
     },
     "Wrap": {
       "type": "string",
-      "enum": ["word", "char", "none"]
+      "enum": [
+        "word",
+        "char",
+        "none"
+      ]
     },
     "Click": {
       "type": "object",
@@ -1835,12 +1972,18 @@
           "$ref": "#/$defs/Press"
         }
       },
-      "required": ["action", "on"],
+      "required": [
+        "action",
+        "on"
+      ],
       "description": "What a click on a node runs."
     },
     "Press": {
       "type": "string",
-      "enum": ["down", "up"]
+      "enum": [
+        "down",
+        "up"
+      ]
     },
     "Action": {
       "oneOf": [
@@ -1864,7 +2007,10 @@
               "const": "command"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         }
       ],
       "description": "What a click asks the host to do."
@@ -1878,7 +2024,9 @@
               "const": "start"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -1887,7 +2035,9 @@
               "const": "keep"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -1901,7 +2051,9 @@
               "const": "nearest"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "Where a node goes when a `to` verb brings it into view."
@@ -1921,7 +2073,10 @@
               "const": "to"
             }
           },
-          "required": ["type", "node"]
+          "required": [
+            "type",
+            "node"
+          ]
         },
         {
           "type": "object",
@@ -1935,7 +2090,10 @@
               "const": "offset"
             }
           },
-          "required": ["type", "offset"]
+          "required": [
+            "type",
+            "offset"
+          ]
         },
         {
           "type": "object",
@@ -1949,7 +2107,10 @@
               "const": "by"
             }
           },
-          "required": ["type", "rows"]
+          "required": [
+            "type",
+            "rows"
+          ]
         },
         {
           "type": "object",
@@ -1963,7 +2124,10 @@
               "const": "page"
             }
           },
-          "required": ["type", "percent"]
+          "required": [
+            "type",
+            "percent"
+          ]
         },
         {
           "type": "object",
@@ -1975,7 +2139,10 @@
               "const": "edge"
             }
           },
-          "required": ["type", "edge"]
+          "required": [
+            "type",
+            "edge"
+          ]
         },
         {
           "type": "object",
@@ -1997,7 +2164,11 @@
               "const": "step"
             }
           },
-          "required": ["type", "group", "by"]
+          "required": [
+            "type",
+            "group",
+            "by"
+          ]
         },
         {
           "type": "object",
@@ -2006,7 +2177,9 @@
               "const": "forget"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "A scroll verb, an effect of a handler; the host clamps it to the content."
@@ -2026,7 +2199,11 @@
               "const": "node"
             }
           },
-          "required": ["type", "surface", "id"]
+          "required": [
+            "type",
+            "surface",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -2035,7 +2212,9 @@
               "const": "transcript"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "What a verb or a read names: a scroll of the plugin's surface, or the transcript."
@@ -2059,7 +2238,11 @@
           "maximum": 2147483647
         }
       },
-      "required": ["offset", "viewport", "extent"],
+      "required": [
+        "offset",
+        "viewport",
+        "extent"
+      ],
       "description": "Where a scroll is, in rows."
     },
     "AnchorAt": {
@@ -2085,7 +2268,11 @@
           "type": "string"
         }
       },
-      "required": ["id", "owner", "row"],
+      "required": [
+        "id",
+        "owner",
+        "row"
+      ],
       "description": "An anchor and its row in its scroll's content."
     },
     "ScrollEvent": {
@@ -2103,7 +2290,11 @@
               "const": "landed"
             }
           },
-          "required": ["type", "scroll", "anchor"]
+          "required": [
+            "type",
+            "scroll",
+            "anchor"
+          ]
         },
         {
           "type": "object",
@@ -2115,7 +2306,10 @@
               "const": "user-scroll"
             }
           },
-          "required": ["type", "scroll"]
+          "required": [
+            "type",
+            "scroll"
+          ]
         }
       ],
       "description": "What the host tells a surface about its scrolls."
@@ -2132,7 +2326,10 @@
               "const": "node"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -2144,7 +2341,10 @@
               "const": "scroll"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -2159,7 +2359,11 @@
               "const": "group"
             }
           },
-          "required": ["type", "scroll", "group"]
+          "required": [
+            "type",
+            "scroll",
+            "group"
+          ]
         },
         {
           "type": "object",
@@ -2168,7 +2372,9 @@
               "const": "transcript"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "What a surface asks its `layout` call to be told about."
@@ -2197,7 +2403,12 @@
           "maximum": 2147483647
         }
       },
-      "required": ["x", "y", "width", "height"],
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
       "description": "A rect in the surface's own cells."
     },
     "Top": {
@@ -2220,7 +2431,11 @@
           ]
         }
       },
-      "required": ["scroll", "group", "anchor"],
+      "required": [
+        "scroll",
+        "group",
+        "anchor"
+      ],
       "description": "The top anchor of a group in a scroll."
     },
     "Geometry": {
@@ -2321,7 +2536,15 @@
           "$ref": "#/$defs/MountId"
         }
       },
-      "required": ["rects", "scrolls", "groups", "tops", "moved_only", "reached", "transcript"],
+      "required": [
+        "rects",
+        "scrolls",
+        "groups",
+        "tops",
+        "moved_only",
+        "reached",
+        "transcript"
+      ],
       "description": "What a `layout` call gets: this frame's geometry of what the surface named."
     },
     "Paint": {
@@ -2334,7 +2557,10 @@
           "$ref": "#/$defs/Color"
         }
       },
-      "required": ["node", "bg"],
+      "required": [
+        "node",
+        "bg"
+      ],
       "description": "A box's background `layout` sets."
     },
     "LayoutReply": {
@@ -2388,7 +2614,14 @@
           }
         }
       },
-      "required": ["offset", "viewport", "extent", "revision", "above", "rows"],
+      "required": [
+        "offset",
+        "viewport",
+        "extent",
+        "revision",
+        "above",
+        "rows"
+      ],
       "description": "The session transcript's scroll, as the host publishes it."
     },
     "TranscriptRow": {
@@ -2421,7 +2654,12 @@
           ]
         }
       },
-      "required": ["kind", "message", "row", "height"],
+      "required": [
+        "kind",
+        "message",
+        "row",
+        "height"
+      ],
       "description": "A mounted row of the transcript."
     },
     "Manifest": {
@@ -2518,7 +2756,14 @@
           }
         }
       },
-      "required": ["id", "commands", "fences", "slots", "routes", "storage"],
+      "required": [
+        "id",
+        "commands",
+        "fences",
+        "slots",
+        "routes",
+        "storage"
+      ],
       "description": "Everything the plugin registered in its setup."
     },
     "Command": {
@@ -2589,14 +2834,21 @@
           "type": "boolean"
         }
       },
-      "required": ["name", "title", "palette"],
+      "required": [
+        "name",
+        "title",
+        "palette"
+      ],
       "description": "A command: in the palette, as a slash command, and on a keybind."
     },
     "Scope": {
       "oneOf": [
         {
           "type": "string",
-          "enum": ["global", "base"]
+          "enum": [
+            "global",
+            "base"
+          ]
         },
         {
           "type": "object",
@@ -2605,7 +2857,9 @@
               "type": "string"
             }
           },
-          "required": ["route"],
+          "required": [
+            "route"
+          ],
           "additionalProperties": false
         }
       ],
@@ -2627,12 +2881,21 @@
           "type": "boolean"
         }
       },
-      "required": ["kind", "path"],
+      "required": [
+        "kind",
+        "path"
+      ],
       "description": "A slot claim, which a `render` draws."
     },
     "SlotKind": {
       "type": "string",
-      "enum": ["prepend", "append", "before", "after", "replace"]
+      "enum": [
+        "prepend",
+        "append",
+        "before",
+        "after",
+        "replace"
+      ]
     },
     "SurfaceClaim": {
       "type": "object",
@@ -2671,7 +2934,10 @@
           "type": "boolean"
         }
       },
-      "required": ["name", "place"],
+      "required": [
+        "name",
+        "place"
+      ],
       "description": "A surface of contract 2.0, without its view."
     },
     "SurfacePlace": {
@@ -2686,7 +2952,10 @@
               "const": "route"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -2701,7 +2970,11 @@
               "const": "slot"
             }
           },
-          "required": ["type", "kind", "path"]
+          "required": [
+            "type",
+            "kind",
+            "path"
+          ]
         },
         {
           "type": "object",
@@ -2713,7 +2986,10 @@
               "const": "panel"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -2725,7 +3001,10 @@
               "const": "overlay"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -2737,7 +3016,10 @@
               "const": "dialog"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         }
       ],
       "description": "Where a surface shows."
@@ -2776,14 +3058,20 @@
           "type": "boolean"
         }
       },
-      "required": ["scope"],
+      "required": [
+        "scope"
+      ],
       "description": "Keys a plugin takes while its scope holds."
     },
     "LayerScope": {
       "oneOf": [
         {
           "type": "string",
-          "enum": ["surface", "composer", "global"]
+          "enum": [
+            "surface",
+            "composer",
+            "global"
+          ]
         },
         {
           "type": "object",
@@ -2792,7 +3080,9 @@
               "type": "string"
             }
           },
-          "required": ["node"],
+          "required": [
+            "node"
+          ],
           "additionalProperties": false
         }
       ],
@@ -2831,7 +3121,10 @@
           ]
         }
       },
-      "required": ["key", "name"],
+      "required": [
+        "key",
+        "name"
+      ],
       "description": "One key of a layer."
     },
     "ClaimEntry": {
@@ -2844,7 +3137,9 @@
           "type": "boolean"
         }
       },
-      "required": ["target"],
+      "required": [
+        "target"
+      ],
       "description": "A renderer claim, without its view."
     },
     "ClaimTarget": {
@@ -2859,7 +3154,10 @@
               "const": "tool"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -2871,7 +3169,10 @@
               "const": "fence"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         }
       ],
       "description": "What a claim draws."
@@ -2898,7 +3199,10 @@
               "const": "command"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -2918,7 +3222,12 @@
               "const": "render"
             }
           },
-          "required": ["type", "claim", "input", "changed"]
+          "required": [
+            "type",
+            "claim",
+            "input",
+            "changed"
+          ]
         },
         {
           "type": "object",
@@ -2935,7 +3244,11 @@
               "const": "event"
             }
           },
-          "required": ["type", "handler", "event"]
+          "required": [
+            "type",
+            "handler",
+            "event"
+          ]
         },
         {
           "type": "object",
@@ -2950,7 +3263,11 @@
               "const": "render-route"
             }
           },
-          "required": ["type", "name", "changed"]
+          "required": [
+            "type",
+            "name",
+            "changed"
+          ]
         },
         {
           "type": "object",
@@ -2965,7 +3282,9 @@
                   "properties": {
                     "Ok": {}
                   },
-                  "required": ["Ok"],
+                  "required": [
+                    "Ok"
+                  ],
                   "additionalProperties": false
                 },
                 {
@@ -2975,7 +3294,9 @@
                       "type": "string"
                     }
                   },
-                  "required": ["Err"],
+                  "required": [
+                    "Err"
+                  ],
                   "additionalProperties": false
                 }
               ]
@@ -2984,7 +3305,11 @@
               "const": "reply"
             }
           },
-          "required": ["type", "id", "result"]
+          "required": [
+            "type",
+            "id",
+            "result"
+          ]
         },
         {
           "type": "object",
@@ -3004,7 +3329,12 @@
               "const": "mount"
             }
           },
-          "required": ["type", "claim", "input", "mounted"]
+          "required": [
+            "type",
+            "claim",
+            "input",
+            "mounted"
+          ]
         },
         {
           "type": "object",
@@ -3013,7 +3343,9 @@
               "const": "wake"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -3028,7 +3360,11 @@
               "const": "route-mount"
             }
           },
-          "required": ["type", "name", "mounted"]
+          "required": [
+            "type",
+            "name",
+            "mounted"
+          ]
         },
         {
           "type": "object",
@@ -3042,7 +3378,10 @@
               "const": "fence-gone"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -3054,7 +3393,10 @@
               "const": "cancelled"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -3069,7 +3411,10 @@
               "const": "deltas"
             }
           },
-          "required": ["type", "events"]
+          "required": [
+            "type",
+            "events"
+          ]
         },
         {
           "type": "object",
@@ -3094,7 +3439,13 @@
               "const": "view"
             }
           },
-          "required": ["type", "surface", "mount", "input", "next"]
+          "required": [
+            "type",
+            "surface",
+            "mount",
+            "input",
+            "next"
+          ]
         },
         {
           "type": "object",
@@ -3117,7 +3468,13 @@
               "const": "draw"
             }
           },
-          "required": ["type", "surface", "mount", "canvas", "frame"]
+          "required": [
+            "type",
+            "surface",
+            "mount",
+            "canvas",
+            "frame"
+          ]
         },
         {
           "type": "object",
@@ -3145,7 +3502,14 @@
               "const": "claim"
             }
           },
-          "required": ["type", "claim", "mount", "input", "part", "next"]
+          "required": [
+            "type",
+            "claim",
+            "mount",
+            "input",
+            "part",
+            "next"
+          ]
         },
         {
           "type": "object",
@@ -3157,7 +3521,10 @@
               "const": "unmount"
             }
           },
-          "required": ["type", "mount"]
+          "required": [
+            "type",
+            "mount"
+          ]
         },
         {
           "type": "object",
@@ -3169,7 +3536,10 @@
               "const": "message"
             }
           },
-          "required": ["type", "message"]
+          "required": [
+            "type",
+            "message"
+          ]
         },
         {
           "type": "object",
@@ -3186,7 +3556,11 @@
               "const": "layout"
             }
           },
-          "required": ["type", "surface", "geometry"]
+          "required": [
+            "type",
+            "surface",
+            "geometry"
+          ]
         },
         {
           "type": "object",
@@ -3201,7 +3575,11 @@
               "const": "input"
             }
           },
-          "required": ["type", "to", "event"]
+          "required": [
+            "type",
+            "to",
+            "event"
+          ]
         },
         {
           "type": "object",
@@ -3222,7 +3600,12 @@
               "const": "search"
             }
           },
-          "required": ["type", "name", "query", "options"]
+          "required": [
+            "type",
+            "name",
+            "query",
+            "options"
+          ]
         },
         {
           "type": "object",
@@ -3231,7 +3614,9 @@
               "const": "plugins"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "allOf": [
@@ -3245,7 +3630,9 @@
                   "const": "render-fence"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         }
@@ -3307,7 +3694,14 @@
           "maximum": 65535
         }
       },
-      "required": ["language", "info", "code", "streaming", "closed", "key"],
+      "required": [
+        "language",
+        "info",
+        "code",
+        "streaming",
+        "closed",
+        "key"
+      ],
       "description": "A Markdown code fence."
     },
     "InputTo": {
@@ -3334,7 +3728,10 @@
               "const": "surface"
             }
           },
-          "required": ["type", "surface"]
+          "required": [
+            "type",
+            "surface"
+          ]
         },
         {
           "type": "object",
@@ -3348,7 +3745,10 @@
               "const": "layer"
             }
           },
-          "required": ["type", "layer"]
+          "required": [
+            "type",
+            "layer"
+          ]
         }
       ],
       "description": "Whose handler an input request calls."
@@ -3365,7 +3765,10 @@
               "const": "paste"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -3380,7 +3783,11 @@
               "const": "hover"
             }
           },
-          "required": ["type", "node", "inside"]
+          "required": [
+            "type",
+            "node",
+            "inside"
+          ]
         },
         {
           "type": "object",
@@ -3392,7 +3799,10 @@
               "const": "closed"
             }
           },
-          "required": ["type", "surface"]
+          "required": [
+            "type",
+            "surface"
+          ]
         },
         {
           "type": "object",
@@ -3404,7 +3814,10 @@
               "const": "scroll"
             }
           },
-          "required": ["type", "event"]
+          "required": [
+            "type",
+            "event"
+          ]
         },
         {
           "type": "object",
@@ -3424,7 +3837,11 @@
               "const": "change"
             }
           },
-          "required": ["type", "node", "text"]
+          "required": [
+            "type",
+            "node",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -3439,7 +3856,11 @@
               "const": "submit"
             }
           },
-          "required": ["type", "node", "text"]
+          "required": [
+            "type",
+            "node",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -3464,7 +3885,11 @@
               "const": "mount"
             }
           },
-          "required": ["type", "mount", "mounted"]
+          "required": [
+            "type",
+            "mount",
+            "mounted"
+          ]
         },
         {
           "allOf": [
@@ -3478,7 +3903,9 @@
                   "const": "key"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -3494,7 +3921,9 @@
                   "const": "pointer"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         }
@@ -3528,7 +3957,9 @@
           ]
         }
       },
-      "required": ["key"],
+      "required": [
+        "key"
+      ],
       "description": "A key."
     },
     "Pointer": {
@@ -3581,16 +4012,34 @@
           ]
         }
       },
-      "required": ["node", "kind", "x", "y", "screen_x", "screen_y"],
+      "required": [
+        "node",
+        "kind",
+        "x",
+        "y",
+        "screen_x",
+        "screen_y"
+      ],
       "description": "A pointer event on a node."
     },
     "PointerKind": {
       "type": "string",
-      "enum": ["down", "up", "drag", "wheel-up", "wheel-down", "drop"]
+      "enum": [
+        "down",
+        "up",
+        "drag",
+        "wheel-up",
+        "wheel-down",
+        "drop"
+      ]
     },
     "Button": {
       "type": "string",
-      "enum": ["left", "middle", "right"]
+      "enum": [
+        "left",
+        "middle",
+        "right"
+      ]
     },
     "Dragged": {
       "type": "object",
@@ -3602,7 +4051,10 @@
           "type": "string"
         }
       },
-      "required": ["surface", "node"],
+      "required": [
+        "surface",
+        "node"
+      ],
       "description": "Where a dropped drag started."
     },
     "ClaimPart": {
@@ -3619,7 +4071,9 @@
                   "const": "tool"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -3635,7 +4089,9 @@
                   "const": "fence"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         }
@@ -3661,12 +4117,23 @@
           "$ref": "#/$defs/ClaimTool"
         }
       },
-      "required": ["session", "message", "state", "permission", "tool"],
+      "required": [
+        "session",
+        "message",
+        "state",
+        "permission",
+        "tool"
+      ],
       "description": "A tool call in an assistant message."
     },
     "ToolState": {
       "type": "string",
-      "enum": ["pending", "running", "completed", "error"]
+      "enum": [
+        "pending",
+        "running",
+        "completed",
+        "error"
+      ]
     },
     "ClaimTool": {
       "description": "A tool call as a claim's view gets it: the HTTP API's assistant tool part without what the call returned, which its `part-output` source names.",
@@ -3700,7 +4167,9 @@
               "properties": {
                 "status": {
                   "type": "string",
-                  "enum": ["completed"]
+                  "enum": [
+                    "completed"
+                  ]
                 },
                 "input": {
                   "type": "object"
@@ -3713,7 +4182,11 @@
                   "type": "object"
                 }
               },
-              "required": ["status", "input", "content"],
+              "required": [
+                "status",
+                "input",
+                "content"
+              ],
               "additionalProperties": false
             },
             {
@@ -3725,7 +4198,13 @@
           "$ref": "../../../../protocol/openapi.json#/components/schemas/Session.Message.Assistant.Tool/properties/time"
         }
       },
-      "required": ["type", "id", "name", "state", "time"],
+      "required": [
+        "type",
+        "id",
+        "name",
+        "state",
+        "time"
+      ],
       "additionalProperties": false
     },
     "FencePart": {
@@ -3747,7 +4226,13 @@
           "type": "boolean"
         }
       },
-      "required": ["language", "info", "code", "streaming", "closed"],
+      "required": [
+        "language",
+        "info",
+        "code",
+        "streaming",
+        "closed"
+      ],
       "description": "A fenced code block the transcript shows."
     },
     "SelectOption": {
@@ -3843,14 +4328,19 @@
           ]
         }
       },
-      "required": ["title", "value"],
+      "required": [
+        "title",
+        "value"
+      ],
       "description": "A row of a select."
     },
     "Gutter": {
       "oneOf": [
         {
           "type": "string",
-          "enum": ["spinner"]
+          "enum": [
+            "spinner"
+          ]
         },
         {
           "type": "object",
@@ -3859,7 +4349,9 @@
               "$ref": "#/$defs/Span"
             }
           },
-          "required": ["span"],
+          "required": [
+            "span"
+          ],
           "additionalProperties": false
         }
       ],
@@ -3880,7 +4372,11 @@
               "const": "log"
             }
           },
-          "required": ["type", "level", "message"]
+          "required": [
+            "type",
+            "level",
+            "message"
+          ]
         },
         {
           "type": "object",
@@ -3915,7 +4411,11 @@
               "const": "toast"
             }
           },
-          "required": ["type", "variant", "message"]
+          "required": [
+            "type",
+            "variant",
+            "message"
+          ]
         },
         {
           "type": "object",
@@ -3927,7 +4427,10 @@
               "const": "storage-get"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -3942,7 +4445,11 @@
               "const": "storage-set"
             }
           },
-          "required": ["type", "key", "value"]
+          "required": [
+            "type",
+            "key",
+            "value"
+          ]
         },
         {
           "type": "object",
@@ -3954,7 +4461,10 @@
               "const": "open-route"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -3966,7 +4476,10 @@
               "const": "storage-key"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -3978,7 +4491,10 @@
               "const": "color"
             }
           },
-          "required": ["type", "token"]
+          "required": [
+            "type",
+            "token"
+          ]
         },
         {
           "type": "object",
@@ -3990,7 +4506,10 @@
               "const": "session"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -4002,7 +4521,10 @@
               "const": "family"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -4014,7 +4536,10 @@
               "const": "messages"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -4029,7 +4554,11 @@
               "const": "message"
             }
           },
-          "required": ["type", "session", "message"]
+          "required": [
+            "type",
+            "session",
+            "message"
+          ]
         },
         {
           "type": "object",
@@ -4048,7 +4577,9 @@
               "const": "models"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4057,7 +4588,9 @@
               "const": "model"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4066,7 +4599,9 @@
               "const": "limits"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4085,7 +4620,9 @@
               "const": "providers"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4094,7 +4631,9 @@
               "const": "info"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4113,7 +4652,9 @@
               "const": "mcp-servers"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4132,7 +4673,9 @@
               "const": "integrations"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4151,7 +4694,9 @@
               "const": "vcs"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4160,7 +4705,9 @@
               "const": "route"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4182,7 +4729,10 @@
               "const": "dispatch"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -4194,7 +4744,10 @@
               "const": "navigate"
             }
           },
-          "required": ["type", "route"]
+          "required": [
+            "type",
+            "route"
+          ]
         },
         {
           "type": "object",
@@ -4206,7 +4759,10 @@
               "const": "dialog"
             }
           },
-          "required": ["type", "dialog"]
+          "required": [
+            "type",
+            "dialog"
+          ]
         },
         {
           "type": "object",
@@ -4228,7 +4784,10 @@
               "const": "copy"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -4237,7 +4796,9 @@
               "const": "interactive"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4249,7 +4810,10 @@
               "const": "shortcut"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -4261,7 +4825,10 @@
               "const": "dialog-open"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -4276,7 +4843,11 @@
               "const": "storage-merge"
             }
           },
-          "required": ["type", "key", "fields"]
+          "required": [
+            "type",
+            "key",
+            "fields"
+          ]
         },
         {
           "type": "object",
@@ -4285,7 +4856,9 @@
               "const": "composer"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4297,7 +4870,10 @@
               "const": "composer-edit"
             }
           },
-          "required": ["type", "edit"]
+          "required": [
+            "type",
+            "edit"
+          ]
         },
         {
           "type": "object",
@@ -4306,7 +4882,9 @@
               "const": "checkpoint"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4320,7 +4898,10 @@
               "const": "rollback"
             }
           },
-          "required": ["type", "mark"]
+          "required": [
+            "type",
+            "mark"
+          ]
         },
         {
           "type": "object",
@@ -4329,7 +4910,9 @@
               "const": "variants"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4348,7 +4931,9 @@
               "const": "set-variant"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4363,7 +4948,11 @@
               "const": "set-model"
             }
           },
-          "required": ["type", "provider", "model"]
+          "required": [
+            "type",
+            "provider",
+            "model"
+          ]
         },
         {
           "type": "object",
@@ -4372,7 +4961,9 @@
               "const": "tabs-enabled"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4381,7 +4972,9 @@
               "const": "tabs"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4393,7 +4986,10 @@
               "const": "tab"
             }
           },
-          "required": ["type", "edit"]
+          "required": [
+            "type",
+            "edit"
+          ]
         },
         {
           "type": "object",
@@ -4402,7 +4998,9 @@
               "const": "keymap-pending"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4411,7 +5009,9 @@
               "const": "keymap-active"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4420,7 +5020,9 @@
               "const": "keymap-commands"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4432,7 +5034,10 @@
               "const": "shortcuts"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -4441,7 +5046,9 @@
               "const": "selection"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4450,7 +5057,9 @@
               "const": "clear-selection"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4464,7 +5073,10 @@
               "const": "timer"
             }
           },
-          "required": ["type", "ms"]
+          "required": [
+            "type",
+            "ms"
+          ]
         },
         {
           "type": "object",
@@ -4476,7 +5088,10 @@
               "const": "cancel-timer"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -4485,7 +5100,9 @@
               "const": "owner"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4506,7 +5123,9 @@
               "const": "set-owner"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4518,7 +5137,10 @@
               "const": "title"
             }
           },
-          "required": ["type", "title"]
+          "required": [
+            "type",
+            "title"
+          ]
         },
         {
           "type": "object",
@@ -4527,7 +5149,9 @@
               "const": "theme"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4536,7 +5160,9 @@
               "const": "themes"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4545,7 +5171,9 @@
               "const": "plugins"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4557,7 +5185,10 @@
               "const": "setting"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -4569,7 +5200,10 @@
               "const": "image-size"
             }
           },
-          "required": ["type", "bytes"]
+          "required": [
+            "type",
+            "bytes"
+          ]
         },
         {
           "type": "object",
@@ -4578,7 +5212,9 @@
               "const": "image-bounds"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4592,7 +5228,10 @@
               "const": "utc-offset"
             }
           },
-          "required": ["type", "at"]
+          "required": [
+            "type",
+            "at"
+          ]
         },
         {
           "type": "object",
@@ -4604,7 +5243,10 @@
               "const": "measure"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -4617,7 +5259,11 @@
               "const": "set-setting"
             }
           },
-          "required": ["type", "name", "value"]
+          "required": [
+            "type",
+            "name",
+            "value"
+          ]
         },
         {
           "type": "object",
@@ -4629,7 +5275,10 @@
               "const": "set-theme"
             }
           },
-          "required": ["type", "name"]
+          "required": [
+            "type",
+            "name"
+          ]
         },
         {
           "type": "object",
@@ -4642,7 +5291,11 @@
               "const": "install-theme"
             }
           },
-          "required": ["type", "name", "theme"]
+          "required": [
+            "type",
+            "name",
+            "theme"
+          ]
         },
         {
           "type": "object",
@@ -4657,7 +5310,11 @@
               "const": "scroll"
             }
           },
-          "required": ["type", "target", "verb"]
+          "required": [
+            "type",
+            "target",
+            "verb"
+          ]
         },
         {
           "type": "object",
@@ -4669,7 +5326,10 @@
               "const": "scroll-state"
             }
           },
-          "required": ["type", "target"]
+          "required": [
+            "type",
+            "target"
+          ]
         },
         {
           "type": "object",
@@ -4684,7 +5344,11 @@
               "const": "anchors"
             }
           },
-          "required": ["type", "target", "group"]
+          "required": [
+            "type",
+            "target",
+            "group"
+          ]
         },
         {
           "type": "object",
@@ -4704,7 +5368,11 @@
               "const": "top-anchor"
             }
           },
-          "required": ["type", "target", "group"]
+          "required": [
+            "type",
+            "target",
+            "group"
+          ]
         },
         {
           "type": "object",
@@ -4713,7 +5381,9 @@
               "const": "transcript"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4725,7 +5395,10 @@
               "const": "close-panel"
             }
           },
-          "required": ["type", "surface"]
+          "required": [
+            "type",
+            "surface"
+          ]
         },
         {
           "type": "object",
@@ -4737,7 +5410,10 @@
               "const": "close-overlay"
             }
           },
-          "required": ["type", "surface"]
+          "required": [
+            "type",
+            "surface"
+          ]
         },
         {
           "type": "object",
@@ -4752,7 +5428,11 @@
               "const": "set-enabled"
             }
           },
-          "required": ["type", "name", "enabled"]
+          "required": [
+            "type",
+            "name",
+            "enabled"
+          ]
         },
         {
           "type": "object",
@@ -4764,7 +5444,10 @@
               "const": "focus"
             }
           },
-          "required": ["type", "node"]
+          "required": [
+            "type",
+            "node"
+          ]
         },
         {
           "type": "object",
@@ -4773,7 +5456,9 @@
               "const": "blur"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4792,7 +5477,9 @@
               "const": "set-mode"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4801,7 +5488,9 @@
               "const": "release-keys"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4813,7 +5502,10 @@
               "const": "rect"
             }
           },
-          "required": ["type", "node"]
+          "required": [
+            "type",
+            "node"
+          ]
         },
         {
           "type": "object",
@@ -4822,7 +5514,9 @@
               "const": "focused"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4831,7 +5525,9 @@
               "const": "input-mode"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4840,7 +5536,9 @@
               "const": "sessions"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -4852,7 +5550,10 @@
               "const": "pending"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "allOf": [
@@ -4866,7 +5567,9 @@
                   "const": "attention"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -4882,7 +5585,9 @@
                   "const": "fetch"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -4898,7 +5603,9 @@
                   "const": "foreground"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -4914,7 +5621,9 @@
                   "const": "open-panel"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -4930,7 +5639,9 @@
                   "const": "overlay"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         }
@@ -4939,11 +5650,21 @@
     },
     "Level": {
       "type": "string",
-      "enum": ["debug", "info", "warn", "error"]
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error"
+      ]
     },
     "Variant": {
       "type": "string",
-      "enum": ["info", "success", "warning", "error"]
+      "enum": [
+        "info",
+        "success",
+        "warning",
+        "error"
+      ]
     },
     "Toast": {
       "type": "object",
@@ -4975,7 +5696,10 @@
           ]
         }
       },
-      "required": ["variant", "message"],
+      "required": [
+        "variant",
+        "message"
+      ],
       "description": "A toast."
     },
     "Attention": {
@@ -5015,12 +5739,18 @@
           ]
         }
       },
-      "required": ["message"],
+      "required": [
+        "message"
+      ],
       "description": "A notification and a sound."
     },
     "When": {
       "type": "string",
-      "enum": ["always", "focused", "blurred"]
+      "enum": [
+        "always",
+        "focused",
+        "blurred"
+      ]
     },
     "Sound": {
       "type": "object",
@@ -5042,12 +5772,22 @@
           ]
         }
       },
-      "required": ["name", "when"],
+      "required": [
+        "name",
+        "when"
+      ],
       "description": "A sound."
     },
     "SoundName": {
       "type": "string",
-      "enum": ["default", "question", "permission", "error", "done", "subagent_done"]
+      "enum": [
+        "default",
+        "question",
+        "permission",
+        "error",
+        "done",
+        "subagent_done"
+      ]
     },
     "Route": {
       "oneOf": [
@@ -5058,7 +5798,9 @@
               "const": "home"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -5070,7 +5812,10 @@
               "const": "session"
             }
           },
-          "required": ["type", "id"]
+          "required": [
+            "type",
+            "id"
+          ]
         },
         {
           "type": "object",
@@ -5085,7 +5830,11 @@
               "const": "plugin"
             }
           },
-          "required": ["type", "id", "name"]
+          "required": [
+            "type",
+            "id",
+            "name"
+          ]
         }
       ],
       "description": "A route of the TUI."
@@ -5127,7 +5876,10 @@
           "type": "boolean"
         }
       },
-      "required": ["method", "path"],
+      "required": [
+        "method",
+        "path"
+      ],
       "description": "A request of the HTTP API, which a `reply` request answers."
     },
     "Dialog": {
@@ -5175,7 +5927,11 @@
               "const": "prompt"
             }
           },
-          "required": ["type", "title", "action"]
+          "required": [
+            "type",
+            "title",
+            "action"
+          ]
         },
         {
           "type": "object",
@@ -5187,7 +5943,10 @@
               "const": "close"
             }
           },
-          "required": ["type", "key"]
+          "required": [
+            "type",
+            "key"
+          ]
         },
         {
           "type": "object",
@@ -5202,7 +5961,11 @@
               "const": "dismissable"
             }
           },
-          "required": ["type", "dialog", "dismissed"]
+          "required": [
+            "type",
+            "dialog",
+            "dismissed"
+          ]
         },
         {
           "allOf": [
@@ -5216,7 +5979,9 @@
                   "const": "panel"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5232,7 +5997,9 @@
                   "const": "select"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5248,7 +6015,9 @@
                   "const": "confirm"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5264,7 +6033,9 @@
                   "const": "alert"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5280,7 +6051,9 @@
                   "const": "error-details"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5296,7 +6069,9 @@
                   "const": "images"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         },
@@ -5312,7 +6087,9 @@
                   "const": "surface"
                 }
               },
-              "required": ["type"]
+              "required": [
+                "type"
+              ]
             }
           ]
         }
@@ -5359,7 +6136,9 @@
           ]
         }
       },
-      "required": ["surface"],
+      "required": [
+        "surface"
+      ],
       "description": "A dialog whose body is a new mount of the plugin's dialog surface."
     },
     "Select": {
@@ -5491,7 +6270,11 @@
           "type": "boolean"
         }
       },
-      "required": ["title", "options", "action"],
+      "required": [
+        "title",
+        "options",
+        "action"
+      ],
       "description": "A select dialog."
     },
     "SelectAction": {
@@ -5549,7 +6332,10 @@
           "type": "boolean"
         }
       },
-      "required": ["title", "action"],
+      "required": [
+        "title",
+        "action"
+      ],
       "description": "A footer action of a select."
     },
     "Panel": {
@@ -5627,12 +6413,20 @@
           "type": "boolean"
         }
       },
-      "required": ["key", "title", "body"],
+      "required": [
+        "key",
+        "title",
+        "body"
+      ],
       "description": "A panel dialog, whose body is a `RenderNode`."
     },
     "PanelSize": {
       "type": "string",
-      "enum": ["medium", "large", "xlarge"]
+      "enum": [
+        "medium",
+        "large",
+        "xlarge"
+      ]
     },
     "PanelAction": {
       "type": "object",
@@ -5667,7 +6461,10 @@
           "type": "boolean"
         }
       },
-      "required": ["title", "action"],
+      "required": [
+        "title",
+        "action"
+      ],
       "description": "A footer action of a panel."
     },
     "PanelBind": {
@@ -5683,7 +6480,11 @@
           "$ref": "#/$defs/Action"
         }
       },
-      "required": ["key", "title", "action"],
+      "required": [
+        "key",
+        "title",
+        "action"
+      ],
       "description": "A key of a panel."
     },
     "Confirm": {
@@ -5715,7 +6516,11 @@
           "type": "boolean"
         }
       },
-      "required": ["title", "message", "action"],
+      "required": [
+        "title",
+        "message",
+        "action"
+      ],
       "description": "A question with two answers."
     },
     "ConfirmLabel": {
@@ -5778,7 +6583,10 @@
           "type": "boolean"
         }
       },
-      "required": ["title", "message"],
+      "required": [
+        "title",
+        "message"
+      ],
       "description": "A notice."
     },
     "ErrorDetails": {
@@ -5851,7 +6659,10 @@
           ]
         }
       },
-      "required": ["title", "error"],
+      "required": [
+        "title",
+        "error"
+      ],
       "description": "The host's view of an error."
     },
     "Images": {
@@ -5869,7 +6680,9 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["images"],
+      "required": [
+        "images"
+      ],
       "description": "Images to look through."
     },
     "Image": {
@@ -5889,7 +6702,9 @@
           ]
         }
       },
-      "required": ["data"],
+      "required": [
+        "data"
+      ],
       "description": "An image, in base64."
     },
     "ComposerEdit": {
@@ -5904,7 +6719,10 @@
               "const": "set"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -5916,7 +6734,10 @@
               "const": "insert"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -5925,7 +6746,9 @@
               "const": "submit"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "An edit of the composer."
@@ -5942,7 +6765,10 @@
               "const": "open"
             }
           },
-          "required": ["type", "session"]
+          "required": [
+            "type",
+            "session"
+          ]
         },
         {
           "type": "object",
@@ -5954,7 +6780,10 @@
               "const": "focus"
             }
           },
-          "required": ["type", "session"]
+          "required": [
+            "type",
+            "session"
+          ]
         },
         {
           "type": "object",
@@ -5971,7 +6800,11 @@
               "const": "move"
             }
           },
-          "required": ["type", "session", "index"]
+          "required": [
+            "type",
+            "session",
+            "index"
+          ]
         },
         {
           "type": "object",
@@ -5990,7 +6823,9 @@
               "const": "close"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         }
       ],
       "description": "An edit of the session tabs."
@@ -6018,7 +6853,9 @@
           ]
         }
       },
-      "required": ["command"],
+      "required": [
+        "command"
+      ],
       "description": "A program the host runs in the foreground."
     },
     "OpenPanel": {
@@ -6041,7 +6878,9 @@
           "type": "boolean"
         }
       },
-      "required": ["surface"],
+      "required": [
+        "surface"
+      ],
       "description": "Opens a panel surface."
     },
     "Overlay": {
@@ -6064,7 +6903,12 @@
           "maximum": 65535
         }
       },
-      "required": ["surface", "anchor", "width", "height"],
+      "required": [
+        "surface",
+        "anchor",
+        "width",
+        "height"
+      ],
       "description": "Opens an overlay surface."
     },
     "OverlayAnchor": {
@@ -6086,10 +6930,15 @@
                   "maximum": 65535
                 }
               },
-              "required": ["x", "y"]
+              "required": [
+                "x",
+                "y"
+              ]
             }
           },
-          "required": ["point"],
+          "required": [
+            "point"
+          ],
           "additionalProperties": false
         },
         {
@@ -6102,10 +6951,14 @@
                   "type": "string"
                 }
               },
-              "required": ["node"]
+              "required": [
+                "node"
+              ]
             }
           },
-          "required": ["node"],
+          "required": [
+            "node"
+          ],
           "additionalProperties": false
         },
         {
@@ -6115,7 +6968,9 @@
               "$ref": "#/$defs/ScreenEdge"
             }
           },
-          "required": ["edge"],
+          "required": [
+            "edge"
+          ],
           "additionalProperties": false
         },
         {
@@ -6131,10 +6986,15 @@
                   "$ref": "#/$defs/ScreenEdge"
                 }
               },
-              "required": ["surface", "edge"]
+              "required": [
+                "surface",
+                "edge"
+              ]
             }
           },
-          "required": ["surface"],
+          "required": [
+            "surface"
+          ],
           "additionalProperties": false
         }
       ],
@@ -6142,7 +7002,12 @@
     },
     "ScreenEdge": {
       "type": "string",
-      "enum": ["top", "bottom", "left", "right"]
+      "enum": [
+        "top",
+        "bottom",
+        "left",
+        "right"
+      ]
     },
     "ViewReply": {
       "type": "object",
@@ -6178,7 +7043,9 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["node"],
+      "required": [
+        "node"
+      ],
       "description": "What a `view` request answers."
     },
     "ClaimReply": {
@@ -6237,7 +7104,9 @@
               "type": "string"
             }
           },
-          "required": ["base64"],
+          "required": [
+            "base64"
+          ],
           "additionalProperties": false
         }
       ],
@@ -6251,7 +7120,10 @@
     },
     "Handled": {
       "type": "string",
-      "enum": ["consume", "pass"]
+      "enum": [
+        "consume",
+        "pass"
+      ]
     },
     "Fenced": {
       "oneOf": [
@@ -6262,7 +7134,9 @@
               "const": "code"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -6271,7 +7145,9 @@
               "const": "keep"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -6299,7 +7175,10 @@
               "const": "lines"
             }
           },
-          "required": ["type", "lines"]
+          "required": [
+            "type",
+            "lines"
+          ]
         }
       ],
       "description": "What a `render-fence` request answers."
@@ -6320,7 +7199,9 @@
               "const": "keep"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -6329,7 +7210,9 @@
               "const": "hide"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -6341,7 +7224,10 @@
               "const": "show"
             }
           },
-          "required": ["type", "node"]
+          "required": [
+            "type",
+            "node"
+          ]
         }
       ],
       "description": "What a `render` and a `render-route` request answer."
@@ -6441,7 +7327,9 @@
               "const": "box"
             }
           },
-          "required": ["type"]
+          "required": [
+            "type"
+          ]
         },
         {
           "type": "object",
@@ -6498,7 +7386,10 @@
               "const": "text"
             }
           },
-          "required": ["type", "spans"]
+          "required": [
+            "type",
+            "spans"
+          ]
         },
         {
           "type": "object",
@@ -6510,7 +7401,10 @@
               "const": "slot"
             }
           },
-          "required": ["type", "path"]
+          "required": [
+            "type",
+            "path"
+          ]
         },
         {
           "type": "object",
@@ -6522,7 +7416,10 @@
               "const": "markdown"
             }
           },
-          "required": ["type", "text"]
+          "required": [
+            "type",
+            "text"
+          ]
         },
         {
           "type": "object",
@@ -6534,7 +7431,10 @@
               "const": "spinner"
             }
           },
-          "required": ["type", "label"]
+          "required": [
+            "type",
+            "label"
+          ]
         }
       ],
       "description": "The node tree a render and a dialog body draw."
@@ -6563,7 +7463,12 @@
           "maximum": 4294967295
         }
       },
-      "required": ["x", "y", "width", "height"],
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
       "description": "A node's place on the screen."
     },
     "Focused": {
@@ -6583,7 +7488,9 @@
           ]
         }
       },
-      "required": ["surface"],
+      "required": [
+        "surface"
+      ],
       "description": "Where the focus is, for the call's mount."
     },
     "PluginEntry": {
@@ -6625,16 +7532,33 @@
           ]
         }
       },
-      "required": ["key", "id", "origin", "status"],
+      "required": [
+        "key",
+        "id",
+        "origin",
+        "status"
+      ],
       "description": "A TUI plugin, as the host lists it."
     },
     "PluginOrigin": {
       "type": "string",
-      "enum": ["builtin", "added", "configured", "external"]
+      "enum": [
+        "builtin",
+        "added",
+        "configured",
+        "external"
+      ]
     },
     "PluginStatus": {
       "type": "string",
-      "enum": ["active", "inactive", "skipped", "failed", "pending", "declined"]
+      "enum": [
+        "active",
+        "inactive",
+        "skipped",
+        "failed",
+        "pending",
+        "declined"
+      ]
     },
     "Composer": {
       "type": "object",
@@ -6651,7 +7575,11 @@
           "type": "boolean"
         }
       },
-      "required": ["text", "cursor", "focused"],
+      "required": [
+        "text",
+        "cursor",
+        "focused"
+      ],
       "description": "The composer on screen."
     },
     "Tab": {
@@ -6690,12 +7618,17 @@
           ]
         }
       },
-      "required": ["session_id"],
+      "required": [
+        "session_id"
+      ],
       "description": "A session tab."
     },
     "Unread": {
       "type": "string",
-      "enum": ["activity", "error"]
+      "enum": [
+        "activity",
+        "error"
+      ]
     },
     "KeymapPending": {
       "type": "object",
@@ -6714,7 +7647,9 @@
           ]
         }
       },
-      "required": ["key"],
+      "required": [
+        "key"
+      ],
       "description": "A key of a sequence in progress."
     },
     "KeymapActive": {
@@ -6757,7 +7692,9 @@
           "type": "boolean"
         }
       },
-      "required": ["key"],
+      "required": [
+        "key"
+      ],
       "description": "A key the sequence in progress may continue with."
     },
     "KeymapCommand": {
@@ -6816,7 +7753,10 @@
           "type": "boolean"
         }
       },
-      "required": ["id", "enabled"],
+      "required": [
+        "id",
+        "enabled"
+      ],
       "description": "A command of the keymap."
     },
     "KeymapSlash": {
@@ -6835,7 +7775,9 @@
           "type": "boolean"
         }
       },
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "description": "A command's slash form."
     },
     "Session": {
@@ -6848,12 +7790,18 @@
           "$ref": "#/$defs/SessionStatus"
         }
       },
-      "required": ["info", "status"],
+      "required": [
+        "info",
+        "status"
+      ],
       "description": "A session and its status."
     },
     "SessionStatus": {
       "type": "string",
-      "enum": ["idle", "running"]
+      "enum": [
+        "idle",
+        "running"
+      ]
     },
     "Family": {
       "type": "object",
@@ -6888,7 +7836,10 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["members", "cost"],
+      "required": [
+        "members",
+        "cost"
+      ],
       "description": "A session's family: its subagent sessions."
     },
     "Member": {
@@ -6919,7 +7870,11 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["id", "status", "updated"],
+      "required": [
+        "id",
+        "status",
+        "updated"
+      ],
       "description": "A session of a family."
     },
     "Info": {
@@ -6962,9 +7917,43 @@
               "type": "null"
             }
           ]
+        },
+        "server_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "server_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "server_mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
-      "required": ["version", "size", "location"],
+      "required": [
+        "version",
+        "size",
+        "location"
+      ],
       "description": "The host's version, size and location."
     },
     "Measure": {
@@ -6981,7 +7970,10 @@
           "maximum": 4294967295
         }
       },
-      "required": ["cells", "graphemes"],
+      "required": [
+        "cells",
+        "graphemes"
+      ],
       "description": "A text as the host's text layout counts it: its cells in a row, and its graphemes."
     },
     "ImageBounds": {
@@ -6998,7 +7990,10 @@
           "maximum": 18446744073709551615
         }
       },
-      "required": ["bytes", "side"],
+      "required": [
+        "bytes",
+        "side"
+      ],
       "description": "The bounds of the images a host with `image-bounds` decodes."
     },
     "DrawList": {

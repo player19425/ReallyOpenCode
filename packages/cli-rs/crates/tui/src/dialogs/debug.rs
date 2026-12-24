@@ -20,8 +20,13 @@ pub fn entries(tui: &Tui) -> Vec<(&'static str, String)> {
         Route::Session { id } => id.0.clone(),
         _ => "n/a".to_owned(),
     };
+    let server = match tui.startup.args.server_label() {
+        Some(label) => label,
+        None => "unknown".to_owned(),
+    };
     vec![
         ("Version", format!("{VERSION} ({channel})")),
+        ("Server", server),
         ("Date", time::iso(time::now_ms()).unwrap_or_default()),
         ("OS", describe_os()),
         ("Terminal", describe_terminal(|name| std::env::var(name).ok())),

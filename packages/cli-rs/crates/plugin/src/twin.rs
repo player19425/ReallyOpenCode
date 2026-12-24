@@ -19,6 +19,9 @@ struct InfoSpec {
     location: abi::LocationRef,
     failed_plugins: usize,
     locale: Option<String>,
+    server_kind: Option<String>,
+    server_version: Option<String>,
+    server_mode: Option<String>,
 }
 
 impl From<&InfoSpec> for abi::Info {
@@ -29,6 +32,9 @@ impl From<&InfoSpec> for abi::Info {
             location: spec.location.clone(),
             failed_plugins: spec.failed_plugins,
             locale: spec.locale.clone(),
+            server_kind: spec.server_kind.clone(),
+            server_version: spec.server_version.clone(),
+            server_mode: spec.server_mode.clone(),
         }
     }
 }
