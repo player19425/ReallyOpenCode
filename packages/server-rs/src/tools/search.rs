@@ -393,6 +393,7 @@ mod tests {
             message_id: "msg_test".to_string(),
             call_id: "call_test".to_string(),
             directory: directory.to_path_buf(),
+            environment: Vec::new(),
             snapshot: None,
         }
     }

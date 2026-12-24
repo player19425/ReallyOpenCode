@@ -216,6 +216,7 @@ mod tests {
             message_id: "msg_test".to_string(),
             call_id: "call_test".to_string(),
             directory: std::path::PathBuf::from("."),
+            environment: Vec::new(),
             snapshot: None,
         }
     }

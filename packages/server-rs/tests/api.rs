@@ -372,6 +372,246 @@ async fn fs_list_find_read_round_trip() {
     assert!(traversal.status().is_client_error());
 }
 
+#[tokio::test]
+async fn environment_upload_drives_shell_and_tui_fallback_routes_report_declared_errors() {
+    let server = start(None).await;
+
+    let created: Value = server
+        .client
+        .post(format!("{}/api/session", server.base))
+        .json(&json!({ "title": "Env test" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["data"]["id"].as_str().unwrap().to_string();
+
+    // The TUI's local/standalone prompt flow uploads the terminal environment before sending.
+    let uploaded = server
+        .client
+        .put(format!("{}/api/session/{id}/environment", server.base))
+        .json(&json!({ "variables": { "OPENCODE_API_TEST": "api-value" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), 204);
+    assert!(uploaded.bytes().await.unwrap().is_empty());
+
+    // Unknown sessions keep the declared SessionNotFoundError for the client.
+    let missing = server
+        .client
+        .put(format!("{}/api/session/ses_missing/environment", server.base))
+        .json(&json!({ "variables": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let missing: Value = missing.json().await.unwrap();
+    assert_eq!(missing["_tag"], "SessionNotFoundError");
+    assert_eq!(missing["sessionID"], "ses_missing");
+
+    let invalid = server
+        .client
+        .put(format!("{}/api/session/{id}/environment", server.base))
+        .json(&json!({ "variables": { "BAD": 3 } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+
+    // TUI new-session commit also switches the model before prompting.
+    let switched = server
+        .client
+        .post(format!("{}/api/session/{id}/model", server.base))
+        .json(&json!({ "model": { "providerID": "fake", "id": "m" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), 204);
+
+    #[cfg(windows)]
+    let command = "echo %OPENCODE_API_TEST% %OPENCODE_SESSION_ID%";
+    #[cfg(not(windows))]
+    let command = "printf '%s %s' \"$OPENCODE_API_TEST\" \"$OPENCODE_SESSION_ID\"";
+    let shell = server
+        .client
+        .post(format!("{}/api/session/{id}/shell", server.base))
+        .json(&json!({ "command": command }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shell.status(), 204);
+
+    let messages: Value = server
+        .client
+        .get(format!(
+            "{}/api/session/{id}/message?limit=20&order=desc",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shell_message = messages["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["type"] == "shell")
+        .expect("shell message stored");
+    let output = shell_message["output"]["output"].as_str().unwrap();
+    assert!(output.contains("api-value"), "output was: {output}");
+    assert!(output.contains(&id), "output was: {output}");
+
+    // Missing media is a declared FileNotFoundError, not the generic fallback 404.
+    let media = server
+        .client
+        .get(format!("{}/api/experimental/media/abc123", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media.status(), 404);
+    let media: Value = media.json().await.unwrap();
+    assert_eq!(media["_tag"], "FileNotFoundError");
+
+    // Form reply/cancel on a nonexistent form lets the TUI settle it (id must match).
+    let reply = server
+        .client
+        .post(format!(
+            "{}/api/session/{id}/form/frm_missing/reply",
+            server.base
+        ))
+        .json(&json!({ "answer": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 404);
+    let reply: Value = reply.json().await.unwrap();
+    assert_eq!(reply["_tag"], "FormNotFoundError");
+    assert_eq!(reply["id"], "frm_missing");
+    let cancel = server
+        .client
+        .delete(format!(
+            "{}/api/session/{id}/form/frm_missing",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), 404);
+    let cancel: Value = cancel.json().await.unwrap();
+    assert_eq!(cancel["_tag"], "FormNotFoundError");
+    assert_eq!(cancel["id"], "frm_missing");
+}
+
+#[tokio::test]
+async fn message_list_defaults_to_newest_first_and_follows_cursors() {
+    let server = start(None).await;
+    let created: Value = server
+        .client
+        .post(format!("{}/api/session", server.base))
+        .json(&json!({ "title": "Paging" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["data"]["id"].as_str().unwrap().to_string();
+
+    for model in ["m1", "m2", "m3"] {
+        let response = server
+            .client
+            .post(format!("{}/api/session/{id}/model", server.base))
+            .json(&json!({ "model": { "providerID": "fake", "id": model } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+    }
+
+    // No `order` matches OpenCode: the newest page first, with a cursor to older messages.
+    let head: Value = server
+        .client
+        .get(format!("{}/api/session/{id}/message?limit=2", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let head_items = head["data"].as_array().unwrap();
+    assert_eq!(head_items.len(), 2);
+    assert_eq!(head_items[0]["type"], "model-switched");
+    assert_eq!(head_items[0]["model"]["id"], "m3");
+    assert_eq!(head_items[1]["model"]["id"], "m2");
+    let next = head["cursor"]["next"].as_str().expect("older cursor");
+    let older: Value = server
+        .client
+        .get(format!(
+            "{}/api/session/{id}/message?limit=2&cursor={}",
+            server.base,
+            urlencode(next)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let older_items = older["data"].as_array().unwrap();
+    assert_eq!(older_items.len(), 1);
+    assert_eq!(older_items[0]["model"]["id"], "m1");
+    assert!(older["cursor"].get("next").is_none());
+    assert!(older["cursor"].get("previous").is_some());
+
+    // Explicit ascending order lists the other way and its older cursor lives on `previous`.
+    let asc: Value = server
+        .client
+        .get(format!(
+            "{}/api/session/{id}/message?limit=2&order=asc",
+            server.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let asc_items = asc["data"].as_array().unwrap();
+    assert_eq!(asc_items[0]["model"]["id"], "m1");
+    assert_eq!(asc_items[1]["model"]["id"], "m2");
+    assert!(asc["cursor"].get("next").is_some());
+
+    // Type filtering keeps the cursor contract.
+    let users: Value = server
+        .client
+        .get(format!("{}/api/session/{id}/message?type=user", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(users["data"].as_array().unwrap().is_empty());
+    assert_eq!(users["cursor"], json!({}));
+}
+
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
 #[allow(dead_code)]
 fn _pathbuf() -> PathBuf {
     PathBuf::new()

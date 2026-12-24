@@ -422,6 +422,129 @@ impl Store {
         rows.iter().map(|text| parse_json(text)).collect()
     }
 
+    /// Reads one transcript page straight from SQLite so large sessions never decode their whole history to answer
+    /// a head read (`limit` / `order` / `type` filters match the HTTP message list).
+    pub fn list_messages_page(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+        order_desc: bool,
+        type_filter: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let rows: Vec<String> = {
+            let conn = self.lock();
+            let mut sql = String::from("SELECT data FROM messages WHERE session_id = ?1");
+            let mut args: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(session_id.to_owned())];
+            sql.push_str(if order_desc {
+                " ORDER BY seq DESC, id DESC"
+            } else {
+                " ORDER BY seq ASC, id ASC"
+            });
+            if type_filter.is_none()
+                && let Some(limit) = limit
+            {
+                args.push(rusqlite::types::Value::Integer(limit as i64));
+                sql.push_str(&format!(" LIMIT ?{}", args.len()));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |row| row.get(0));
+            rows?.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        let mut messages = rows
+            .iter()
+            .map(|text| parse_json(text))
+            .collect::<Result<Vec<Value>>>()?;
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            messages.retain(|message| message.get("type").and_then(Value::as_str) == Some(kind));
+        }
+        if let Some(limit) = limit {
+            messages.truncate(limit);
+        }
+        Ok(messages)
+    }
+
+    /// Reads a page relative to an optional cursor message. `order_desc` lists newest first; `after` selects the
+    /// messages after the pivot in that order (older for desc, newer for asc), `!after` the ones before it.
+    pub fn list_messages_cursor(
+        &self,
+        session_id: &str,
+        order_desc: bool,
+        pivot: Option<(&str, bool)>,
+        limit: usize,
+        type_filter: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let conn = self.lock();
+        let mut sql = String::from("SELECT data FROM messages WHERE session_id = ?1");
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(session_id.to_owned())];
+        if let Some((pivot_id, after)) = pivot {
+            let Some(seq) = message_seq(&conn, session_id, pivot_id)? else {
+                return Ok(Vec::new());
+            };
+            let less = if order_desc { after } else { !after };
+            args.push(rusqlite::types::Value::Integer(seq));
+            sql.push_str(&format!(
+                " AND seq {} ?{}",
+                if less { "<" } else { ">" },
+                args.len()
+            ));
+        }
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            args.push(rusqlite::types::Value::Text(kind.to_owned()));
+            sql.push_str(&format!(
+                " AND json_extract(data, '$.type') = ?{}",
+                args.len()
+            ));
+        }
+        sql.push_str(if order_desc {
+            " ORDER BY seq DESC, id DESC"
+        } else {
+            " ORDER BY seq ASC, id ASC"
+        });
+        args.push(rusqlite::types::Value::Integer(limit as i64));
+        sql.push_str(&format!(" LIMIT ?{}", args.len()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(args), |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        rows.iter().map(|text| parse_json(text)).collect()
+    }
+
+    /// Whether any message lies after (or before) `pivot_id` in the given order, matching the type filter.
+    pub fn has_messages_relative(
+        &self,
+        session_id: &str,
+        order_desc: bool,
+        after: bool,
+        pivot_id: &str,
+        type_filter: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let Some(seq) = message_seq(&conn, session_id, pivot_id)? else {
+            return Ok(false);
+        };
+        let less = if order_desc { after } else { !after };
+        let mut sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ?1 AND seq {} ?2",
+            if less { "<" } else { ">" }
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(session_id.to_owned()),
+            rusqlite::types::Value::Integer(seq),
+        ];
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            args.push(rusqlite::types::Value::Text(kind.to_owned()));
+            sql.push_str(&format!(
+                " AND json_extract(data, '$.type') = ?{}",
+                args.len()
+            ));
+        }
+        sql.push(')');
+        let exists: i64 = conn.query_row(&sql, rusqlite::params_from_iter(args), |row| row.get(0))?;
+        Ok(exists != 0)
+    }
+
     /// Bulk-inserts imported legacy messages in one transaction, preserving their order after any existing rows.
     pub fn import_messages(&self, session_id: &str, messages: &[Value]) -> Result<()> {
         let mut conn = self.lock();
@@ -1222,6 +1345,16 @@ fn credential_from_row(
     ))
 }
 
+fn message_seq(conn: &Connection, session_id: &str, message_id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![session_id, message_id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 fn parse_json(text: &str) -> Result<Value> {
     serde_json::from_str(text).context("parse stored JSON")
 }
@@ -1779,6 +1912,97 @@ mod tests {
         assert_eq!(
             store.last_assistant_message_after("ses_other", 0).unwrap(),
             Some(json!({ "id": "msg_o", "type": "assistant" }))
+        );
+    }
+
+    #[test]
+    fn message_pages_respect_limit_order_and_type() {
+        let store = Store::open_memory().unwrap();
+        for i in 1..=6 {
+            let kind = if i % 2 == 0 { "assistant" } else { "user" };
+            store
+                .insert_message(
+                    "ses_page",
+                    &json!({
+                        "id": format!("msg_{i}"),
+                        "type": kind,
+                        "time": { "created": i as f64 },
+                    }),
+                )
+                .unwrap();
+        }
+        let newest = store
+            .list_messages_page("ses_page", Some(3), true, None)
+            .unwrap();
+        let ids: Vec<&str> = newest.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_6", "msg_5", "msg_4"]);
+
+        let oldest = store
+            .list_messages_page("ses_page", Some(2), false, None)
+            .unwrap();
+        let ids: Vec<&str> = oldest.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_1", "msg_2"]);
+
+        let filtered = store
+            .list_messages_page("ses_page", Some(2), true, Some("assistant"))
+            .unwrap();
+        let ids: Vec<&str> = filtered.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_6", "msg_4"]);
+
+        // Cursor pages move relative to a pivot message in the requested order.
+        let head = store
+            .list_messages_cursor("ses_page", true, None, 2, None)
+            .unwrap();
+        let ids: Vec<&str> = head.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_6", "msg_5"]);
+        let older = store
+            .list_messages_cursor("ses_page", true, Some(("msg_5", true)), 2, None)
+            .unwrap();
+        let ids: Vec<&str> = older.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_4", "msg_3"]);
+        let newer = store
+            .list_messages_cursor("ses_page", true, Some(("msg_5", false)), 5, None)
+            .unwrap();
+        let ids: Vec<&str> = newer.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_6"]);
+        let asc = store
+            .list_messages_cursor("ses_page", false, Some(("msg_4", false)), 5, None)
+            .unwrap();
+        let ids: Vec<&str> = asc.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, ["msg_1", "msg_2", "msg_3"]);
+        let filtered_cursor = store
+            .list_messages_cursor("ses_page", true, Some(("msg_4", true)), 5, Some("assistant"))
+            .unwrap();
+        let ids: Vec<&str> = filtered_cursor
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["msg_2"]);
+
+        assert!(
+            store
+                .has_messages_relative("ses_page", true, true, "msg_3", None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_messages_relative("ses_page", true, true, "msg_1", None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_messages_relative("ses_page", true, false, "msg_6", None)
+                .unwrap()
+        );
+        assert!(
+            store
+                .has_messages_relative("ses_page", false, false, "msg_4", None)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .has_messages_relative("ses_page", false, false, "msg_1", None)
+                .unwrap()
         );
     }
 }

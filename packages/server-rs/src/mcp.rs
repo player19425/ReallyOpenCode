@@ -2143,6 +2143,8 @@ mod tests {
             ToolRegistry::from_map(HashMap::new()),
             Arc::new(Mutex::new(HashSet::new())),
             Arc::new(Mutex::new(HashMap::new())),
+            EventBus::new(),
+            json!({ "directory": "/tmp" }),
         ))
     }
 

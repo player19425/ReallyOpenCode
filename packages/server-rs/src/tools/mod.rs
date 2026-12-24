@@ -68,6 +68,8 @@ pub struct ToolContext {
     pub message_id: String,
     pub call_id: String,
     pub directory: PathBuf,
+    /// Client environment uploaded for the session (used by tools that spawn processes, such as `bash`).
+    pub environment: Vec<(String, String)>,
     /// Read-only snapshot of the invocation's session, model, context window, tools, and execution routes.
     pub snapshot: Option<Value>,
 }

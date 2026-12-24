@@ -78,6 +78,7 @@ mod tests {
             message_id: "msg_1".into(),
             call_id: "call_1".into(),
             directory: PathBuf::from("/work"),
+            environment: Vec::new(),
             snapshot: Some(json!({
                 "session": { "id": "ses_ctx" },
                 "context": { "estimatedTokens": 1200, "limit": 200000 },

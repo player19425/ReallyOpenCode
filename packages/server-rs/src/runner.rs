@@ -1269,6 +1269,7 @@ async fn execute_tool_call(
                 message_id: assistant_id.to_string(),
                 call_id: call.id.clone(),
                 directory: directory.to_path_buf(),
+                environment: svc.environment(session_id),
                 snapshot: Some(context_snapshot(svc, session_id, agent, directory, assistant_id, &call.id)),
             };
             execute_routed_tool(
@@ -2607,6 +2608,7 @@ mod tests {
             message_id: "msg_test".into(),
             call_id: "call_test".into(),
             directory: directory.to_path_buf(),
+            environment: Vec::new(),
             snapshot: None,
         }
     }

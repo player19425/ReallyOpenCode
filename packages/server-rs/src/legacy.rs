@@ -158,75 +158,221 @@ impl LegacyDb {
 
     /// The session's transcript converted to native message rows, oldest first.
     pub fn messages(&self, session_id: &str) -> Vec<Value> {
+        self.read_messages(session_id, None, false, None, None)
+    }
+
+    /// One transcript page, matching the native message list's `limit`, `order` and `type` filters.
+    pub fn messages_page(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+        order_desc: bool,
+        type_filter: Option<&str>,
+    ) -> Vec<Value> {
+        self.read_messages(session_id, limit, order_desc, type_filter, None)
+    }
+
+    fn read_messages(
+        &self,
+        session_id: &str,
+        limit: Option<usize>,
+        order_desc: bool,
+        type_filter: Option<&str>,
+        message_id: Option<&str>,
+    ) -> Vec<Value> {
         let conn = self.lock();
-        let mut parts: std::collections::HashMap<String, Vec<(i64, Value)>> =
-            std::collections::HashMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT message_id, ordinal, data FROM session_part WHERE session_id = ?1 ORDER BY message_id ASC, ordinal ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([session_id], |row| {
-                let message_id: String = row.get(0)?;
-                let ordinal: i64 = row.get(1)?;
-                let data: String = row.get(2)?;
-                Ok((message_id, ordinal, data))
-            }) {
-                for (message_id, ordinal, data) in rows.flatten() {
-                    if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                        parts.entry(message_id).or_default().push((ordinal, value));
-                    }
+        let mut sql = String::from("SELECT id, type, seq, data FROM session_message WHERE session_id = ?1");
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(session_id.to_owned())];
+        if let Some(message_id) = message_id {
+            args.push(rusqlite::types::Value::Text(message_id.to_owned()));
+            sql.push_str(&format!(" AND id = ?{}", args.len()));
+        }
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            args.push(rusqlite::types::Value::Text(kind.to_owned()));
+            sql.push_str(&format!(" AND type = ?{}", args.len()));
+        }
+        sql.push_str(if order_desc {
+            " ORDER BY seq DESC, id DESC"
+        } else {
+            " ORDER BY seq ASC, id ASC"
+        });
+        if let Some(limit) = limit {
+            args.push(rusqlite::types::Value::Integer(limit as i64));
+            sql.push_str(&format!(" LIMIT ?{}", args.len()));
+        }
+        let rows: Vec<(String, String, String)> = {
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(stmt) => stmt,
+                Err(error) => {
+                    tracing::warn!(error = %error, "legacy message list failed");
+                    return Vec::new();
+                }
+            };
+            let mapped = stmt.query_map(rusqlite::params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(3)?,
+                ))
+            });
+            match mapped {
+                Ok(rows) => rows.flatten().collect(),
+                Err(error) => {
+                    tracing::warn!(error = %error, "legacy message list failed");
+                    return Vec::new();
                 }
             }
+        };
+        hydrate_messages(&conn, rows)
+    }
+
+    /// One page relative to an optional cursor message (`after` in the requested order, meaning older for desc and
+    /// newer for asc), matching the native message list's `limit`, `order` and `type` filters.
+    pub fn messages_cursor(
+        &self,
+        session_id: &str,
+        order_desc: bool,
+        pivot: Option<(&str, bool)>,
+        limit: usize,
+        type_filter: Option<&str>,
+    ) -> Vec<Value> {
+        let conn = self.lock();
+        let mut sql = String::from("SELECT id, type, data FROM session_message WHERE session_id = ?1");
+        let mut args: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(session_id.to_owned())];
+        if let Some((pivot_id, after)) = pivot {
+            let Some(seq) = message_seq(&conn, session_id, pivot_id) else {
+                return Vec::new();
+            };
+            let less = if order_desc { after } else { !after };
+            args.push(rusqlite::types::Value::Integer(seq));
+            sql.push_str(&format!(
+                " AND seq {} ?{}",
+                if less { "<" } else { ">" },
+                args.len()
+            ));
         }
-        let mut out = Vec::new();
-        let mut stmt = match conn.prepare(
-            "SELECT id, type, seq, data FROM session_message WHERE session_id = ?1 ORDER BY seq ASC, id ASC",
-        ) {
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            args.push(rusqlite::types::Value::Text(kind.to_owned()));
+            sql.push_str(&format!(" AND type = ?{}", args.len()));
+        }
+        sql.push_str(if order_desc {
+            " ORDER BY seq DESC, id DESC"
+        } else {
+            " ORDER BY seq ASC, id ASC"
+        });
+        args.push(rusqlite::types::Value::Integer(limit as i64));
+        sql.push_str(&format!(" LIMIT ?{}", args.len()));
+        let mut stmt = match conn.prepare(&sql) {
             Ok(stmt) => stmt,
             Err(error) => {
                 tracing::warn!(error = %error, "legacy message list failed");
                 return Vec::new();
             }
         };
-        let rows = match stmt.query_map([session_id], |row| {
+        let mapped = stmt.query_map(rusqlite::params_from_iter(args), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, String>(2)?,
             ))
-        }) {
-            Ok(rows) => rows,
-            Err(_) => return Vec::new(),
-        };
-        for (id, kind, _seq, data) in rows.flatten() {
-            let mut message = match serde_json::from_str::<Value>(&data) {
-                Ok(Value::Object(map)) => map,
-                Ok(_) => Map::new(),
-                Err(_) => continue,
-            };
-            message.insert("id".into(), json!(id));
-            message.insert("type".into(), json!(kind));
-            if kind == "assistant" {
-                if let Some(mut list) = parts.remove(&id) {
-                    list.sort_by_key(|(ordinal, _)| *ordinal);
-                    if !list.is_empty() {
-                        message.insert(
-                            "content".into(),
-                            Value::Array(list.into_iter().map(|(_, value)| value).collect()),
-                        );
-                    }
-                }
+        });
+        let rows: Vec<(String, String, String)> = match mapped {
+            Ok(rows) => rows.flatten().collect(),
+            Err(error) => {
+                tracing::warn!(error = %error, "legacy message list failed");
+                return Vec::new();
             }
-            out.push(Value::Object(message));
+        };
+        hydrate_messages(&conn, rows)
+    }
+
+    /// Whether any message lies after (or before) `pivot_id` in the given order, matching the type filter.
+    pub fn has_messages_relative(
+        &self,
+        session_id: &str,
+        order_desc: bool,
+        after: bool,
+        pivot_id: &str,
+        type_filter: Option<&str>,
+    ) -> bool {
+        let conn = self.lock();
+        let Some(seq) = message_seq(&conn, session_id, pivot_id) else {
+            return false;
+        };
+        let less = if order_desc { after } else { !after };
+        let mut sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id = ?1 AND seq {} ?2",
+            if less { "<" } else { ">" }
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(session_id.to_owned()),
+            rusqlite::types::Value::Integer(seq),
+        ];
+        if let Some(kind) = type_filter.filter(|kind| !kind.is_empty()) {
+            args.push(rusqlite::types::Value::Text(kind.to_owned()));
+            sql.push_str(&format!(" AND type = ?{}", args.len()));
         }
-        out
+        sql.push(')');
+        conn.query_row(&sql, rusqlite::params_from_iter(args), |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|value| value != 0)
+        .unwrap_or(false)
     }
 
     pub fn message(&self, session_id: &str, message_id: &str) -> Option<Value> {
-        self.messages(session_id)
+        self.read_messages(session_id, None, false, None, Some(message_id))
             .into_iter()
-            .find(|message| message.get("id").and_then(Value::as_str) == Some(message_id))
+            .next()
     }
+}
+
+fn message_seq(conn: &Connection, session_id: &str, message_id: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT seq FROM session_message WHERE session_id = ?1 AND id = ?2",
+        rusqlite::params![session_id, message_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn hydrate_messages(conn: &Connection, rows: Vec<(String, String, String)>) -> Vec<Value> {
+    // Parts live under the `(message_id, ordinal)` primary key, so reading them per assistant message is indexed.
+    // Joining on `session_part.session_id` instead would scan that table (it has no such index).
+    let mut part_stmt = conn
+        .prepare("SELECT data FROM session_part WHERE message_id = ?1 ORDER BY ordinal ASC")
+        .ok();
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, kind, data) in rows {
+        let mut message = match serde_json::from_str::<Value>(&data) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => Map::new(),
+            Err(_) => continue,
+        };
+        message.insert("id".into(), json!(id));
+        message.insert("type".into(), json!(kind));
+        if kind == "assistant"
+            && let Some(stmt) = part_stmt.as_mut()
+        {
+            let parts: Vec<Value> = stmt
+                .query_map([id.as_str()], |row| row.get::<_, String>(0))
+                .map(|rows| {
+                    rows.flatten()
+                        .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !parts.is_empty() {
+                message.insert("content".into(), Value::Array(parts));
+            }
+        }
+        out.push(Value::Object(message));
+    }
+    out
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

@@ -73,7 +73,9 @@ impl Tool for BashTool {
             };
 
             let mut cmd = build_command(&command);
-            cmd.current_dir(&cwd)
+            cmd.envs(ctx.environment.iter().map(|(name, value)| (name.as_str(), value.as_str())))
+                .env("OPENCODE_SESSION_ID", &ctx.session_id)
+                .current_dir(&cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -270,6 +272,7 @@ mod tests {
             message_id: "message-test".to_string(),
             call_id: "call-test".to_string(),
             directory: std::env::temp_dir(),
+            environment: Vec::new(),
             snapshot: None,
         }
     }
@@ -312,6 +315,25 @@ mod tests {
             metadata.get("timedOut").and_then(Value::as_bool),
             Some(false)
         );
+    }
+
+    #[tokio::test]
+    async fn uses_uploaded_session_environment_and_session_id() {
+        let mut ctx = test_context();
+        ctx.environment = vec![(
+            "OPENCODE_TOOL_ENV".to_string(),
+            "tool-env-value".to_string(),
+        )];
+        #[cfg(windows)]
+        let command = "echo %OPENCODE_TOOL_ENV% %OPENCODE_SESSION_ID%";
+        #[cfg(not(windows))]
+        let command = "printf '%s %s' \"$OPENCODE_TOOL_ENV\" \"$OPENCODE_SESSION_ID\"";
+        let output = BashTool
+            .execute(json!({ "command": command }), &ctx)
+            .await
+            .expect("echo should succeed");
+        assert!(output.content.contains("tool-env-value"), "content: {}", output.content);
+        assert!(output.content.contains("session-test"), "content: {}", output.content);
     }
 
     #[tokio::test]

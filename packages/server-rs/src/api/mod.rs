@@ -7,7 +7,7 @@ pub mod handlers;
 
 use axum::Router;
 use axum::middleware;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use tower_http::cors::CorsLayer;
 
 use crate::state::AppState;
@@ -117,6 +117,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/session/{sessionID}/model",
             post(handlers::session_switch_model),
+        )
+        .route(
+            "/api/session/{sessionID}/environment",
+            put(handlers::session_environment),
         )
         .route(
             "/api/session/{sessionID}/prompt",
@@ -242,7 +246,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/session/{sessionID}/form/{formID}",
-            get(handlers::session_form_not_found),
+            get(handlers::session_form_not_found).delete(handlers::session_form_cancel),
+        )
+        .route(
+            "/api/session/{sessionID}/form/{formID}/reply",
+            post(handlers::session_form_reply),
+        )
+        .route(
+            "/api/experimental/media/{hash}",
+            get(handlers::experimental_media_get),
         )
         // Filesystem
         .route("/api/fs/list", get(handlers::fs_list))

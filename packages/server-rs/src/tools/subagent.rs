@@ -466,6 +466,7 @@ mod tests {
             message_id: "msg_1".to_string(),
             call_id: "call_1".to_string(),
             directory: dir.path().to_path_buf(),
+            environment: Vec::new(),
             snapshot: None,
         };
         TestEnv {

@@ -1001,6 +1001,28 @@ pub async fn session_switch_model(
     Ok(no_content())
 }
 
+pub async fn session_environment(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let Some(raw) = value.get("variables").and_then(Value::as_object) else {
+        return Err(ApiError::bad_request("Missing variables"));
+    };
+    let mut variables = std::collections::HashMap::with_capacity(raw.len());
+    for (name, value) in raw {
+        let Some(value) = value.as_str() else {
+            return Err(ApiError::bad_request(format!(
+                "Environment variable `{name}` must be a string"
+            )));
+        };
+        variables.insert(name.clone(), value.to_string());
+    }
+    state.sessions().set_environment(&session_id, variables)?;
+    Ok(no_content())
+}
+
 pub async fn session_prompt(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -1180,6 +1202,7 @@ pub async fn session_messages(
         limit: params.limit,
         order: params.order,
         type_filter: params.type_filter,
+        cursor: params.cursor,
     };
     let result = state.sessions().messages(&session_id, query)?;
     Ok(json_response(result))
@@ -1340,6 +1363,39 @@ pub async fn session_form_not_found(
     Err(
         ApiError::not_found("FormNotFoundError", format!("Form not found: {form_id}"))
             .with("id", form_id),
+    )
+}
+
+pub async fn session_form_reply(
+    State(state): State<AppState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Err(
+        ApiError::not_found("FormNotFoundError", format!("Form not found: {form_id}"))
+            .with("id", form_id),
+    )
+}
+
+pub async fn session_form_cancel(
+    State(state): State<AppState>,
+    Path((session_id, form_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state.sessions().get(&session_id)?;
+    Err(
+        ApiError::not_found("FormNotFoundError", format!("Form not found: {form_id}"))
+            .with("id", form_id),
+    )
+}
+
+/// GET `/api/experimental/media/:hash` — the native server does not keep a media blob store yet; report the
+/// declared `FileNotFoundError` so clients drop missing attachments gently instead of showing a generic 404.
+pub async fn experimental_media_get(
+    Path(hash): Path<String>,
+) -> ApiResult<Response> {
+    Err(
+        ApiError::not_found("FileNotFoundError", format!("Media not found: {hash}"))
+            .with("path", hash),
     )
 }
 

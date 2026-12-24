@@ -49,6 +49,10 @@ pub struct SessionService {
     finished: broadcast::Sender<String>,
     /// Read-only bridge to the TypeScript OpenCode database, when the native server uses its default database.
     legacy: Option<Arc<crate::legacy::LegacyDb>>,
+    /// Client terminal environment uploaded per session (`PUT /api/session/:id/environment`), used by shells and tools.
+    environments: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    /// Legacy session IDs deleted from this client; hides them from the read-only bridge without writing its database.
+    legacy_deleted: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -97,6 +101,7 @@ pub struct MessagesQuery {
     pub limit: Option<usize>,
     pub order: Option<String>,
     pub type_filter: Option<String>,
+    pub cursor: Option<String>,
 }
 
 impl SessionService {
@@ -120,13 +125,95 @@ impl SessionService {
             instance: Arc::new(format!("{}-{}", std::process::id(), new_id("srv"))),
             finished: broadcast::channel(4096).0,
             legacy: None,
+            environments: Arc::new(Mutex::new(HashMap::new())),
+            legacy_deleted: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     /// Attach the read-only bridge to the TypeScript database (standalone mode with the default native database).
     pub fn with_legacy(mut self, legacy: Option<Arc<crate::legacy::LegacyDb>>) -> Self {
+        if legacy.is_some()
+            && let Ok(Some(Value::Array(ids))) = self.db.kv_get("legacy_deleted")
+        {
+            let mut guard = self
+                .legacy_deleted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in ids {
+                if let Some(id) = id.as_str() {
+                    guard.insert(id.to_string());
+                }
+            }
+        }
         self.legacy = legacy;
         self
+    }
+
+    /// Hides a deleted legacy session from the read-only bridge and remembers the deletion across restarts.
+    fn tombstone_legacy(&self, id: &str) {
+        if self.legacy.is_none() {
+            return;
+        }
+        let mut guard = self
+            .legacy_deleted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(id.to_string()) {
+            return;
+        }
+        let ids: Vec<Value> = guard.iter().cloned().map(Value::String).collect();
+        let _ = self.db.kv_set("legacy_deleted", &Value::Array(ids));
+    }
+
+    fn legacy_is_deleted(&self, id: &str) -> bool {
+        self.legacy_deleted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(id)
+    }
+
+    /// Copies a legacy session into the native store and returns whether it did.
+    fn legacy_session(&self, id: &str) -> Option<Value> {
+        if self.legacy_is_deleted(id) {
+            return None;
+        }
+        self.legacy
+            .as_ref()
+            .and_then(|legacy| legacy.get_session(id))
+    }
+
+    /// Replaces the client environment used for shells and tools in this session (`PUT .../environment`).
+    pub fn set_environment(
+        &self,
+        id: &str,
+        variables: HashMap<String, String>,
+    ) -> ApiResult<()> {
+        self.load_session(id)?;
+        let mut guard = self
+            .environments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if variables.is_empty() {
+            guard.remove(id);
+        } else {
+            guard.insert(id.to_string(), variables);
+        }
+        Ok(())
+    }
+
+    /// The uploaded client environment for a session, as `(name, value)` pairs.
+    pub fn environment(&self, id: &str) -> Vec<(String, String)> {
+        self.environments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .map(|variables| {
+                variables
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Copy a legacy session into the native store before a write so it can be continued/deleted natively.
@@ -161,13 +248,12 @@ impl SessionService {
         if let Some(existing) = self.db.get_session(&id)? {
             return Ok(existing);
         }
+        if let Some(existing) = self.legacy_session(&id) {
+            return Ok(existing);
+        }
 
         let parent = match input.parent_id.as_deref() {
-            Some(parent_id) => Some(
-                self.db
-                    .get_session(parent_id)?
-                    .ok_or_else(|| ApiError::session_not_found(parent_id))?,
-            ),
+            Some(parent_id) => Some(self.load_session(parent_id)?),
             None => None,
         };
 
@@ -281,15 +367,31 @@ impl SessionService {
             let mut base = filter;
             base.limit = None;
             let mut list = self.db.list_sessions(base.clone())?;
+            let mut seen: HashSet<String> = list
+                .iter()
+                .filter_map(|session| session.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
             if let Some(legacy) = &self.legacy {
-                for session in legacy.list_sessions(&base, &self.config.directory()) {
-                    let id = session.get("id").and_then(Value::as_str).map(str::to_owned);
-                    if !list
-                        .iter()
-                        .any(|existing| existing.get("id").and_then(Value::as_str) == id.as_deref())
-                    {
-                        list.push(session);
+                // For a limited page, the merged top N can only come from the top N of either source (plus any
+                // duplicates already present natively or tombstoned), so avoid reading every legacy row.
+                let deleted = self
+                    .legacy_deleted
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len();
+                let legacy_filter = SessionFilter {
+                    limit: limit.map(|n| n + list.len() + deleted),
+                    ..base.clone()
+                };
+                for session in legacy.list_sessions(&legacy_filter, &self.config.directory()) {
+                    let Some(id) = session.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if self.legacy_is_deleted(id) || !seen.insert(id.to_owned()) {
+                        continue;
                     }
+                    list.push(session);
                 }
             }
             let asc = base
@@ -303,14 +405,12 @@ impl SessionService {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0)
                 };
-                let id = |value: &Value| {
-                    value
-                        .get("id")
+                let ordering = updated(a).total_cmp(&updated(b)).then_with(|| {
+                    a.get("id")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .to_owned()
-                };
-                let ordering = updated(a).total_cmp(&updated(b)).then_with(|| id(a).cmp(&id(b)));
+                        .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+                });
                 if asc { ordering } else { ordering.reverse() }
             });
             if let Some(limit) = limit {
@@ -445,10 +545,38 @@ impl SessionService {
     pub fn remove(&self, id: &str) -> ApiResult<()> {
         // Verify existence first so removing an unknown session is a 404.
         self.load_session(id)?;
+        // Legacy descendants are not rows in the native store, so remember them as deleted too.
+        if let Some(legacy) = &self.legacy {
+            self.tombstone_legacy_tree(legacy, id);
+            if self.db.get_session(id)?.is_none() {
+                self.abort_active(id);
+                self.permissions.clear_session(id);
+                return Ok(());
+            }
+        }
         self.remove_tree(id)
     }
 
+    fn tombstone_legacy_tree(&self, legacy: &crate::legacy::LegacyDb, id: &str) {
+        self.tombstone_legacy(id);
+        let children = legacy.list_sessions(
+            &SessionFilter {
+                parent_id: Some(Some(id.to_string())),
+                ..Default::default()
+            },
+            &self.config.directory(),
+        );
+        for child in children {
+            if let Some(child_id) = child.get("id").and_then(Value::as_str) {
+                self.tombstone_legacy_tree(legacy, child_id);
+            }
+        }
+    }
+
     fn remove_tree(&self, id: &str) -> ApiResult<()> {
+        if self.legacy.is_some() {
+            self.tombstone_legacy(id);
+        }
         let children = self.db.list_sessions(SessionFilter {
             parent_id: Some(Some(id.to_string())),
             ..Default::default()
@@ -456,6 +584,23 @@ impl SessionService {
         for child in children {
             if let Some(child_id) = child.get("id").and_then(Value::as_str) {
                 self.remove_tree(child_id)?;
+            }
+        }
+        if let Some(legacy) = &self.legacy {
+            let legacy_children = legacy.list_sessions(
+                &SessionFilter {
+                    parent_id: Some(Some(id.to_string())),
+                    ..Default::default()
+                },
+                &self.config.directory(),
+            );
+            for child in legacy_children {
+                if let Some(child_id) = child.get("id").and_then(Value::as_str) {
+                    self.tombstone_legacy_tree(legacy, child_id);
+                    if self.db.get_session(child_id)?.is_some() {
+                        self.remove_tree(child_id)?;
+                    }
+                }
             }
         }
         self.abort_active(id);
@@ -748,6 +893,7 @@ impl SessionService {
         delivery: Option<String>,
         resume: Option<bool>,
     ) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
         self.load_session(id)?;
         let delivery = normalize_delivery(delivery.as_deref());
         if let Some(existing_id) = message_id.as_deref() {
@@ -803,6 +949,7 @@ impl SessionService {
     }
 
     pub async fn compact(&self, id: &str) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
         self.load_session(id)?;
         let msg_id = new_id("msg");
         let now = now_ms();
@@ -872,6 +1019,7 @@ impl SessionService {
     // -------------------------------------------------------------------------------------------------
 
     pub async fn shell(&self, id: &str, command: String) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
         let session = self.load_session(id)?;
         let directory = session
             .pointer("/location/directory")
@@ -917,6 +1065,8 @@ impl SessionService {
         crate::util::hide_console(&mut child);
         child
             .args(&args)
+            .envs(self.environment(id))
+            .env("OPENCODE_SESSION_ID", id)
             .current_dir(&directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1098,28 +1248,88 @@ impl SessionService {
     pub fn messages(&self, id: &str, query: MessagesQuery) -> ApiResult<Value> {
         let native = self.db.get_session(id)?.is_some();
         self.load_session(id)?;
-        let mut messages = if native {
-            self.db.list_messages(id)?
-        } else {
-            self.legacy
-                .as_ref()
-                .map(|legacy| legacy.messages(id))
-                .unwrap_or_default()
-        };
-        if let Some(type_filter) = query.type_filter.as_deref().filter(|t| !t.is_empty()) {
-            messages.retain(|m| m.get("type").and_then(Value::as_str) == Some(type_filter));
-        }
-        if query
+        // OpenCode lists newest first unless the caller asks for `asc`; a cursor token carries its own direction.
+        let default_desc = query
             .order
             .as_deref()
-            .map(|o| o.eq_ignore_ascii_case("desc"))
-            .unwrap_or(false)
-        {
-            messages.reverse();
+            .map(|order| !order.eq_ignore_ascii_case("asc"))
+            .unwrap_or(true);
+        let limit = query.limit.unwrap_or(200).max(1);
+        let type_filter = query.type_filter.as_deref().filter(|t| !t.is_empty());
+        let legacy = self
+            .legacy
+            .as_ref()
+            .filter(|_| !native && !self.legacy_is_deleted(id));
+        let (order_desc, pivot) = match query.cursor.as_deref().filter(|c| !c.is_empty()) {
+            Some(cursor) => {
+                let (order_desc, after, pivot_id) = decode_message_cursor(cursor, default_desc);
+                (order_desc, Some((pivot_id, after)))
+            }
+            None => (default_desc, None),
+        };
+        let messages = if native {
+            self.db.list_messages_cursor(
+                id,
+                order_desc,
+                pivot.as_ref().map(|(pivot, after)| (pivot.as_str(), *after)),
+                limit,
+                type_filter,
+            )?
+        } else {
+            legacy
+                .map(|legacy| {
+                    legacy.messages_cursor(
+                        id,
+                        order_desc,
+                        pivot.as_ref().map(|(pivot, after)| (pivot.as_str(), *after)),
+                        limit,
+                        type_filter,
+                    )
+                })
+                .unwrap_or_default()
+        };
+        let mut cursor = Map::new();
+        if let (Some(first), Some(last)) = (messages.first(), messages.last()) {
+            let id_of = |message: &Value| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            if let Some(last_id) = id_of(last) {
+                let has_after = if native {
+                    self.db
+                        .has_messages_relative(id, order_desc, true, &last_id, type_filter)?
+                } else {
+                    legacy.is_some_and(|legacy| {
+                        legacy.has_messages_relative(id, order_desc, true, &last_id, type_filter)
+                    })
+                };
+                if has_after {
+                    cursor.insert(
+                        "next".into(),
+                        json!(encode_message_cursor(order_desc, true, &last_id)),
+                    );
+                }
+            }
+            if let Some(first_id) = id_of(first) {
+                let has_before = if native {
+                    self.db
+                        .has_messages_relative(id, order_desc, false, &first_id, type_filter)?
+                } else {
+                    legacy.is_some_and(|legacy| {
+                        legacy.has_messages_relative(id, order_desc, false, &first_id, type_filter)
+                    })
+                };
+                if has_before {
+                    cursor.insert(
+                        "previous".into(),
+                        json!(encode_message_cursor(order_desc, false, &first_id)),
+                    );
+                }
+            }
         }
-        let limit = query.limit.unwrap_or(200);
-        messages.truncate(limit);
-        Ok(json!({ "data": messages, "cursor": {} }))
+        Ok(json!({ "data": messages, "cursor": cursor }))
     }
 
     pub fn message(&self, id: &str, message_id: &str) -> ApiResult<Value> {
@@ -1129,7 +1339,11 @@ impl SessionService {
             return Ok(message);
         }
         if !native
-            && let Some(message) = self.legacy.as_ref().and_then(|legacy| legacy.message(id, message_id))
+            && let Some(message) = self
+                .legacy
+                .as_ref()
+                .filter(|_| !self.legacy_is_deleted(id))
+                .and_then(|legacy| legacy.message(id, message_id))
         {
             return Ok(message);
         }
@@ -1264,7 +1478,7 @@ impl SessionService {
         if let Some(session) = self.db.get_session(id)? {
             return Ok(session);
         }
-        if let Some(session) = self.legacy.as_ref().and_then(|legacy| legacy.get_session(id)) {
+        if let Some(session) = self.legacy_session(id) {
             return Ok(session);
         }
         Err(ApiError::session_not_found(id))
@@ -1421,6 +1635,41 @@ fn set_time_field(root: &mut Value, key: &str, value: Value) {
             time.insert(key.to_string(), value);
         }
     }
+}
+
+/// Encodes a message list cursor: the order it pages in and the edge message it continues from.
+fn encode_message_cursor(order_desc: bool, after: bool, message_id: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        if order_desc { "desc" } else { "asc" },
+        if after { "after" } else { "before" },
+        message_id
+    )
+}
+
+/// Decodes a cursor token. A plain message ID (an older client or fixture) means the messages older than it in the
+/// requested order, as OpenCode cursor IDs do.
+fn decode_message_cursor(cursor: &str, default_desc: bool) -> (bool, bool, String) {
+    let mut parts = cursor.splitn(3, ':');
+    if let (Some(direction), Some(side), Some(message_id)) =
+        (parts.next(), parts.next(), parts.next())
+        && !message_id.is_empty()
+    {
+        let order_desc = match direction {
+            "desc" => Some(true),
+            "asc" => Some(false),
+            _ => None,
+        };
+        let after = match side {
+            "after" => Some(true),
+            "before" => Some(false),
+            _ => None,
+        };
+        if let (Some(order_desc), Some(after)) = (order_desc, after) {
+            return (order_desc, after, message_id.to_string());
+        }
+    }
+    (default_desc, default_desc, cursor.to_string())
 }
 
 fn remove_time_field(root: &mut Value, key: &str) {
@@ -1780,12 +2029,15 @@ mod tests {
             )
             .unwrap();
 
+        // OpenCode lists the newest page first unless `order=asc` is requested.
         let all = env
             .service
             .messages("ses_m", MessagesQuery::default())
             .unwrap();
         assert_eq!(all["data"].as_array().unwrap().len(), 3);
-        assert_eq!(all["data"][0]["id"], json!("msg_1"));
+        assert_eq!(all["data"][0]["id"], json!("msg_3"));
+        assert_eq!(all["data"][2]["id"], json!("msg_1"));
+        assert_eq!(all["cursor"], json!({}));
 
         let desc = env
             .service
@@ -1798,6 +2050,81 @@ mod tests {
             )
             .unwrap();
         assert_eq!(desc["data"][0]["id"], json!("msg_3"));
+
+        let asc = env
+            .service
+            .messages(
+                "ses_m",
+                MessagesQuery {
+                    order: Some("asc".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(asc["data"][0]["id"], json!("msg_1"));
+        assert_eq!(asc["data"][2]["id"], json!("msg_3"));
+
+        // A head page carries the cursor to its older messages; following the cursor pages through history.
+        let first_page = env
+            .service
+            .messages(
+                "ses_m",
+                MessagesQuery {
+                    limit: Some(2),
+                    order: Some("desc".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(first_page["data"][0]["id"], json!("msg_3"));
+        assert_eq!(first_page["data"][1]["id"], json!("msg_2"));
+        let next = first_page["cursor"]["next"].as_str().expect("older cursor");
+        assert_eq!(next, "desc:after:msg_2");
+        assert!(first_page["cursor"].get("previous").is_none());
+        let second_page = env
+            .service
+            .messages(
+                "ses_m",
+                MessagesQuery {
+                    limit: Some(2),
+                    cursor: Some(next.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(second_page["data"].as_array().unwrap().len(), 1);
+        assert_eq!(second_page["data"][0]["id"], json!("msg_1"));
+        assert!(second_page["cursor"].get("next").is_none());
+        assert_eq!(
+            second_page["cursor"]["previous"],
+            json!("desc:before:msg_1")
+        );
+        let newer_page = env
+            .service
+            .messages(
+                "ses_m",
+                MessagesQuery {
+                    limit: Some(1),
+                    cursor: Some(second_page["cursor"]["previous"].as_str().unwrap().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(newer_page["data"][0]["id"], json!("msg_3"));
+
+        // An unknown cursor token yields an empty page rather than restarting from the tail.
+        let unknown = env
+            .service
+            .messages(
+                "ses_m",
+                MessagesQuery {
+                    cursor: Some("desc:after:msg_missing".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(unknown["data"].as_array().unwrap().is_empty());
+        assert_eq!(unknown["cursor"], json!({}));
 
         let only_users = env
             .service
@@ -1984,8 +2311,8 @@ mod tests {
             .unwrap();
         let items = messages["data"].as_array().unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["type"], json!("agent-switched"));
-        assert_eq!(items[1]["type"], json!("model-switched"));
+        assert_eq!(items[0]["type"], json!("model-switched"));
+        assert_eq!(items[1]["type"], json!("agent-switched"));
     }
 
     #[tokio::test]
@@ -2006,5 +2333,603 @@ mod tests {
         env.service.clear_active("ses_a");
         assert!(env.service.active_ids().is_empty());
         assert_eq!(env.service.active(), json!({ "data": {} }));
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Legacy TypeScript database bridge and client environment
+    // -------------------------------------------------------------------------------------------------
+
+    const LEGACY_SCHEMA: &str = r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT,
+            fork_session_id TEXT, fork_boundary TEXT, slug TEXT NOT NULL, directory TEXT NOT NULL,
+            path TEXT, title TEXT, version TEXT NOT NULL, share_url TEXT,
+            summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER, summary_diffs TEXT,
+            metadata TEXT, cost REAL DEFAULT 0 NOT NULL,
+            tokens_input INTEGER DEFAULT 0 NOT NULL, tokens_output INTEGER DEFAULT 0 NOT NULL,
+            tokens_reasoning INTEGER DEFAULT 0 NOT NULL, tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+            tokens_cache_write INTEGER DEFAULT 0 NOT NULL, revert TEXT, permission TEXT, agent TEXT,
+            model TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+            time_compacting INTEGER, time_archived INTEGER, time_suspended INTEGER,
+            resume_attempts INTEGER, time_idle INTEGER, time_viewed INTEGER, idle_outcome TEXT,
+            time_busy INTEGER
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            type TEXT NOT NULL, call_id TEXT, time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (message_id, ordinal)
+        );
+        CREATE INDEX session_message_session_seq_idx ON session_message(session_id, seq);
+    "#;
+
+    struct LegacyFixture {
+        dir: tempfile::TempDir,
+        path: PathBuf,
+        legacy: Arc<crate::legacy::LegacyDb>,
+    }
+
+    fn legacy_file(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("legacy-opencode.db")
+    }
+
+    fn open_legacy(path: &Path) -> rusqlite::Connection {
+        rusqlite::Connection::open(path).unwrap()
+    }
+
+    fn init_legacy_schema(path: &Path) {
+        let conn = open_legacy(path);
+        conn.execute_batch(LEGACY_SCHEMA).unwrap();
+    }
+
+    fn insert_legacy_session(
+        conn: &rusqlite::Connection,
+        id: &str,
+        parent: Option<&str>,
+        title: &str,
+        directory: &str,
+        updated: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, agent, model, permission, metadata, revert, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, time_created, time_updated, idle_outcome)
+             VALUES (?1, 'tsproj', ?2, 'slug', ?3, ?4, '2.5.1', 'build', ?5, ?6, ?7, ?8, 0.25, 10, 20, 3, 4, 5, ?9, ?10, 'succeeded')",
+            rusqlite::params![
+                id,
+                parent,
+                directory,
+                title,
+                json!({ "providerID": "fake", "id": "m" }).to_string(),
+                json!([{ "permission": "edit", "pattern": "*", "action": "ask" }]).to_string(),
+                json!({ "legacy": true }).to_string(),
+                json!({ "messageID": "msg_legacy_a" }).to_string(),
+                updated - 1000,
+                updated
+            ],
+        )
+        .unwrap();
+    }
+
+    fn insert_legacy_message(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        id: &str,
+        kind: &str,
+        seq: i64,
+        created: i64,
+        data: Value,
+    ) {
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            rusqlite::params![id, session_id, kind, seq, created, data.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn insert_legacy_part(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        message_id: &str,
+        ordinal: i64,
+        data: Value,
+    ) {
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?1, ?2, ?3, ?4, NULL, 1, 1, ?5)",
+            rusqlite::params![message_id, session_id, ordinal, data["type"].as_str().unwrap_or("text"), data.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn legacy_fixture() -> LegacyFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = legacy_file(&dir);
+        init_legacy_schema(&path);
+        let legacy = Arc::new(crate::legacy::LegacyDb::open(&path).unwrap());
+        let conn = open_legacy(&path);
+        let work = dir.path().join("work").to_string_lossy().into_owned();
+        insert_legacy_session(&conn, "ses_legacy_a", None, "Old chat alpha", &work, 2_000);
+        insert_legacy_session(&conn, "ses_legacy_b", Some("ses_legacy_a"), "Old child beta", &work, 1_500);
+        insert_legacy_session(&conn, "ses_legacy_archived", None, "Archived gamma", &work, 1_900);
+        conn.execute(
+            "UPDATE session_v2 SET time_archived = 1900 WHERE id = 'ses_legacy_archived'",
+            [],
+        )
+        .unwrap();
+        insert_legacy_message(
+            &conn,
+            "ses_legacy_a",
+            "msg_legacy_u",
+            "user",
+            1,
+            1_000,
+            json!({ "time": { "created": 1000 }, "text": "old question", "files": [], "agents": [] }),
+        );
+        insert_legacy_message(
+            &conn,
+            "ses_legacy_a",
+            "msg_legacy_a",
+            "assistant",
+            2,
+            1_100,
+            json!({
+                "time": { "created": 1100, "completed": 1200 },
+                "agent": "build",
+                "model": { "providerID": "fake", "id": "m" },
+                "content": [],
+                "finish": "stop"
+            }),
+        );
+        insert_legacy_part(
+            &conn,
+            "ses_legacy_a",
+            "msg_legacy_a",
+            1,
+            json!({ "type": "text", "text": "old answer" }),
+        );
+        insert_legacy_part(
+            &conn,
+            "ses_legacy_a",
+            "msg_legacy_a",
+            0,
+            json!({ "type": "reasoning", "text": "old thinking" }),
+        );
+        LegacyFixture { dir, path, legacy }
+    }
+
+    fn service_with_legacy(
+        fixture: &LegacyFixture,
+        store: Store,
+    ) -> SessionService {
+        let config = ConfigService::load(fixture.dir.path()).unwrap();
+        let events = EventBus::new();
+        let providers = Providers::new(config.clone());
+        let tools = ToolRegistry::with_builtins();
+        let permissions = PermissionService::new(config.clone(), events.clone());
+        SessionService::new(store, config, events, providers, tools, permissions)
+            .with_legacy(Some(fixture.legacy.clone()))
+    }
+
+    fn reload_legacy(fixture: &LegacyFixture) -> Arc<crate::legacy::LegacyDb> {
+        Arc::new(crate::legacy::LegacyDb::open(&fixture.path).unwrap())
+    }
+
+    fn file_digest(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn legacy_sessions_list_get_and_messages_pages() {
+        let fixture = legacy_fixture();
+        let service = service_with_legacy(&fixture, Store::open_memory().unwrap());
+
+        let listed = service.list(ListQuery::default()).unwrap();
+        let ids: Vec<&str> = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|session| session["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"ses_legacy_a"));
+        assert!(ids.contains(&"ses_legacy_b"));
+        assert!(ids.contains(&"ses_legacy_archived"));
+        assert!(ids.windows(2).all(|pair| {
+            let updated = |value: &str| {
+                listed["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|session| session["id"] == value)
+                    .and_then(|session| session["time"]["updated"].as_f64())
+                    .unwrap()
+            };
+            updated(pair[0]) >= updated(pair[1])
+        }));
+
+        let active = service
+            .list(ListQuery {
+                archived: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            active["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|session| session["id"] != "ses_legacy_archived")
+        );
+        let archived = service
+            .list(ListQuery {
+                archived: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(archived["data"].as_array().unwrap().len(), 1);
+
+        let searched = service
+            .list(ListQuery {
+                search: Some("alpha".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(searched["data"].as_array().unwrap().len(), 1);
+        assert_eq!(searched["data"][0]["id"], "ses_legacy_a");
+
+        let children = service
+            .list(ListQuery {
+                parent_id: Some(Some("ses_legacy_a".to_string())),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(children["data"].as_array().unwrap().len(), 1);
+        assert_eq!(children["data"][0]["id"], "ses_legacy_b");
+
+        let session = service.get("ses_legacy_a").unwrap();
+        assert_eq!(session["title"], "Old chat alpha");
+        assert_eq!(session["model"]["providerID"], "fake");
+        assert_eq!(session["tokens"]["input"], 10.0);
+        assert_eq!(session["tokens"]["cache"]["write"], 5.0);
+        assert_eq!(session["outcome"], "succeeded");
+        assert_eq!(session["permissions"][0]["permission"], "edit");
+        assert_eq!(session["metadata"]["legacy"], true);
+        assert_eq!(session["revert"]["messageID"], "msg_legacy_a");
+        assert_eq!(session["location"]["directory"], fixture.dir.path().join("work").to_string_lossy().as_ref());
+
+        let messages = service
+            .messages("ses_legacy_a", MessagesQuery::default())
+            .unwrap();
+        let items = messages["data"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "msg_legacy_a");
+        assert_eq!(items[0]["content"][0]["type"], "reasoning");
+        assert_eq!(items[0]["content"][1]["type"], "text");
+        assert_eq!(items[0]["content"][1]["text"], "old answer");
+        assert_eq!(items[1]["id"], "msg_legacy_u");
+        assert_eq!(items[1]["type"], "user");
+        assert_eq!(items[1]["text"], "old question");
+
+        let ascending = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    order: Some("asc".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let items = ascending["data"].as_array().unwrap();
+        assert_eq!(items[0]["id"], "msg_legacy_u");
+        assert_eq!(items[1]["id"], "msg_legacy_a");
+
+        let legacy_head = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy_head["data"][0]["id"], "msg_legacy_a");
+        let legacy_next = legacy_head["cursor"]["next"]
+            .as_str()
+            .expect("legacy older cursor");
+        assert_eq!(legacy_next, "desc:after:msg_legacy_a");
+        let legacy_older = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    limit: Some(1),
+                    cursor: Some(legacy_next.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy_older["data"][0]["id"], "msg_legacy_u");
+        assert!(legacy_older["cursor"].get("next").is_none());
+        assert_eq!(
+            legacy_older["cursor"]["previous"],
+            json!("desc:before:msg_legacy_u")
+        );
+
+        let newest = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    limit: Some(1),
+                    order: Some("desc".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(newest["data"].as_array().unwrap().len(), 1);
+        assert_eq!(newest["data"][0]["id"], "msg_legacy_a");
+
+        let oldest = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    limit: Some(1),
+                    order: Some("asc".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(oldest["data"][0]["id"], "msg_legacy_u");
+
+        let assistant_only = service
+            .messages(
+                "ses_legacy_a",
+                MessagesQuery {
+                    type_filter: Some("assistant".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(assistant_only["data"].as_array().unwrap().len(), 1);
+        assert_eq!(assistant_only["data"][0]["id"], "msg_legacy_a");
+
+        let one = service.message("ses_legacy_a", "msg_legacy_a").unwrap();
+        assert_eq!(one["content"][1]["text"], "old answer");
+        let missing = service.message("ses_legacy_a", "msg_missing").unwrap_err();
+        assert_eq!(missing.tag, "MessageNotFoundError");
+    }
+
+    #[tokio::test]
+    async fn legacy_prompt_materializes_once_without_touching_typescript_database() {
+        let fixture = legacy_fixture();
+        let before = file_digest(&fixture.path);
+        let store = Store::open_memory().unwrap();
+        let service = service_with_legacy(&fixture, store.clone());
+
+        let item = service
+            .prompt(
+                "ses_legacy_a",
+                PromptRequest {
+                    id: Some("msg_new".to_string()),
+                    text: "continue this chat".to_string(),
+                    resume: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(item["id"], "msg_new");
+        assert_eq!(item["type"], "user");
+
+        let native = service.db.get_session("ses_legacy_a").unwrap().unwrap();
+        assert_eq!(native["title"], "Old chat alpha");
+        assert_eq!(service.db.list_messages("ses_legacy_a").unwrap().len(), 2);
+
+        // A second write does not duplicate the imported transcript.
+        service
+            .prompt(
+                "ses_legacy_a",
+                PromptRequest {
+                    id: Some("msg_new_2".to_string()),
+                    text: "again".to_string(),
+                    resume: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(service.db.list_messages("ses_legacy_a").unwrap().len(), 2);
+        assert_eq!(file_digest(&fixture.path), before);
+
+        // Synthetic/compact/shell writes materialize a legacy session before writing too.
+        service
+            .compact("ses_legacy_b")
+            .await
+            .unwrap();
+        assert!(service.db.get_session("ses_legacy_b").unwrap().is_some());
+        assert_eq!(file_digest(&fixture.path), before);
+    }
+
+    #[tokio::test]
+    async fn legacy_parent_children_and_environment_upload() {
+        let fixture = legacy_fixture();
+        let before = file_digest(&fixture.path);
+        let store = Store::open_memory().unwrap();
+        let service = service_with_legacy(&fixture, store);
+
+        let child = service
+            .create(CreateSessionInput {
+                id: Some("ses_child_of_legacy".to_string()),
+                parent_id: Some("ses_legacy_a".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(child["parentID"], "ses_legacy_a");
+        let expected = fixture.dir.path().join("work").to_string_lossy().into_owned();
+        assert_eq!(child["location"]["directory"], expected);
+
+        let variables = HashMap::from([
+            ("OPENCODE_E2E_VAR".to_string(), "legacy-env".to_string()),
+            ("SECOND".to_string(), "two".to_string()),
+        ]);
+        service
+            .set_environment("ses_legacy_a", variables.clone())
+            .unwrap();
+        let mut loaded = service.environment("ses_legacy_a");
+        loaded.sort();
+        assert_eq!(
+            loaded,
+            vec![
+                ("OPENCODE_E2E_VAR".to_string(), "legacy-env".to_string()),
+                ("SECOND".to_string(), "two".to_string()),
+            ]
+        );
+        let missing = service
+            .set_environment("ses_missing", variables)
+            .unwrap_err();
+        assert_eq!(missing.tag, "SessionNotFoundError");
+        assert_eq!(file_digest(&fixture.path), before);
+    }
+
+    #[tokio::test]
+    async fn removing_legacy_sessions_tombstones_them_across_restarts() {
+        let fixture = legacy_fixture();
+        let before = file_digest(&fixture.path);
+        let dir = tempfile::tempdir().unwrap();
+        let native_path = dir.path().join("native.db");
+        let store = Store::open(&native_path).unwrap();
+        let service = service_with_legacy(&fixture, store);
+
+        // Materialize a copy first: deleting it must not resurrect the legacy row.
+        service
+            .prompt(
+                "ses_legacy_a",
+                PromptRequest {
+                    text: "hi".to_string(),
+                    resume: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        service.remove("ses_legacy_a").unwrap();
+        assert_eq!(service.get("ses_legacy_a").unwrap_err().tag, "SessionNotFoundError");
+        let listed = service.list(ListQuery::default()).unwrap();
+        let ids: Vec<&str> = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|session| session["id"].as_str())
+            .collect();
+        assert!(!ids.contains(&"ses_legacy_a"));
+        assert!(!ids.contains(&"ses_legacy_b"), "legacy descendants are hidden too");
+        assert!(ids.contains(&"ses_legacy_archived"));
+        assert_eq!(file_digest(&fixture.path), before);
+
+        // The tombstone lives in the native KV store and survives a fresh service instance.
+        let reopened = Store::open(&native_path).unwrap();
+        let config = ConfigService::load(fixture.dir.path()).unwrap();
+        let events = EventBus::new();
+        let providers = Providers::new(config.clone());
+        let tools = ToolRegistry::with_builtins();
+        let permissions = PermissionService::new(config.clone(), events.clone());
+        let next = SessionService::new(reopened, config, events, providers, tools, permissions)
+            .with_legacy(Some(reload_legacy(&fixture)));
+        assert_eq!(next.get("ses_legacy_a").unwrap_err().tag, "SessionNotFoundError");
+        let listed = next.list(ListQuery::default()).unwrap();
+        assert!(
+            listed["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|session| session["id"] != "ses_legacy_a")
+        );
+    }
+
+    #[tokio::test]
+    async fn uploaded_environment_reaches_session_shell() {
+        let env = service();
+        let dir = env._dir.path().to_string_lossy().into_owned();
+        env.service
+            .create(create_input("ses_env", &dir))
+            .await
+            .unwrap();
+        env.service
+            .set_environment(
+                "ses_env",
+                HashMap::from([("OPENCODE_TEST_ENV".to_string(), "value-from-client".to_string())]),
+            )
+            .unwrap();
+        #[cfg(windows)]
+        let command = "echo %OPENCODE_TEST_ENV% %OPENCODE_SESSION_ID%".to_string();
+        #[cfg(not(windows))]
+        let command = "printf '%s %s' \"$OPENCODE_TEST_ENV\" \"$OPENCODE_SESSION_ID\"".to_string();
+        let message = env.service.shell("ses_env", command).await.unwrap();
+        let output = message["output"]["output"].as_str().unwrap();
+        assert!(output.contains("value-from-client"), "output was: {output}");
+        assert!(output.contains("ses_env"), "output was: {output}");
+
+        env.service
+            .set_environment("ses_env", HashMap::new())
+            .unwrap();
+        assert!(env.service.environment("ses_env").is_empty());
+    }
+
+    #[test]
+    fn legacy_message_pages_use_message_id_index_not_session_part_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = legacy_file(&dir);
+        init_legacy_schema(&path);
+        {
+            let mut conn = open_legacy(&path);
+            let tx = conn.transaction().unwrap();
+            let work = dir.path().to_string_lossy().into_owned();
+            insert_legacy_session(&tx, "ses_small", None, "Small", &work, 5_000);
+            insert_legacy_session(&tx, "ses_bulk", None, "Bulk", &work, 4_000);
+            for i in 0..5_000i64 {
+                let id = format!("msg_bulk_{i}");
+                tx.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, 'ses_bulk', 'assistant', ?2, 1, 1, ?3)",
+                    rusqlite::params![id, i, json!({ "time": { "created": i }, "content": [] }).to_string()],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?1, 'ses_bulk', 0, 'text', NULL, 1, 1, ?2)",
+                    rusqlite::params![id, json!({ "type": "text", "text": "bulk" }).to_string()],
+                )
+                .unwrap();
+            }
+            for i in 0..30i64 {
+                let id = format!("msg_small_{i}");
+                tx.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?1, 'ses_small', 'assistant', ?2, 1, 1, ?3)",
+                    rusqlite::params![id, i, json!({ "time": { "created": i }, "content": [] }).to_string()],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?1, 'ses_small', 0, 'text', NULL, 1, 1, ?2)",
+                    rusqlite::params![id, json!({ "type": "text", "text": format!("small {i}") }).to_string()],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let fixture = LegacyFixture {
+            legacy: Arc::new(crate::legacy::LegacyDb::open(&path).unwrap()),
+            path,
+            dir,
+        };
+        let started = std::time::Instant::now();
+        let page = fixture.legacy.messages_page("ses_small", Some(10), true, None);
+        assert_eq!(page.len(), 10);
+        assert_eq!(page[0]["id"], "msg_small_29");
+        assert_eq!(page[9]["id"], "msg_small_20");
+        assert_eq!(page[0]["content"][0]["text"], "small 29");
+        let one = fixture.legacy.message("ses_small", "msg_small_15").unwrap();
+        assert_eq!(one["content"][0]["text"], "small 15");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "legacy page read took {elapsed:?}"
+        );
     }
 }
