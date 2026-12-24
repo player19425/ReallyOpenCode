@@ -2105,15 +2105,7 @@ fn link_signature(link: &Link) -> String {
 }
 
 fn format_timestamp(mode: TimestampMode, ms: f64) -> Option<String> {
-    if ms <= 0.0 || mode == TimestampMode::Off {
-        return None;
-    }
-    let date = opencode_util::time::Zone::Local.at(ms as i64)?;
-    match mode {
-        TimestampMode::Off => None,
-        TimestampMode::Time => Some(format!("{:02}:{:02}", date.hour, date.minute)),
-        TimestampMode::Full => Some(format!("{} {:02}:{:02}", date.date, date.hour, date.minute)),
-    }
+    crate::features::ro_settings::timestamp(mode, ms)
 }
 
 /// Finds a child session ID (`ses_…`) inside a tool state/output value.

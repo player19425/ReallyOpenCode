@@ -3274,6 +3274,9 @@ pub fn legacy(messages: Messages<'_>) -> bool {
 pub(crate) struct Row {
     pub(crate) wrapper: View,
     body: Body,
+    /// Optional timestamp line above the row, when `reallyopencode.side_view.timestamps` is not `off`.
+    time_row: View,
+    time: Text,
 }
 
 enum Body {
@@ -3295,9 +3298,59 @@ enum Body {
 impl Row {
     pub(crate) fn new(cx: &Context<'_>, spec: &Spec) -> Self {
         let wrapper = View::new(cx.app).column().shrink(0.0).margin_edge(Edge::Top, 1);
+        let time = Text::new(cx.app, "").fg(cx.theme.text.muted).wrap(WrapMode::None).truncate(true);
+        let time_row = View::new(cx.app)
+            .row()
+            .shrink(0.0)
+            .padding_edge(Edge::Left, 3)
+            .visible(false)
+            .child(&time);
+        wrapper.add(&time_row);
         let body = Body::new(cx, spec, &wrapper);
         wrapper.add(body.root());
-        Self { wrapper, body }
+        Self { wrapper, body, time_row, time }
+    }
+
+    /// Shows the row's timestamp when enabled. User/shell/synthetic messages use their own time; assistant parts use
+    /// the tool's start time for tool calls and the assistant message's time for text and reasoning.
+    fn update_time(&self, cx: &Context<'_>, spec: &Spec) {
+        let mode = cx.tui.ro.settings().side_view.timestamp_mode();
+        let stamp = match spec {
+            Spec::Message(id) => match cx.message(*id) {
+                Some(SessionMessageInfo::User(message)) => {
+                    crate::features::ro_settings::timestamp(mode, message.time.created)
+                }
+                Some(SessionMessageInfo::Synthetic(message)) => {
+                    crate::features::ro_settings::timestamp(mode, message.time.created)
+                }
+                Some(SessionMessageInfo::Shell(message)) => {
+                    crate::features::ro_settings::timestamp(mode, message.time.created)
+                }
+                _ => None,
+            },
+            Spec::Part { message, part } => match (cx.assistant(*message), part) {
+                (Some(assistant), Part::Tool(index)) => match assistant.content.get(*index) {
+                    Some(SessionMessageAssistantContentItem::Tool(tool)) => {
+                        crate::features::ro_settings::timestamp(mode, tool.time.created)
+                    }
+                    _ => None,
+                },
+                (Some(assistant), _) => {
+                    crate::features::ro_settings::timestamp(mode, assistant.time.created)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match stamp {
+            Some(stamp) => {
+                self.time.set_text(stamp).fg(cx.theme.text.muted);
+                self.time_row.visible(true);
+            }
+            None => {
+                self.time_row.visible(false);
+            }
+        }
     }
 
     /// The header of the open group or compaction the row shows, and where it is.
@@ -3335,6 +3388,7 @@ impl Row {
     }
 
     pub(crate) fn update(&self, cx: &Context<'_>, spec: &Spec) {
+        self.update_time(cx, spec);
         match (&self.body, spec) {
             (Body::Group(view), Spec::Group(group)) => view.update(cx, group, group.completed),
             (Body::User(view), Spec::Message(id)) => {

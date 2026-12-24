@@ -503,13 +503,13 @@ pub const SETTINGS: &[Setting] = &[
     // ReallyOpenCode-only settings, stored in the separate `reallyopencode.json` file.
     choice(
         "Timestamps",
-        "Side View",
+        "Session",
         &["reallyopencode", "side_view", "timestamps"],
-        "Show message and tool timestamps in Side View panes",
+        "Show timestamps on messages and tool calls in the main chat and Side View",
         S("time"),
         &[S("off"), S("time"), S("full")],
         &["off", "HH:MM", "date+time"],
-        &["time", "date", "clock", "timestamps", "side view"],
+        &["time", "date", "clock", "timestamps", "side view", "messages"],
     ),
     toggle(
         "Context indicator",

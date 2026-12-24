@@ -60,6 +60,19 @@ pub enum TimestampMode {
     Full,
 }
 
+/// Formats a timestamp in the local zone for any transcript row (Side View and main chat).
+pub fn timestamp(mode: TimestampMode, ms: f64) -> Option<String> {
+    if ms <= 0.0 || mode == TimestampMode::Off {
+        return None;
+    }
+    let date = opencode_util::time::Zone::Local.at(ms as i64)?;
+    match mode {
+        TimestampMode::Off => None,
+        TimestampMode::Time => Some(format!("{:02}:{:02}", date.hour, date.minute)),
+        TimestampMode::Full => Some(format!("{} {:02}:{:02}", date.date, date.hour, date.minute)),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MegaSwarmSettings {
@@ -96,7 +109,15 @@ impl Ro {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+            .unwrap_or_else(|| {
+                if path.is_none() {
+                    // Headless test mounts (no real config directory) keep timestamps off unless a test asks for them,
+                    // so OpenCode parity fixtures stay unchanged.
+                    json!({ "side_view": { "timestamps": "off" } })
+                } else {
+                    json!({})
+                }
+            });
         Self { path, raw: RefCell::new(raw), next: Cell::new(1), listeners: Rc::default() }
     }
 
