@@ -422,6 +422,31 @@ impl Store {
         rows.iter().map(|text| parse_json(text)).collect()
     }
 
+    /// Bulk-inserts imported legacy messages in one transaction, preserving their order after any existing rows.
+    pub fn import_messages(&self, session_id: &str, messages: &[Value]) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
+        for message in messages {
+            let Some(id) = str_field(message, "id") else { continue };
+            let created = item_time(message);
+            let data = serde_json::to_string(message)?;
+            seq += 1;
+            tx.execute(
+                "INSERT INTO messages (id, session_id, seq, created, data) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, seq = excluded.seq,
+                   created = excluded.created, data = excluded.data",
+                rusqlite::params![id, session_id, seq, created, data],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_messages(&self, session_id: &str) -> Result<()> {
         let conn = self.lock();
         conn.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;

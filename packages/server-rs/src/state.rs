@@ -118,6 +118,21 @@ impl AppState {
         let mcp = McpManager::start(config.clone(), tools.clone());
         let pairing = PairingService::new();
         let workers = WorkerRegistry::new();
+        // Standalone servers using the default native database can read the TypeScript OpenCode database so existing
+        // chats remain visible. Explicit databases and ephemeral/test stores never touch it.
+        let legacy = if !options.ephemeral
+            && options.database.is_none()
+            && std::env::var_os("OPENCODE_NATIVE_DB")
+                .filter(|value| !value.is_empty())
+                .is_none()
+        {
+            crate::legacy::LegacyDb::open_default().map(Arc::new)
+        } else {
+            None
+        };
+        if let Some(legacy) = &legacy {
+            tracing::info!(path = %legacy.path().display(), "reading existing OpenCode chats from the legacy database");
+        }
         let sessions = SessionService::new(
             db.clone(),
             config.clone(),
@@ -126,7 +141,8 @@ impl AppState {
             tools.clone(),
             permissions.clone(),
         )
-        .with_workers(workers.clone());
+        .with_workers(workers.clone())
+        .with_legacy(legacy);
         let jobs = JobService::new(db.clone(), events.clone());
         tools.register(Arc::new(crate::tools::subagent::SubagentTool::new(
             "subagent",

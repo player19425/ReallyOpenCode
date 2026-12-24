@@ -130,7 +130,7 @@ The agent calls `generate_image` with `prompt` and optionally `images` (local pa
 
 ## Data and paths
 
-ReallyOpenCode keeps OpenCode's XDG layout and never writes the TypeScript database `~/.local/share/opencode/opencode.db`. Its own settings are isolated in `<config>/opencode/reallyopencode.json` (defaults: Side View timestamps `time`, context indicator `on`, Mega Swarm `off` with 5 children / 5 active / depth 3).
+ReallyOpenCode keeps OpenCode's XDG layout and never writes the TypeScript database `~/.local/share/opencode/opencode.db`. In standalone mode the native server keeps its own database (`native/opencode.db`) and opens the TypeScript database **read-only** so existing OpenCode chats remain visible; when you send a message to an old chat, that session and its transcript are copied once into the native database so the conversation can continue there. Its own settings are isolated in `<config>/opencode/reallyopencode.json` (defaults: timestamps `time`, context indicator `on`, Mega Swarm `off` with 5 children / 5 active / depth 3); OpenCode configs also support `mcp.servers` and the native server reads them.
 
 | What | Path |
 | --- | --- |

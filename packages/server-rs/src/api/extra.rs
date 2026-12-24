@@ -52,6 +52,15 @@ fn parse_bool_query(raw: &str) -> Option<bool> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Migration status (the native server has no v1 data to migrate; the TUI only checks this before proceeding)
+
+/// GET `/api/experimental/migration/v1` — reports migration as completed so clients don't show a failure for the
+/// native server's own database.
+pub async fn migration_v1_status() -> ApiResult<Response> {
+    Ok(json_response(json!({ "status": "completed" })))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Image generation
 
 /// POST `/api/experimental/generate/image` — stateless image generation with the configured image model.

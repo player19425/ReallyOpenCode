@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod integrations;
 pub mod jobs;
+pub mod legacy;
 pub mod mcp;
 pub mod pairing;
 pub mod permission;

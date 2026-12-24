@@ -245,7 +245,22 @@ impl ConfigService {
 
     /// config.mcp map.
     pub fn mcp_config(&self) -> Map<String, Value> {
-        self.with_value(|value| object_at(value, "mcp").unwrap_or_default())
+        self.with_value(|value| {
+            let raw = object_at(value, "mcp").unwrap_or_default();
+            let mut out = Map::new();
+            // Current OpenCode configs nest servers under `mcp.servers`; older ones list them directly under `mcp`.
+            if let Some(servers) = raw.get("servers").and_then(Value::as_object) {
+                for (name, cfg) in servers {
+                    out.insert(name.clone(), cfg.clone());
+                }
+            }
+            for (name, cfg) in raw {
+                if name != "servers" {
+                    out.insert(name, cfg);
+                }
+            }
+            out
+        })
     }
 
     /// config.keybinds or other raw top-level field.

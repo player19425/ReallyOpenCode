@@ -47,6 +47,8 @@ pub struct SessionService {
     pub(crate) instance: Arc<String>,
     /// Session IDs whose execution task just finished or was stopped; consumed by job watchers.
     finished: broadcast::Sender<String>,
+    /// Read-only bridge to the TypeScript OpenCode database, when the native server uses its default database.
+    legacy: Option<Arc<crate::legacy::LegacyDb>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,7 +119,22 @@ impl SessionService {
             active: Arc::new(Mutex::new(HashMap::new())),
             instance: Arc::new(format!("{}-{}", std::process::id(), new_id("srv"))),
             finished: broadcast::channel(4096).0,
+            legacy: None,
         }
+    }
+
+    /// Attach the read-only bridge to the TypeScript database (standalone mode with the default native database).
+    pub fn with_legacy(mut self, legacy: Option<Arc<crate::legacy::LegacyDb>>) -> Self {
+        self.legacy = legacy;
+        self
+    }
+
+    /// Copy a legacy session into the native store before a write so it can be continued/deleted natively.
+    fn materialize_legacy(&self, id: &str) -> ApiResult<()> {
+        if let Some(legacy) = &self.legacy {
+            crate::legacy::materialize(legacy, &self.db, id)?;
+        }
+        Ok(())
     }
 
     /// Use the process-wide PC worker registry.
@@ -259,7 +276,50 @@ impl SessionService {
             directory: query.directory,
             project: query.project,
         };
-        let mut sessions = self.db.list_sessions(filter)?;
+        let mut sessions = if self.legacy.is_some() {
+            let limit = filter.limit;
+            let mut base = filter;
+            base.limit = None;
+            let mut list = self.db.list_sessions(base.clone())?;
+            if let Some(legacy) = &self.legacy {
+                for session in legacy.list_sessions(&base, &self.config.directory()) {
+                    let id = session.get("id").and_then(Value::as_str).map(str::to_owned);
+                    if !list
+                        .iter()
+                        .any(|existing| existing.get("id").and_then(Value::as_str) == id.as_deref())
+                    {
+                        list.push(session);
+                    }
+                }
+            }
+            let asc = base
+                .order
+                .as_deref()
+                .is_some_and(|order| order.eq_ignore_ascii_case("asc"));
+            list.sort_by(|a, b| {
+                let updated = |value: &Value| {
+                    value
+                        .pointer("/time/updated")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                };
+                let id = |value: &Value| {
+                    value
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let ordering = updated(a).total_cmp(&updated(b)).then_with(|| id(a).cmp(&id(b)));
+                if asc { ordering } else { ordering.reverse() }
+            });
+            if let Some(limit) = limit {
+                list.truncate(limit);
+            }
+            list
+        } else {
+            self.db.list_sessions(filter)?
+        };
         if let Some(subpath) = query.subpath.as_deref() {
             let trimmed = subpath.trim_matches('/');
             sessions.retain(|session| {
@@ -290,6 +350,7 @@ impl SessionService {
         permissions: Option<Value>,
         archived: Option<bool>,
     ) -> ApiResult<()> {
+        self.materialize_legacy(id)?;
         let mut session = self.load_session(id)?;
         let now = now_ms();
         let mut renamed = false;
@@ -409,6 +470,7 @@ impl SessionService {
     }
 
     pub async fn fork(&self, id: &str, before: Option<&str>) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
         let parent = self.load_session(id)?;
         let messages = self.db.list_messages(id)?;
         let (boundary, copied): (Value, &[Value]) = match before {
@@ -495,6 +557,7 @@ impl SessionService {
     }
 
     pub async fn switch_agent(&self, id: &str, agent: &str) -> ApiResult<()> {
+        self.materialize_legacy(id)?;
         let mut session = self.load_session(id)?;
         let current = session
             .get("agent")
@@ -529,6 +592,7 @@ impl SessionService {
     }
 
     pub async fn switch_model(&self, id: &str, model: Value) -> ApiResult<()> {
+        self.materialize_legacy(id)?;
         let model = normalize_model(&model)?;
         let mut session = self.load_session(id)?;
         let current = session.get("model").cloned();
@@ -567,6 +631,7 @@ impl SessionService {
     // -------------------------------------------------------------------------------------------------
 
     pub async fn prompt(&self, id: &str, input: PromptRequest) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
         self.load_session(id)?;
         let delivery = normalize_delivery(input.delivery.as_deref());
         let msg_id = input.id.clone().unwrap_or_else(|| new_id("msg"));
@@ -1030,8 +1095,16 @@ impl SessionService {
     // -------------------------------------------------------------------------------------------------
 
     pub fn messages(&self, id: &str, query: MessagesQuery) -> ApiResult<Value> {
+        let native = self.db.get_session(id)?.is_some();
         self.load_session(id)?;
-        let mut messages = self.db.list_messages(id)?;
+        let mut messages = if native {
+            self.db.list_messages(id)?
+        } else {
+            self.legacy
+                .as_ref()
+                .map(|legacy| legacy.messages(id))
+                .unwrap_or_default()
+        };
         if let Some(type_filter) = query.type_filter.as_deref().filter(|t| !t.is_empty()) {
             messages.retain(|m| m.get("type").and_then(Value::as_str) == Some(type_filter));
         }
@@ -1049,10 +1122,17 @@ impl SessionService {
     }
 
     pub fn message(&self, id: &str, message_id: &str) -> ApiResult<Value> {
+        let native = self.db.get_session(id)?.is_some();
         self.load_session(id)?;
-        self.db
-            .get_message(id, message_id)?
-            .ok_or_else(|| ApiError::message_not_found(message_id))
+        if let Some(message) = self.db.get_message(id, message_id)? {
+            return Ok(message);
+        }
+        if !native
+            && let Some(message) = self.legacy.as_ref().and_then(|legacy| legacy.message(id, message_id))
+        {
+            return Ok(message);
+        }
+        Err(ApiError::message_not_found(message_id))
     }
 
     pub fn inbox(&self, id: &str) -> ApiResult<Value> {
@@ -1180,9 +1260,13 @@ impl SessionService {
     }
 
     fn load_session(&self, id: &str) -> ApiResult<Value> {
-        self.db
-            .get_session(id)?
-            .ok_or_else(|| ApiError::session_not_found(id))
+        if let Some(session) = self.db.get_session(id)? {
+            return Ok(session);
+        }
+        if let Some(session) = self.legacy.as_ref().and_then(|legacy| legacy.get_session(id)) {
+            return Ok(session);
+        }
+        Err(ApiError::session_not_found(id))
     }
 
     fn resolve_directory(&self, directory: &str) -> String {
