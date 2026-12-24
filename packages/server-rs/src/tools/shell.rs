@@ -180,17 +180,19 @@ impl Tool for BashTool {
 
 fn build_command(command: &str) -> Command {
     #[cfg(windows)]
-    {
+    let mut cmd = {
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/C", command]);
         cmd
-    }
+    };
     #[cfg(not(windows))]
-    {
+    let mut cmd = {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", command]);
         cmd
-    }
+    };
+    crate::util::hide_console(&mut cmd);
+    cmd
 }
 
 async fn drain_pipe<R>(pipe: Option<R>, sink: Arc<Mutex<Vec<u8>>>)

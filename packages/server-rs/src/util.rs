@@ -55,6 +55,25 @@ pub fn clean_path(path: std::path::PathBuf) -> std::path::PathBuf {
     path
 }
 
+/// Hide the console window a Windows child process would otherwise open (MCP servers, shells, git helpers).
+#[cfg(windows)]
+pub fn hide_console(command: &mut tokio::process::Command) {
+    use std::os::windows::process::CommandExt;
+    command.as_std_mut().creation_flags(0x0800_0000);
+}
+
+#[cfg(not(windows))]
+pub fn hide_console(_command: &mut tokio::process::Command) {}
+
+#[cfg(windows)]
+pub fn hide_console_std(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000);
+}
+
+#[cfg(not(windows))]
+pub fn hide_console_std(_command: &mut std::process::Command) {}
+
 /// Return a JSON value's string field if it is a string.
 pub fn str_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(|v| v.as_str())

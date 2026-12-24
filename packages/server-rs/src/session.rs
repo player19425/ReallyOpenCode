@@ -914,6 +914,7 @@ impl SessionService {
         self.db.insert_message(id, &message)?;
 
         let mut child = tokio::process::Command::new(program);
+        crate::util::hide_console(&mut child);
         child
             .args(&args)
             .current_dir(&directory)

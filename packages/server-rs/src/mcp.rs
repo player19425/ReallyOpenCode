@@ -18,6 +18,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
 use crate::config::ConfigService;
+use crate::events::EventBus;
 use crate::tools::{
     MAX_OUTPUT_BYTES, Tool, ToolContext, ToolError, ToolFuture, ToolOutput, ToolRegistry,
     sanitize_schema, truncate_utf8,
@@ -72,12 +73,20 @@ struct Inner {
     /// Model-facing tool names already claimed by MCP servers.
     #[allow(dead_code)]
     used_names: Arc<Mutex<HashSet<String>>>,
+    /// Event bus and location used to publish `mcp.status.changed` so clients refresh their MCP list live.
+    events: EventBus,
+    location: Value,
 }
 
 impl McpManager {
     /// Reads `config.mcp_config()`, connects enabled servers in the background, and registers each discovered
     /// remote tool into `tools`.
-    pub fn start(config: ConfigService, tools: ToolRegistry) -> Self {
+    pub fn start(
+        config: ConfigService,
+        tools: ToolRegistry,
+        events: EventBus,
+        location: Value,
+    ) -> Self {
         let used_names = Arc::new(Mutex::new(HashSet::new()));
         let manager = Self {
             inner: Arc::new(Inner {
@@ -86,6 +95,8 @@ impl McpManager {
                 connections: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Vec::new()),
                 used_names,
+                events,
+                location,
             }),
         };
         manager.reload(&config, &tools);
@@ -103,18 +114,32 @@ impl McpManager {
         for (name, raw) in mcp_config {
             match parse_server_config(&raw) {
                 Ok(None) => {
-                    set_status(&self.inner.statuses, &name, json!({ "status": "disabled" }));
+                    set_status(
+                        &self.inner.statuses,
+                        &self.inner.events,
+                        &self.inner.location,
+                        &name,
+                        json!({ "status": "disabled" }),
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(server = %name, error = %error, "invalid MCP server configuration");
                     set_status(
                         &self.inner.statuses,
+                        &self.inner.events,
+                        &self.inner.location,
                         &name,
                         json!({ "status": "failed", "error": error }),
                     );
                 }
                 Ok(Some(server_config)) => {
-                    set_status(&self.inner.statuses, &name, json!({ "status": "pending" }));
+                    set_status(
+                        &self.inner.statuses,
+                        &self.inner.events,
+                        &self.inner.location,
+                        &name,
+                        json!({ "status": "pending" }),
+                    );
                     let slot = Arc::new(ServerSlot::new(
                         name.clone(),
                         server_config,
@@ -122,6 +147,8 @@ impl McpManager {
                         tools.clone(),
                         self.inner.used_names.clone(),
                         self.inner.statuses.clone(),
+                        self.inner.events.clone(),
+                        self.inner.location.clone(),
                     ));
                     lock_or_recover(&self.inner.connections).insert(name.clone(), slot.clone());
                     let task = tokio::spawn(async move {
@@ -426,12 +453,15 @@ struct ServerSlot {
     tools: ToolRegistry,
     used_names: Arc<Mutex<HashSet<String>>>,
     statuses: Arc<Mutex<HashMap<String, Value>>>,
+    events: EventBus,
+    location: Value,
     current: Mutex<Option<Arc<ServerHandle>>>,
     connect_lock: AsyncMutex<()>,
     shutting_down: AtomicBool,
 }
 
 impl ServerSlot {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
         config: ServerConfig,
@@ -439,6 +469,8 @@ impl ServerSlot {
         tools: ToolRegistry,
         used_names: Arc<Mutex<HashSet<String>>>,
         statuses: Arc<Mutex<HashMap<String, Value>>>,
+        events: EventBus,
+        location: Value,
     ) -> Self {
         Self {
             name,
@@ -447,6 +479,8 @@ impl ServerSlot {
             tools,
             used_names,
             statuses,
+            events,
+            location,
             current: Mutex::new(None),
             connect_lock: AsyncMutex::new(()),
             shutting_down: AtomicBool::new(false),
@@ -489,7 +523,13 @@ impl ServerSlot {
         };
         self.register_tools(listed);
         *lock_or_recover(&self.current) = Some(handle);
-        set_status(&self.statuses, &self.name, json!({ "status": "connected" }));
+        set_status(
+            &self.statuses,
+            &self.events,
+            &self.location,
+            &self.name,
+            json!({ "status": "connected" }),
+        );
         Ok(())
     }
 
@@ -588,7 +628,13 @@ impl ServerSlot {
             match self.establish().await {
                 Ok(handle) => {
                     *lock_or_recover(&self.current) = Some(handle.clone());
-                    set_status(&self.statuses, &self.name, json!({ "status": "connected" }));
+                    set_status(
+                        &self.statuses,
+                        &self.events,
+                        &self.location,
+                        &self.name,
+                        json!({ "status": "connected" }),
+                    );
                     tracing::info!(server = %self.name, attempt, "MCP server reconnected");
                     return Ok(handle);
                 }
@@ -605,6 +651,8 @@ impl ServerSlot {
         }
         set_status(
             &self.statuses,
+            &self.events,
+            &self.location,
             &self.name,
             json!({ "status": "failed", "error": last_error }),
         );
@@ -653,6 +701,8 @@ async fn supervise_connection(slot: Arc<ServerSlot>) {
             Err(error) => {
                 set_status(
                     &slot.statuses,
+                    &slot.events,
+                    &slot.location,
                     &slot.name,
                     json!({ "status": "failed", "error": error }),
                 );
@@ -976,6 +1026,7 @@ async fn spawn_stdio(
         return Err("local MCP server command is empty".to_string());
     };
     let mut command = Command::new(program);
+    crate::util::hide_console(&mut command);
     command
         .args(args)
         .current_dir(resolve_cwd(directory, config.cwd.as_deref()))
@@ -1667,8 +1718,20 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-fn set_status(statuses: &Mutex<HashMap<String, Value>>, name: &str, status: Value) {
+fn set_status(
+    statuses: &Mutex<HashMap<String, Value>>,
+    events: &EventBus,
+    location: &Value,
+    name: &str,
+    status: Value,
+) {
     lock_or_recover(statuses).insert(name.to_string(), status);
+    events.emit_full(
+        "mcp.status.changed",
+        json!({ "server": name }),
+        Some(location.clone()),
+        None,
+    );
 }
 
 #[cfg(test)]

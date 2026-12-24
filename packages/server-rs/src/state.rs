@@ -115,7 +115,13 @@ impl AppState {
         let permissions = PermissionService::new(config.clone(), events.clone());
         let skills = SkillsService::load(&directory)?;
         let commands = CommandsService::load(&directory, &config)?;
-        let mcp = McpManager::start(config.clone(), tools.clone());
+        let mcp_location = json!({ "directory": directory.to_string_lossy() });
+        let mcp = McpManager::start(
+            config.clone(),
+            tools.clone(),
+            events.clone(),
+            mcp_location,
+        );
         let pairing = PairingService::new();
         let workers = WorkerRegistry::new();
         // Standalone servers using the default native database can read the TypeScript OpenCode database so existing
