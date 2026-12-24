@@ -399,6 +399,16 @@ fn inline_config_content() -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
+/// ReallyOpenCode-only settings files (`reallyopencode.json`), kept apart from OpenCode's config files.
+fn really_candidates(directory: &Path, global_dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![global_dir.join("reallyopencode.json")];
+    for dir in project_directories(directory, global_dir) {
+        files.push(dir.join("reallyopencode.json"));
+        files.push(dir.join(".opencode").join("reallyopencode.json"));
+    }
+    files
+}
+
 fn source_candidates(directory: &Path, global_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files = Vec::new();
     files.push(global_dir.join("opencode.json"));
@@ -416,6 +426,7 @@ fn source_candidates(directory: &Path, global_dir: &Path) -> (Vec<PathBuf>, Vec<
         files.push(nested.join("opencode.jsonc"));
         dirs.push(nested);
     }
+    files.extend(really_candidates(directory, global_dir));
     (files, dirs)
 }
 
@@ -527,6 +538,18 @@ fn load_state(directory: &Path, global_dir: &Path) -> LoadedState {
                 "info": info,
             }));
         }
+    }
+
+    // ReallyOpenCode-only settings live in their own files and are exposed under `reallyopencode`, never merged into
+    // OpenCode's top-level config. Existing OpenCode files and `/api/config` entries stay untouched.
+    let mut really = Value::Object(Map::new());
+    for path in really_candidates(directory, global_dir) {
+        if let Some(info) = load_config_file(&path, directory) {
+            deep_merge(&mut really, &info);
+        }
+    }
+    if really.as_object().is_some_and(|map| !map.is_empty()) {
+        merged["reallyopencode"] = really;
     }
 
     LoadedState {

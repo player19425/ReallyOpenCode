@@ -66,6 +66,8 @@ pub struct Tui {
     pub loops: crate::features::loops::Loops,
     /// Multi-chat Side View panes.
     pub side_view: crate::features::side_view::SideView,
+    /// ReallyOpenCode-only settings, stored apart from OpenCode's config.
+    pub ro: crate::features::ro_settings::Ro,
     pub startup: Startup,
     pub plugins: crate::plugins::host::Plugins,
     pub(crate) reads: crate::plugins::host::Reads,
@@ -225,6 +227,11 @@ impl Tui {
     /// store, so the session on screen keeps its view, its scroll and its prompt; [`Tui::navigate`] to the route shown
     /// mounts it again, which only a theme or plugin change wants.
     pub fn show_session(&self, id: SessionID) {
+        // Side View stays open like a browser's split window: a top session tab switches the focused pane.
+        if self.side_view.active() && !self.dialogs.is_open() {
+            self.side_view.open_in_focus(self, &id);
+            return;
+        }
         let route = Route::Session { id };
         if self.view.borrow().is_some() && *self.route() == route {
             return;
@@ -669,6 +676,9 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
         prompt: crate::prompt::editor::Shared::new(app, deps.roots.as_ref().map(|roots| roots.paths.state.clone())),
         loops,
         side_view: crate::features::side_view::SideView::new(app),
+        ro: crate::features::ro_settings::Ro::new(
+            paths.as_ref().map(|paths| paths.config.join("reallyopencode.json")),
+        ),
         settings,
         startup: Startup::new(args),
         plugins,
@@ -841,8 +851,13 @@ fn route_keys(tui: &Rc<Tui>) {
     let weak = tui.weak();
     tui.app.on_key_capture(move |cx, key| {
         let Some(tui) = weak.upgrade() else { return };
-        // Side View owns keys while it is open; its capture handler runs after this one.
-        if tui.side_view.active() && !tui.dialogs.is_open() && !tui.media.viewer_open() {
+        // Side View owns keys while it is open; its capture handler runs after this one. Browser-like tab switching
+        // (ctrl+tab, ctrl+1…0) still goes through the keymap.
+        if tui.side_view.active()
+            && !tui.dialogs.is_open()
+            && !tui.media.viewer_open()
+            && !tui.side_view.allows_app_key(key)
+        {
             return;
         }
         tui.router.prune();

@@ -17,6 +17,7 @@ pub mod overlays;
 pub mod program_resume;
 pub mod quick_switch;
 pub mod release;
+pub mod ro_settings;
 pub mod route_missing;
 pub mod selection;
 pub mod session_links;

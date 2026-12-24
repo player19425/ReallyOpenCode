@@ -205,6 +205,9 @@ pub struct Popup {
     timer: Cell<Option<TimerId>>,
     /// Disarms `ctrl+d` after [`ARM`].
     disarm: Cell<Option<TimerId>>,
+    /// Coalesces bursts of store changes (hundreds of running subagents) into one rebuild.
+    rebuild_timer: Cell<Option<TimerId>>,
+    rebuild_pending: Cell<bool>,
     /// Shared Kitty 3×3 atlas claim and ticker subscription while rendering running popup rows.
     sprites_claimed: Cell<bool>,
     kitty_tick: RefCell<Option<ActivityTick>>,
@@ -259,6 +262,8 @@ impl Popup {
             frame: Cell::new(0),
             timer: Cell::new(None),
             disarm: Cell::new(None),
+            rebuild_timer: Cell::new(None),
+            rebuild_pending: Cell::new(false),
             sprites_claimed: Cell::new(false),
             kitty_tick: RefCell::default(),
         });
@@ -285,7 +290,10 @@ impl Popup {
                 drop(old);
                 if let Some(tui) = kept.tui.upgrade() {
                     kept.release_sprites(&tui);
-                    for timer in [kept.timer.take(), kept.disarm.take()].into_iter().flatten() {
+                    for timer in [kept.timer.take(), kept.disarm.take(), kept.rebuild_timer.take()]
+                        .into_iter()
+                        .flatten()
+                    {
                         tui.app.cancel_timer(timer);
                     }
                 }
@@ -312,9 +320,33 @@ impl Popup {
                 && changes.has(&self.session, Touched::CONTENT | Touched::SHAPE)
                 && self.state.borrow().rows.iter().any(|row| row.kind == Some("Script")));
         if family {
-            self.rebuild(tui);
-            self.draw();
+            self.schedule_sync(tui);
         }
+    }
+
+    /// One rebuild per short window: with hundreds or thousands of running subagents, each store event would otherwise
+    /// rebuild the whole tree and freeze the spinner and hover.
+    fn schedule_sync(self: &Rc<Self>, tui: &Tui) {
+        self.rebuild_pending.set(true);
+        if self.rebuild_timer.get().is_some() {
+            return;
+        }
+        // Large families (hundreds/thousands of running subagents) rebuild less often so the spinner and hover stay
+        // responsive.
+        let delay = if self.state.borrow().rows.len() > 200 { 150 } else { 30 };
+        let timer = tui.app.set_timeout(
+            Duration::from_millis(delay),
+            bind!(self, |popup, _| {
+                popup.rebuild_timer.set(None);
+                if !popup.rebuild_pending.replace(false) {
+                    return;
+                }
+                let Some(tui) = popup.tui.upgrade() else { return };
+                popup.rebuild(&tui);
+                popup.draw();
+            }),
+        );
+        self.rebuild_timer.set(Some(timer));
     }
 
     /// Lays out as `Select` does: the header, filter, list text and footer labels share the list inset; rows run
@@ -812,6 +844,7 @@ impl Popup {
             moved
         };
         if changed {
+            // Keep the hovered row visible without letting a pending rebuild snatch selection away.
             self.draw();
         }
     }

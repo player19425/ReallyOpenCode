@@ -500,6 +500,60 @@ pub const SETTINGS: &[Setting] = &[
         false,
         &["debug bar", "developer tools"],
     ),
+    // ReallyOpenCode-only settings, stored in the separate `reallyopencode.json` file.
+    choice(
+        "Timestamps",
+        "Side View",
+        &["reallyopencode", "side_view", "timestamps"],
+        "Show message and tool timestamps in Side View panes",
+        S("time"),
+        &[S("off"), S("time"), S("full")],
+        &["off", "HH:MM", "date+time"],
+        &["time", "date", "clock", "timestamps", "side view"],
+    ),
+    toggle(
+        "Context indicator",
+        "Side View",
+        &["reallyopencode", "side_view", "context_indicator"],
+        "Show the context ring, percent, tokens and cost under each Side View pane",
+        true,
+        &["context", "usage", "ring", "tokens", "cost", "side view"],
+    ),
+    toggle(
+        "Mega Swarm",
+        "Mega Swarm",
+        &["reallyopencode", "mega_swarm", "enabled"],
+        "Let subagents invoke nested subagents (root → child → grandchild → …) within the limits below",
+        false,
+        &["swarm", "nested", "subagents", "agents", "delegate"],
+    ),
+    number(
+        "Max subagents per agent",
+        "Mega Swarm",
+        &["reallyopencode", "mega_swarm", "max_children"],
+        "Total child subagents one session may create under Mega Swarm",
+        5.0,
+        Range { step: 1.0, min: 1.0, max: 64.0, format: |value| format!("{}", value.round() as i64) },
+        &["children", "limit", "total", "per subagent", "spawn"],
+    ),
+    number(
+        "Max active subagents",
+        "Mega Swarm",
+        &["reallyopencode", "mega_swarm", "max_active"],
+        "Child subagents one session may run at the same time under Mega Swarm",
+        5.0,
+        Range { step: 1.0, min: 1.0, max: 64.0, format: |value| format!("{}", value.round() as i64) },
+        &["concurrent", "running", "limit", "at once", "per subagent"],
+    ),
+    number(
+        "Max chain depth",
+        "Mega Swarm",
+        &["reallyopencode", "mega_swarm", "max_depth"],
+        "Maximum subagent chain: 1 = root → child, 3 = root → child → grandchild → great-grandchild",
+        3.0,
+        Range { step: 1.0, min: 1.0, max: 10.0, format: |value| format!("{}", value.round() as i64) },
+        &["depth", "chain", "nested", "levels", "hierarchy"],
+    ),
 ];
 
 type Listener = Rc<dyn Fn(&Tui)>;
@@ -699,6 +753,12 @@ pub fn value(tui: &Tui, setting: &Setting) -> Value {
     if setting.is_theme() {
         return Value::from(tui.theme.borrow().selected());
     }
+    if crate::features::ro_settings::is_ro(setting.path) {
+        if let Some(value) = tui.ro.value(crate::features::ro_settings::ro_path(setting.path)) {
+            return value;
+        }
+        return setting.rich_media_default.filter(|_| tui.rich_media()).unwrap_or(setting.default).value();
+    }
     let config = tui.settings.info().to_value();
     let current =
         setting.path.iter().try_fold(&config, |node, key| node.get(*key)).filter(|value| !value.is_null()).cloned();
@@ -751,6 +811,13 @@ fn change(tui: &Tui, saving: &Rc<Cell<bool>>, index: usize, direction: i32) {
         _ => return,
     };
     if next == current || matches!((next.as_f64(), current.as_f64()), (Some(a), Some(b)) if a == b) {
+        return;
+    }
+    if crate::features::ro_settings::is_ro(setting.path) {
+        let relative = crate::features::ro_settings::ro_path(setting.path);
+        if let Err(error) = tui.ro.set(tui, relative, next) {
+            tui.toasts.error(format!("Failed to save settings: {error}"));
+        }
         return;
     }
     let path = setting.path;
@@ -852,7 +919,11 @@ pub(crate) fn refresh_on_change(
     refresh: impl Fn(&Tui) + 'static,
 ) {
     if let Some(cx) = cx.upgrade() {
-        cx.on_close(tui.settings.subscribe(refresh));
+        let refresh: Rc<dyn Fn(&Tui)> = Rc::new(refresh);
+        let first = refresh.clone();
+        cx.on_close(tui.settings.subscribe(move |tui| first(tui)));
+        let second = refresh;
+        cx.on_close(tui.ro.subscribe(move |tui| second(tui)));
     }
 }
 

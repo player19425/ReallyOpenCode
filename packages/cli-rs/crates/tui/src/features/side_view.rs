@@ -2,27 +2,41 @@
 //!
 //! Each pane owns its own server connection, event stream and store when it targets a remote
 //! profile; panes targeting the main connection or the local service share that client. The
-//! layout adapts automatically: columns for 2–3 panes, a 2×2 grid for 4, and 3 columns for 5–6.
-//! Panes can also be temporary: their session is deleted when the pane or TUI closes.
+//! layout adapts automatically: columns for 2–3 panes, a 2×2 grid for 4, and 3 columns for 5–6,
+//! and can be cycled with `alt+s` (auto → columns → stacked). Panes can also be temporary: their
+//! session is deleted when the pane or TUI closes.
+//!
+//! Panes reuse OpenCode's own visual language: a flat tab-like header, user prompts with the
+//! agent-colored heavy left border and raised background, Markdown replies, inline tool rows, and
+//! the composer with its `┃` spine and model/agent metadata.
 
+use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use opencode_api::client::Client;
 use opencode_api::events::{State as EventState, Status as EventStatus};
 use opencode_api::generated::{
-    AbsolutePath, FileListInput, LocationGetInput, LocationPublicRef, LocationQueryInput, SessionID,
-    SessionListInput, SessionListInputOrder, SessionMessageAssistantContentItem, SessionMessageInfo,
-    SessionPromptInput, SessionRemoveInput,
+    AbsolutePath, FileListInput, LocationGetInput, LocationPublicRef, LocationQueryInput,
+    PermissionReply, PermissionReplyInput, PermissionRequest, SessionID, SessionInfo,
+    SessionInterruptInput, SessionListInput, SessionListInputOrder,
+    SessionMessageAssistantContentItem, SessionMessageInfo, SessionPromptInput, SessionRemoveInput,
 };
 use opencode_api::transport::Reqwest;
 use opencode_local::serial::Serial;
 use opencode_local::servers;
 use opencode_local::storage::Storage;
 use opencode_service::connect::{self, Env, Options as ConnectOptions};
-use opencode_store::{CreateSession, Data, Options as StoreOptions, Prompt, Unwoken};
+use opencode_store::location::{Catalog as StoreCatalog, Location};
+use opencode_store::{CreateSession, Data, Options as StoreOptions, Prompt, SessionStatus, Unwoken};
 use opencode_tui_ui::keymap::Slash;
+use opencode_tui_ui::tool_info::call_summary;
 use opentui::app::ProxyError;
 use serde::{Deserialize, Serialize};
+
+use crate::features::ro_settings::{SideViewSettings, TimestampMode};
+use crate::prompt::editor::border_chars;
 
 use crate::prelude::*;
 
@@ -30,6 +44,42 @@ pub const COMMAND: &str = "side.view";
 pub const TEMP_COMMAND: &str = "side.temp";
 const STORAGE_KEY: &str = "side-view";
 const MAX_PANES: usize = 6;
+/// Context ring filled by quarters, matching the prompt footer.
+const RING: [char; 5] = ['○', '◔', '◑', '◕', '●'];
+const NEAR_CONTEXT: i64 = 80;
+const FULL_CONTEXT: i64 = 95;
+/// Most subagent rows listed by the per-pane picker; the search narrows by title, agent or ID.
+const MAX_AGENT_ROWS: usize = 600;
+const PLACEHOLDERS: [&str; 3] = [
+    "Fix a TODO in the codebase",
+    "What is the tech stack of this project?",
+    "Fix broken tests",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LayoutMode {
+    Auto,
+    Columns,
+    Stacked,
+}
+
+impl LayoutMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Columns,
+            Self::Columns => Self::Stacked,
+            Self::Stacked => Self::Auto,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Columns => "columns",
+            Self::Stacked => "stacked",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,19 +154,30 @@ struct SidePane {
     generation: Cell<u64>,
     dirty: Cell<bool>,
     prompt: Textarea,
-    arrow: Text,
+    header: View,
+    header_title: Text,
+    header_status: Text,
     meta: Text,
-    root: View,
+    permission: View,
+    permission_text: Text,
+    composer_frame: View,
+    composer_body: View,
+    composer_edge: View,
+    composer_bottom: View,
+    footer_row: View,
+    footer: Text,
     scroll: ScrollBox,
     transcript: View,
+    root: View,
+    /// Hash of what the transcript last drew; `None` forces a redraw (theme change, chat switch).
+    rendered: RefCell<Option<u64>>,
 }
 
 #[derive(Clone)]
 struct Overlay {
     root: View,
-    title: Text,
-    hints: Text,
     content: View,
+    hints: Text,
 }
 
 struct Inner {
@@ -129,6 +190,7 @@ struct Inner {
     storage: RefCell<Option<Storage>>,
     serial: Serial,
     next_id: Cell<u64>,
+    layout_mode: Cell<LayoutMode>,
 }
 
 #[derive(Clone)]
@@ -149,8 +211,7 @@ struct SavedPane {
 }
 
 impl SideView {
-    pub fn new(app: &App) -> Self {
-        let _ = app;
+    pub fn new(_app: &App) -> Self {
         Self(Rc::new(Inner {
             this: RefCell::default(),
             open: Cell::new(false),
@@ -161,6 +222,7 @@ impl SideView {
             storage: RefCell::default(),
             serial: Serial::new("side-view"),
             next_id: Cell::new(1),
+            layout_mode: Cell::new(LayoutMode::Auto),
         }))
     }
 
@@ -180,6 +242,8 @@ impl SideView {
                 Some("close") => tui.side_view.close(&tui),
                 Some("temp") | Some("temporary") => tui.side_view.new_temporary(&tui),
                 Some("add") => tui.side_view.add_pane(&tui, false),
+                Some("layout") => tui.side_view.cycle_layout(&tui),
+                Some("subagents") | Some("agents") => tui.side_view.choose_subagent(&tui),
                 _ => tui.side_view.open(&tui),
             }
         })
@@ -219,6 +283,8 @@ impl SideView {
         tui.app.on_message(bind!(tui, |tui, _, status: &SideStatus| {
             tui.side_view.status(&tui, status);
         }));
+        let settings_listener = tui.ro.subscribe(bind!(tui, |tui, _: &Tui| tui.side_view.restyle(&tui)));
+        tui.layers.borrow_mut().push(settings_listener);
 
         // Runs after route_keys in capture order; route_keys skips keys while Side View owns input.
         let weak = tui.weak();
@@ -237,6 +303,11 @@ impl SideView {
                 return;
             }
             tui.side_view.ensure_focus(&tui);
+            if tui.side_view.permission_key(&tui, key) {
+                cx.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             let handled = if key.matches("alt+shift+left") {
                 tui.side_view.move_pane(&tui, -1);
                 true
@@ -264,6 +335,15 @@ impl SideView {
             } else if key.matches("alt+w") {
                 tui.side_view.close_pane(&tui);
                 true
+            } else if key.matches("alt+s") {
+                tui.side_view.cycle_layout(&tui);
+                true
+            } else if key.matches("alt+g") {
+                tui.side_view.choose_subagent(&tui);
+                true
+            } else if key.matches("escape") {
+                tui.side_view.interrupt(&tui);
+                true
             } else if matches!(key.code, KeyCode::Enter)
                 && !key.modifiers.contains(Modifiers::SHIFT)
             {
@@ -289,39 +369,23 @@ impl SideView {
     fn build_overlay(&self, tui: &Tui) {
         let app = &tui.app;
         let theme = tui.page();
-        let title = Text::new(app, "Side View")
-            .fg(theme.text.base)
-            .bold()
-            .truncate(true)
-            .wrap(WrapMode::None)
-            .shrink(0.0);
-        let hints = Text::new(
-            app,
-            "alt+←/→ focus · alt+↑ chat · alt+↓ server · alt+n chat · alt+t temp · alt+w close · F6 exit",
-        )
-        .fg(theme.text.muted)
-        .truncate(true)
-        .wrap(WrapMode::None);
-        let top = View::new(app)
-            .row()
-            .shrink(0.0)
-            .height(1)
-            .padding_x(1)
-            .justify(Justify::SpaceBetween)
-            .gap(2)
-            .bg(theme.background.raised.base)
-            .child(&title)
-            .child(&hints);
         let content = View::new(app)
             .column()
             .grow(1.0)
             .basis(Length::Auto)
             .min_height(0)
             .gap(1)
-            .padding(1);
+            .padding_x(2)
+            .padding_edge(Edge::Top, 1);
+        let hints = Text::new(app, "")
+            .fg(theme.text.muted)
+            .truncate(true)
+            .wrap(WrapMode::None)
+            .shrink(0.0)
+            .margin_edge(Edge::Left, 2);
         let root = View::new(app)
             .absolute()
-            .z_index(1800)
+            .z_index(120)
             .position(Edge::Top, 0)
             .position(Edge::Right, 0)
             .position(Edge::Bottom, 0)
@@ -331,10 +395,11 @@ impl SideView {
             .bg(theme.background.base)
             .visible(false)
             .column()
-            .child(&top)
-            .child(&content);
-        opencode_tui_ui::root::add(app, &root);
-        *self.0.overlay.borrow_mut() = Some(Overlay { root, title, hints, content });
+            .child(&content)
+            .child(&hints);
+        // Mounted in the main area so OpenCode's terminal tab strip stays visible above it.
+        tui.frame.main().add(&root);
+        *self.0.overlay.borrow_mut() = Some(Overlay { root, content, hints });
     }
 
     fn ensure_loaded(self: &SideView, tui: &Rc<Tui>) {
@@ -391,25 +456,55 @@ impl SideView {
         let theme = tui.page();
         let id = self.0.next_id.get();
         self.0.next_id.set(id + 1);
-        let meta = Text::new(app, "◌ connecting…")
+
+        let header_title = Text::new(app, "")
+            .truncate(true)
+            .wrap(WrapMode::None)
+            .grow(1.0)
+            .min_width(0);
+        let header_status = Text::new(app, "")
             .fg(theme.text.muted)
             .truncate(true)
             .wrap(WrapMode::None)
             .shrink(0.0);
+        let header = View::new(app)
+            .row()
+            .shrink(0.0)
+            .height(1)
+            .padding_x(1)
+            .gap(2)
+            .justify(Justify::SpaceBetween)
+            .child(&header_title)
+            .child(&header_status);
+
         let transcript = View::new(app)
             .column()
             .shrink(0.0)
             .width(Length::percent(100.0))
             .gap(1)
-            .padding_x(1);
+            .padding_edge(Edge::Top, 1)
+            .padding_edge(Edge::Bottom, 1);
         let scroll = ScrollBox::new(app)
             .axes(false, true)
             .scrollbars(false)
             .grow(1.0)
+            .basis(Length::Auto)
             .min_height(0);
         opencode_tui_ui::scroll::apply(&scroll, crate::dialogs::scroll_config(&tui.settings.info()));
         scroll.add(&transcript);
-        let arrow = Text::new(app, "›").fg(theme.text.formfield.focused).shrink(0.0);
+
+        let permission_text = Text::new(app, "")
+            .fg(theme.text.feedback.warning.base)
+            .truncate(true)
+            .wrap(WrapMode::None);
+        let permission = View::new(app)
+            .row()
+            .shrink(0.0)
+            .padding_x(1)
+            .visible(false)
+            .child(&permission_text);
+
+        let composer_bg = theme.decrease(&theme.background.raised.base, 1);
         let prompt = Textarea::new(app)
             .mouse_pointer(MousePointer::DEFAULT)
             .min_height(1)
@@ -418,19 +513,84 @@ impl SideView {
             .basis(Length::Auto)
             .min_width(0)
             .wrap(WrapMode::Word)
-            .placeholder("Message… (enter send · shift+enter newline)")
-            .colors(theme.text.base, Color::TRANSPARENT)
-            .focused_colors(theme.text.base, Color::TRANSPARENT)
+            .placeholder("Ask anything…")
+            .colors(theme.text.base, composer_bg)
+            .focused_colors(theme.text.base, composer_bg)
             .placeholder_color(theme.text.muted)
-            .cursor_color(theme.text.formfield.focused);
-        let input = View::new(app)
+            .cursor_color(theme.text.base);
+        let meta = Text::new(app, "").truncate(true).wrap(WrapMode::None).shrink(0.0);
+        let meta_row = View::new(app)
             .row()
             .shrink(0.0)
-            .gap(1)
             .padding_edge(Edge::Top, 1)
-            .padding_x(1)
-            .child(&arrow)
-            .child(&prompt);
+            .child(&meta);
+        let composer_body = View::new(app)
+            .column()
+            .grow(1.0)
+            .basis(Length::Auto)
+            .shrink(0.0)
+            .padding_edge(Edge::Left, 2)
+            .padding_edge(Edge::Right, 2)
+            .padding_edge(Edge::Top, 1)
+            .child(&prompt)
+            .child(&meta_row);
+        let composer_frame = View::new(app)
+            .column()
+            .shrink(0.0)
+            .border_sides(Sides::LEFT)
+            .border_chars(Some(border_chars('┃', '╹', ' ')))
+            .border_color(theme.border.base)
+            .child(&composer_body);
+        let composer_edge = View::new(app)
+            .height(1)
+            .grow(1.0)
+            .basis(Length::Auto)
+            .border_sides(Sides::BOTTOM)
+            .border_chars(Some(border_chars(' ', ' ', '▀')))
+            .border_color(composer_bg);
+        let composer_bottom = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .border_sides(Sides::LEFT)
+            .border_chars(Some(border_chars('╹', ' ', ' ')))
+            .border_color(theme.border.base)
+            .child(&composer_edge);
+        let composer = View::new(app)
+            .column()
+            .shrink(0.0)
+            .child(&composer_frame)
+            .child(&composer_bottom);
+        let footer = Text::new(app, "")
+            .fg(theme.text.muted)
+            .truncate(true)
+            .wrap(WrapMode::None)
+            .grow(1.0)
+            .min_width(0);
+        let footer_row = View::new(app)
+            .row()
+            .shrink(0.0)
+            .padding_edge(Edge::Left, 2)
+            .padding_edge(Edge::Right, 2)
+            .child(&footer);
+        let footer_weak = tui.weak();
+        footer_row.mouse_pointer(MousePointer::POINTER).on_mouse(move |_, event: &MouseEvent| {
+            if !matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+                return;
+            }
+            let Some(tui) = footer_weak.upgrade() else { return };
+            if tui.dialogs.is_open() {
+                return;
+            }
+            let weak = footer_weak.clone();
+            tui.app.defer(move |_| {
+                if let Some(tui) = weak.upgrade() {
+                    tui.side_view.focus_by_id(&tui, id);
+                    tui.side_view.choose_subagent(&tui);
+                }
+            });
+        });
+
         let root = View::new(app)
             .column()
             .grow(1.0)
@@ -438,12 +598,12 @@ impl SideView {
             .min_width(0)
             .min_height(0)
             .bg(theme.background.base)
-            .border(BorderStyle::Rounded)
-            .border_color(theme.border.base)
-            .padding_x(1)
-            .child(&meta)
+            .child(&header)
             .child(&scroll)
-            .child(&input);
+            .child(&permission)
+            .child(&composer)
+            .child(&footer_row);
+
         let weak = tui.weak();
         root.on_mouse(move |_, event: &MouseEvent| {
             if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
@@ -455,16 +615,11 @@ impl SideView {
             }
             tui.side_view.focus_by_id(&tui, id);
         });
-        let directory = match target {
-            Target::Main | Target::Local if target_label_is_local(tui, target) => tui
-                .data
-                .read(|state| state.default_location().directory.clone()),
-            _ => String::new(),
-        };
-        let directory = if directory.is_empty() {
-            crate::features::location::active(tui).directory
+        let directory = if target_label_is_local(tui, target) {
+            let active = crate::features::location::active(tui).directory;
+            if active.is_empty() { tui.directory.clone() } else { active }
         } else {
-            directory
+            crate::features::location::active(tui).directory
         };
         Rc::new(SidePane {
             id,
@@ -479,11 +634,22 @@ impl SideView {
             generation: Cell::new(0),
             dirty: Cell::new(false),
             prompt,
-            arrow,
+            header,
+            header_title,
+            header_status,
             meta,
-            root,
+            permission,
+            permission_text,
+            composer_frame,
+            composer_body,
+            composer_edge,
+            composer_bottom,
+            footer_row,
+            footer,
             scroll,
             transcript,
+            root,
+            rendered: RefCell::default(),
         })
     }
 
@@ -497,6 +663,7 @@ impl SideView {
         pane.link.replace(Link::Connecting);
         pane.data.borrow_mut().take();
         pane.connection.borrow_mut().take();
+        pane.rendered.borrow_mut().take();
         self.render_pane(tui, &pane);
         let main_local = tui.startup.args.local;
         if matches!(target, Target::Main) || (matches!(target, Target::Local) && main_local) {
@@ -641,6 +808,7 @@ impl SideView {
         *pane.directory.borrow_mut() = directory;
         *pane.data.borrow_mut() = Some(data.clone());
         *pane.connection.borrow_mut() = Some(connection);
+        pane.rendered.borrow_mut().take();
         self.sync_pane(tui, pane);
         if pane.session.borrow().is_none() && pane.temporary.get() {
             self.new_chat(tui, pane, true);
@@ -653,6 +821,18 @@ impl SideView {
         let (Some(data), Some(session)) = (pane.data.borrow().clone(), pane.session.borrow().clone()) else {
             return;
         };
+        let directory = pane.directory.borrow().clone();
+        let location = data
+            .read(|state| {
+                state
+                    .session(&session)
+                    .map(|info| Location::from(&info.location))
+            })
+            .unwrap_or_else(|| Location::new(directory));
+        for read in [StoreCatalog::Agent, StoreCatalog::Model, StoreCatalog::Provider] {
+            tui.app.spawn(data.catalog_sync(read, Some(&location)), |_, _| {});
+        }
+        tui.app.spawn(data.permission_sync(&location), |_, _| {});
         tui.app.spawn(data.session_sync(&session, true), |_, _| {});
         tui.app.spawn(data.message_sync(&session), |_, _| {});
         tui.app.spawn(data.pending_sync(&session), |_, _| {});
@@ -677,7 +857,8 @@ impl SideView {
         for pane in &panes {
             self.render_pane(tui, pane);
         }
-        if !tui.dialogs.is_open() && !tui.media.viewer_open()
+        if !tui.dialogs.is_open()
+            && !tui.media.viewer_open()
             && let Some(pane) = panes.get(index)
         {
             tui.app.focus(&pane.prompt);
@@ -699,6 +880,216 @@ impl SideView {
         if !tui.app.focused().is_some_and(|widget| widget.id() == pane.prompt.id()) {
             tui.app.focus(&pane.prompt);
         }
+    }
+
+    /// Keys that keep working while Side View is open: switching top session tabs like a browser.
+    pub fn allows_app_key(&self, key: &KeyEvent) -> bool {
+        key.modifiers.contains(Modifiers::CTRL)
+            && matches!(
+                key.code,
+                KeyCode::Tab | KeyCode::Char('0'..='9')
+            )
+    }
+
+    /// The top session tab strip selected `id`: show it in the focused pane, keeping Side View open.
+    pub fn open_in_focus(&self, _tui: &Tui, id: &SessionID) {
+        let Some(tui) = self.0.this.borrow().upgrade() else { return };
+        self.open_in_focus_rc(&tui, id);
+    }
+
+    fn open_in_focus_rc(&self, tui: &Rc<Tui>, id: &SessionID) {
+        let Some(pane) = self.focused_pane() else { return };
+        let index = self.0.focus.get();
+        if pane.temporary.get() {
+            self.drop_temp_session(tui, &pane);
+        }
+        let directory = tui.data.read(|state| {
+            state
+                .session(id)
+                .map(|info| info.location.directory.0.clone())
+        });
+        pane.session.replace(Some(id.clone()));
+        pane.temporary.set(false);
+        pane.rendered.borrow_mut().take();
+        if let Some(directory) = directory {
+            pane.directory.replace(directory);
+        }
+        if *pane.target.borrow() != Target::Main {
+            pane.target.replace(Target::Main);
+            pane.label.replace(Target::Main.label(tui));
+            pane.data.borrow_mut().take();
+            pane.connection.borrow_mut().take();
+            let generation = pane.generation.get() + 1;
+            pane.generation.set(generation);
+            let client = tui.data.client().clone();
+            let directory = pane.directory.borrow().clone();
+            self.attach(tui, &pane, client, directory);
+        } else {
+            if pane.data.borrow().is_none() {
+                let client = tui.data.client().clone();
+                let directory = pane.directory.borrow().clone();
+                self.attach(tui, &pane, client, directory);
+            } else {
+                self.sync_pane(tui, &pane);
+                self.render_pane(tui, &pane);
+            }
+        }
+        self.persist();
+        self.focus_index(tui, index);
+    }
+
+    /// Open any session (including a subagent child) in one pane, keeping its server connection.
+    pub fn open_session_by_id(&self, _tui: &Tui, pane_id: u64, id: SessionID) {
+        let Some(tui) = self.0.this.borrow().upgrade() else { return };
+        let Some(pane) = self.pane_by_id(pane_id) else { return };
+        self.drop_temp_session(&tui, &pane);
+        pane.session.replace(Some(id.clone()));
+        pane.temporary.set(false);
+        pane.rendered.borrow_mut().take();
+        if let Some(data) = pane.data.borrow().clone() {
+            if let Some(directory) = data.read(|state| {
+                state
+                    .session(&id)
+                    .map(|info| info.location.directory.0.clone())
+            }) {
+                pane.directory.replace(directory);
+            }
+            self.sync_pane(&tui, &pane);
+        }
+        self.render_pane(&tui, &pane);
+        self.persist();
+        if let Some(index) = self.0.panes.borrow().iter().position(|pane| pane.id == pane_id) {
+            self.focus_index(&tui, index);
+        }
+    }
+
+    /// Pick the current chat, its parent session or any subagent in its family to open (and talk to) in this pane.
+    fn choose_subagent(self: &SideView, tui: &Rc<Tui>) {
+        let Some(pane) = self.focused_pane() else { return };
+        let pane_id = pane.id;
+        let Some(data) = pane.data.borrow().clone() else {
+            tui.toasts.show(ToastOptions::new(Variant::Info, "Still connecting to the server…"));
+            return;
+        };
+        let Some(session) = pane.session.borrow().clone() else {
+            tui.toasts.show(ToastOptions::new(Variant::Info, "Choose a chat first (alt+↑)"));
+            return;
+        };
+        let rows: Vec<(SessionInfo, usize, bool)> = data.read(|state| {
+            let root = SessionID(state.root(&session).to_owned());
+            let family = crate::subagents::Family::read(state, &root);
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
+            queue.push_back((root.as_str(), 0));
+            while let Some((id, depth)) = queue.pop_front() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if out.len() >= MAX_AGENT_ROWS {
+                    break;
+                }
+                if let Some(info) = state.session(id) {
+                    let working = state.status(id) == SessionStatus::Running;
+                    out.push((info.clone(), depth, working));
+                }
+                for child in family.children(id) {
+                    queue.push_back((child.id.as_str(), depth + 1));
+                }
+            }
+            out
+        });
+        if rows.is_empty() {
+            tui.toasts.show(ToastOptions::new(Variant::Info, "No session loaded to list"));
+            return;
+        }
+        let theme = tui.page();
+        let mut options = Vec::with_capacity(rows.len());
+        for (number, (info, depth, working)) in rows.into_iter().enumerate() {
+            let title = crate::subagents::title(&info);
+            let agent = crate::subagents::agent(&info);
+            let status = if working {
+                "working"
+            } else if info.outcome.is_some_and(|outcome| {
+                matches!(outcome, opencode_api::generated::SessionInfoOutcome::Failed)
+            }) {
+                "failed"
+            } else if info.parent_id.is_some() {
+                "done"
+            } else {
+                "session"
+            };
+            let indent = "  ".repeat(depth);
+            let is_current = info.id == session;
+            let marker = if is_current {
+                "●"
+            } else if working {
+                "◌"
+            } else if info.parent_id.is_some() {
+                "↳"
+            } else {
+                " "
+            };
+            let footer = format!("{agent} · {status} · {}", truncate(info.id.as_str(), 14));
+            let search = format!("{} {} {} {} {}", number + 1, title, agent, info.id.0, status);
+            let mut option = SelectOption::new(
+                format!("{marker} {:>2}. {indent}{title}", number + 1),
+                info.id.clone(),
+            );
+            option.footer = Some(footer);
+            option.search_text = Some(search);
+            option.current = is_current;
+            let gutter_color = if working { theme.accent().step(200) } else { theme.text.muted };
+            option.gutter = Some(Rc::new(move |app: &App, _: Color| {
+                Text::new(app, if is_current { "●" } else { " " })
+                    .fg(gutter_color)
+                    .as_any()
+            }));
+            options.push(option);
+        }
+        let weak_tui = tui.weak();
+        let weak_side = Rc::downgrade(&self.0);
+        let on_select: Rc<dyn Fn(&SelectOption<SessionID>)> = Rc::new(move |option: &SelectOption<SessionID>| {
+            let Some(tui) = weak_tui.upgrade() else { return };
+            tui.dialogs.clear();
+            let id = option.value.clone();
+            let weak_tui = weak_tui.clone();
+            let weak_side = weak_side.clone();
+            tui.app.defer(move |_| {
+                if let (Some(tui), Some(inner)) = (weak_tui.upgrade(), weak_side.upgrade()) {
+                    SideView(inner).open_session_by_id(&tui, pane_id, id.clone());
+                }
+            });
+        });
+        let current = Some(session);
+        tui.dialogs.replace(
+            move |cx| {
+                let mut props = SelectProps::new("Subagents", options.clone());
+                props.description =
+                    Some("Pick a session or subagent to open in this pane; send a message to continue it".into());
+                props.search_in_title = true;
+                props.title_placeholder = Some("Search subagents or sessions".into());
+                props.preserve_selection = true;
+                props.focus_current = true;
+                props.current = current.clone();
+                props.on_select = Some(on_select.clone());
+                select::select(cx, props).0
+            },
+            None,
+            DialogOptions::new(DialogSize::Large).key("side.subagents"),
+        );
+    }
+
+    /// The focused pane's session when it shares the main connection, so the top tab strip follows it.
+    pub fn focused_main_session(&self) -> Option<SessionID> {
+        if !self.0.open.get() {
+            return None;
+        }
+        let pane = self.focused_pane()?;
+        if *pane.target.borrow() != Target::Main {
+            return None;
+        }
+        pane.session.borrow().clone()
     }
 
     fn move_focus(&self, tui: &Rc<Tui>, delta: isize) {
@@ -733,7 +1124,6 @@ impl SideView {
         }
         self.ensure_loaded(tui);
         self.0.open.set(true);
-        tui.frame.body().visible(false);
         if let Some(overlay) = self.0.overlay.borrow().as_ref() {
             overlay.root.visible(true);
         }
@@ -754,7 +1144,12 @@ impl SideView {
         if let Some(overlay) = self.0.overlay.borrow().as_ref() {
             overlay.root.visible(false);
         }
-        tui.frame.body().visible(true);
+        // Leaving Side View lands on the focused pane's chat, as closing a browser split keeps that tab.
+        if let Some(id) = self.focused_main_session()
+            && !matches!(&*tui.route(), Route::Session { id: current } if *current == id)
+        {
+            tui.navigate(Route::Session { id });
+        }
         if let Some(textarea) = tui.textarea.borrow().clone() {
             tui.app.focus(&textarea);
         } else {
@@ -772,11 +1167,12 @@ impl SideView {
     }
 
     pub fn restyle(&self, tui: &Tui) {
-        self.paint(tui);
         let panes = self.0.panes.borrow().clone();
         for pane in &panes {
+            pane.rendered.borrow_mut().take();
             self.render_pane(tui, pane);
         }
+        self.paint(tui);
     }
 
     fn paint(&self, tui: &Tui) {
@@ -784,9 +1180,22 @@ impl SideView {
         let overlay = self.0.overlay.borrow().clone();
         let Some(overlay) = overlay else { return };
         overlay.root.bg(theme.background.base);
-        overlay.title.fg(theme.text.base);
-        overlay.hints.fg(theme.text.muted);
         overlay.content.bg(theme.background.base);
+        overlay.hints.fg(theme.text.muted).set_text(self.hints(tui, &theme));
+    }
+
+    fn hints(&self, _tui: &Tui, _theme: &Theme) -> String {
+        let mode = self.0.layout_mode.get().label();
+        format!(
+            "Side View · {mode} layout · alt+←/→ focus · alt+↑ chat · alt+↓ server · alt+g subagents · alt+n new · alt+t temp · alt+w close · alt+s layout · esc stop · F6 back"
+        )
+    }
+
+    fn cycle_layout(&self, tui: &Rc<Tui>) {
+        self.0.layout_mode.set(self.0.layout_mode.get().next());
+        self.layout(tui);
+        self.paint(tui);
+        tui.app.request_redraw();
     }
 
     fn layout(&self, tui: &Rc<Tui>) {
@@ -794,11 +1203,15 @@ impl SideView {
         overlay.content.clear();
         let panes = self.0.panes.borrow().clone();
         let count = panes.len();
-        let columns = match count {
-            0 | 1 => 1,
-            2 | 3 => count,
-            4 => 2,
-            _ => 3,
+        let columns = match self.0.layout_mode.get() {
+            LayoutMode::Auto => match count {
+                0 | 1 => 1,
+                2 | 3 => count,
+                4 => 2,
+                _ => 3,
+            },
+            LayoutMode::Columns => count.max(1),
+            LayoutMode::Stacked => 1,
         };
         for chunk in panes.chunks(columns) {
             let row = View::new(&tui.app)
@@ -807,16 +1220,12 @@ impl SideView {
                 .basis(Length::Auto)
                 .min_width(0)
                 .min_height(0)
-                .gap(1);
+                .gap(2);
             for pane in chunk {
                 row.add(&pane.root);
             }
             overlay.content.add(&row);
         }
-        overlay.title.set_text(format!(
-            "Side View · {count} chat{}",
-            if count == 1 { "" } else { "s" }
-        ));
         tui.app.request_redraw();
     }
 
@@ -851,6 +1260,13 @@ impl SideView {
 
     fn render_pane(&self, tui: &Tui, pane: &Rc<SidePane>) {
         let theme = tui.page();
+        let index = self
+            .0
+            .panes
+            .borrow()
+            .iter()
+            .position(|candidate| candidate.id == pane.id)
+            .unwrap_or(0);
         let active = self.0.open.get()
             && self
                 .focused_pane()
@@ -860,118 +1276,371 @@ impl SideView {
         let data = pane.data.borrow().clone();
         let label = pane.label.borrow().clone();
         let temporary = pane.temporary.get();
-        let (title, meta, status_color) = match (&link, &session, &data) {
-            (Link::Online, Some(session), Some(data)) => {
-                let info = data.read(|state| state.session(session).cloned());
-                let title = info
-                    .as_ref()
-                    .and_then(|info| {
-                        info.title.clone().filter(|title| !title.is_empty()).or_else(|| {
-                            Some(crate::dialogs::session_list::title(info))
-                        })
-                    })
-                    .unwrap_or_else(|| session.0.clone());
-                let messages = data.read(|state| state.messages(session).len());
-                let model = info
-                    .as_ref()
-                    .and_then(|info| info.model.as_ref())
-                    .map(|model| format!("{}/{}", model.provider_id.0, model.id));
-                let agent = info.as_ref().and_then(|info| info.agent.as_ref()).map(|agent| agent.0.clone());
-                let mut meta = vec!["● online".to_owned()];
-                if temporary {
-                    meta.insert(0, "TEMP".to_owned());
-                }
-                if let Some(agent) = agent {
-                    meta.push(agent);
-                }
-                if let Some(model) = model {
-                    meta.push(model);
-                }
-                meta.push(format!("{messages} msg"));
-                (title, meta.join(" · "), theme.text.feedback.success.base)
-            }
-            (Link::Online, None, _) => (
-                "no chat selected".to_owned(),
-                "● online · alt+↑ choose or create a chat".to_owned(),
-                theme.text.feedback.success.base,
-            ),
-            (Link::Connecting, _, _) => (
-                session.as_ref().map(|id| id.0.clone()).unwrap_or_else(|| "connecting".into()),
-                "◌ connecting…".to_owned(),
-                theme.text.muted,
-            ),
-            (Link::Offline(error), _, _) => (
-                "offline".to_owned(),
-                format!("○ offline · {}", truncate(error, 48)),
-                theme.text.feedback.error.base,
-            ),
-            (Link::Online, Some(_), None) => (
-                "chat".to_owned(),
-                "◌ loading chat…".to_owned(),
-                theme.text.muted,
-            ),
+        let ro: SideViewSettings = tui.ro.settings().side_view;
+        let info: Option<SessionInfo> = match (&link, &session, &data) {
+            (Link::Online, Some(session), Some(data)) => data.read(|state| state.session(session).cloned()),
+            _ => None,
         };
-        let title = format!(
-            " {}{} · {} ",
-            if temporary { "temp · " } else { "" },
-            label,
-            truncate(&title, 44)
-        );
-        pane.root
-            .border_color(if active { theme.text.formfield.focused } else { theme.border.base })
-            .title(title)
-            .title_color(if active { theme.text.formfield.focused } else { theme.text.muted });
-        pane.meta.set_text(meta).fg(status_color);
-        pane.arrow.fg(if active { theme.text.formfield.focused } else { theme.text.muted });
-        pane.prompt
-            .colors(theme.text.base, Color::TRANSPARENT)
-            .focused_colors(theme.text.base, Color::TRANSPARENT)
-            .placeholder_color(theme.text.muted)
-            .cursor_color(theme.text.formfield.focused);
-        let placeholder = if session.is_some() {
-            "Message… (enter send · shift+enter newline)"
+        let running = match (&link, &session, &data) {
+            (Link::Online, Some(session), Some(data)) => {
+                data.read(|state| state.status(session) == SessionStatus::Running)
+            }
+            _ => false,
+        };
+
+        // --- Header: OpenCode-style flat tab strip item ---
+        let header_bg = if active {
+            theme.decrease(&theme.background.raised.base, 1)
         } else {
-            "Pick a chat first (alt+↑)"
+            theme.background.base
+        };
+        pane.header.bg(header_bg);
+        let number = format!("{} ", index + 1);
+        let title_text = match (&link, &session, &info) {
+            (Link::Online, Some(_), Some(info)) => info
+                .title
+                .clone()
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| crate::dialogs::session_list::title(info)),
+            (Link::Offline(_), _, _) => "Offline".to_owned(),
+            (Link::Connecting, _, _) => "Connecting…".to_owned(),
+            (Link::Online, Some(session), None) => session.0.clone(),
+            (Link::Online, None, _) => "New chat".to_owned(),
+        };
+        let mut title_spans: Vec<Span> = vec![
+            number.fg(if active {
+                theme.accent().step(200)
+            } else {
+                theme.text.muted
+            }),
+            title_text.fg(if active {
+                theme.text.base
+            } else {
+                theme.text.muted
+            }),
+        ];
+        if active {
+            title_spans = title_spans
+                .into_iter()
+                .map(|span| span.bold())
+                .collect();
+        }
+        if temporary {
+            title_spans.push(Span::raw(" "));
+            title_spans.push(Span::styled(
+                " temp ",
+                Style::new()
+                    .bg(theme.text.feedback.warning.base)
+                    .fg(theme.background.base)
+                    .bold(),
+            ));
+        }
+        pane.header_title.set_text(title_spans);
+        let (dot, dot_color) = match &link {
+            Link::Online if running => ("◌", theme.accent().step(200)),
+            Link::Online => ("●", theme.text.feedback.success.base),
+            Link::Connecting => ("◌", theme.text.muted),
+            Link::Offline(_) => ("○", theme.text.feedback.error.base),
+        };
+        let status_extra = match &link {
+            Link::Online if running => "working".to_owned(),
+            Link::Online => "online".to_owned(),
+            Link::Connecting => "connecting".to_owned(),
+            Link::Offline(error) => truncate(error, 28),
+        };
+        pane.header_status
+            .set_text(format!("{dot} {} · {}", label, status_extra))
+            .fg(dot_color);
+
+        // --- Composer ---
+        let composer_bg = theme.decrease(&theme.background.raised.base, 1);
+        let agent_color = session
+            .as_ref()
+            .and_then(|session| data.as_ref().map(|data| (session, data)))
+            .and_then(|(_session, data)| {
+                let agent = info
+                    .as_ref()
+                    .and_then(|info| info.agent.as_ref().map(|agent| agent.0.clone()))
+                    .unwrap_or_else(|| "build".to_owned());
+                data.read(|state| {
+                    let location = opencode_store::location::Location::from(&info.as_ref()?.location);
+                    let catalog = crate::prompt::metadata::Catalog::read(state, &location)?;
+                    catalog.color(&theme, &agent)
+                })
+            })
+            .unwrap_or_else(|| theme.accent().step(200));
+        let border = if active {
+            agent_color
+        } else {
+            theme.border.base
+        };
+        pane.composer_frame.border_color(border);
+        pane.composer_bottom.border_color(border);
+        pane.composer_body.bg(composer_bg);
+        pane.composer_edge.border_color(composer_bg);
+        pane.prompt
+            .colors(theme.text.base, composer_bg)
+            .focused_colors(theme.text.base, composer_bg)
+            .placeholder_color(theme.text.muted)
+            .cursor_color(theme.text.base);
+        let placeholder = match (&link, &session) {
+            (Link::Online, Some(_)) => {
+                let example = PLACEHOLDERS[(index + (pane.id as usize)) % PLACEHOLDERS.len()];
+                format!("Ask anything… \"{example}\"")
+            }
+            (Link::Online, None) => "Choose a chat with alt+↑, or alt+t for a temporary one…".to_owned(),
+            (Link::Connecting, _) => "Connecting…".to_owned(),
+            (Link::Offline(_), _) => "Server offline…".to_owned(),
         };
         pane.prompt.placeholder(placeholder);
-        pane.transcript.clear();
-        let mut rows = Vec::new();
-        if let (Some(session), Some(data)) = (&session, &data) {
-            let messages: Vec<SessionMessageInfo> =
-                data.read(|state| state.messages(session).iter().rev().take(24).cloned().collect());
-            for message in messages.into_iter().rev() {
-                rows.extend(message_rows(&message));
+
+        // Metadata line inside the composer, as the real prompt shows it.
+        let mut meta_spans: Vec<Span> = Vec::new();
+        if let Some(info) = &info {
+            let agent = info
+                .agent
+                .as_ref()
+                .map(|agent| agent.0.clone())
+                .unwrap_or_else(|| "build".to_owned());
+            meta_spans.push(agent.fg(agent_color));
+            if let Some(model) = &info.model {
+                let (model_name, provider_name) = data
+                    .as_ref()
+                    .and_then(|data| {
+                        data.read(|state| {
+                            let location = opencode_store::location::Location::from(&info.location);
+                            let catalog = crate::prompt::metadata::Catalog::read(state, &location)?;
+                            Some(catalog.labels(Some(&crate::prompt::metadata::Choice {
+                                provider_id: model.provider_id.0.clone(),
+                                model_id: model.id.clone(),
+                                variant: model.variant.clone(),
+                            })))
+                        })
+                    })
+                    .unwrap_or_else(|| (model.id.clone(), model.provider_id.0.clone()));
+                meta_spans.push(" · ".fg(theme.text.muted));
+                meta_spans.push(model_name.fg(theme.text.base));
+                meta_spans.push(" ".fg(Color::TRANSPARENT));
+                meta_spans.push(provider_name.fg(theme.text.muted));
+                if let Some(variant) = &model.variant {
+                    meta_spans.push(" · ".fg(theme.text.muted));
+                    meta_spans.push(
+                        variant
+                            .clone()
+                            .fg(theme.text.feedback.warning.base)
+                            .bold(),
+                    );
+                }
+            }
+            if running {
+                meta_spans.push("  ".fg(Color::TRANSPARENT));
+                meta_spans.push("working…".fg(theme.accent().step(200)));
+            }
+        } else if session.is_none() && link == Link::Online {
+            meta_spans.push("no chat selected".fg(theme.text.muted));
+        }
+        pane.meta.set_text(meta_spans);
+
+        // --- Permission bar ---
+        let request: Option<PermissionRequest> = match (&link, &session, &data) {
+            (Link::Online, Some(session), Some(data)) => {
+                data.read(|state| {
+                    state
+                        .permissions(session)
+                        .first()
+                        .map(|request| (*request).clone())
+                })
+            }
+            _ => None,
+        };
+        match &request {
+            Some(request) => {
+                let resources = request.resources.join(" ");
+                let label = if resources.is_empty() {
+                    request.action.clone()
+                } else {
+                    format!("{} {}", request.action, truncate(&resources, 80))
+                };
+                pane.permission_text.set_text(format!(
+                    "⚠ {label} · y allow once · a always · n reject"
+                ));
+                pane.permission.visible(true);
+            }
+            None => {
+                pane.permission.visible(false);
             }
         }
-        if rows.is_empty() {
-            let empty = match (&link, &session) {
-                (Link::Online, Some(_)) => "No messages yet. Write below to start.",
-                (Link::Online, None) => "No chat open. Press alt+↑ to choose or create one; alt+t starts a temporary chat.",
-                (Link::Connecting, _) => "Connecting…",
-                (Link::Offline(_), _) => "Server unavailable. Press alt+↓ to choose another server, or alt+↑ to retry.",
+
+        // --- Context / usage footer, like the main prompt footer ---
+        let messages: Vec<SessionMessageInfo> = match (&link, &session, &data) {
+            (Link::Online, Some(session), Some(data)) => {
+                data.read(|state| state.messages(session).to_vec())
+            }
+            _ => Vec::new(),
+        };
+        pane.footer_row.visible(ro.context_indicator);
+        if ro.context_indicator {
+            let summary = match (&link, &session, &data) {
+                (Link::Online, Some(session), Some(data)) => data.read(|state| {
+                    let info = state.session(session)?;
+                    let location = opencode_store::location::Location::from(&info.location);
+                    let models = state.location(Some(&location)).and_then(|data| data.model.clone());
+                    let boundary = info.revert.as_ref().map(|revert| revert.message_id.0.clone());
+                    let messages = state.messages(session);
+                    let (usage, _) = crate::plugins::sidebar_context::usage(
+                        messages,
+                        models.as_deref(),
+                        boundary.as_deref(),
+                    );
+                    let cost = state.cost(session);
+                    let agents = state.family(session).len().saturating_sub(1);
+                    Some((usage, cost, agents))
+                }),
+                _ => None,
+            };
+            let mut spans: Vec<Span> = Vec::new();
+            if let Some((usage, cost, agents)) = summary {
+                if let Some(usage) = usage {
+                    let percent = usage.percent.unwrap_or(0).clamp(0, 100);
+                    let filled = ((percent as f64 / 25.0).round() as usize).min(RING.len() - 1);
+                    let color = if percent >= FULL_CONTEXT {
+                        theme.text.feedback.error.base
+                    } else if percent >= NEAR_CONTEXT {
+                        theme.text.feedback.warning.base
+                    } else {
+                        theme.text.muted
+                    };
+                    if usage.percent.is_some() {
+                        spans.push(format!("{} {percent}%", RING[filled]).fg(color));
+                        spans.push("  ".fg(Color::TRANSPARENT));
+                    } else {
+                        spans.push(format!("{} ", RING[0]).fg(theme.text.muted));
+                    }
+                    spans.push(
+                        format!(
+                            "{} tokens",
+                            crate::plugins::sidebar_context::grouped(usage.tokens)
+                        )
+                        .fg(theme.text.muted),
+                    );
+                    if let Some(line) = crate::plugins::sidebar_context::cache_line(usage) {
+                        spans.push("  ".fg(Color::TRANSPARENT));
+                        spans.push(line.fg(theme.text.muted));
+                    }
+                }
+                if cost.is_finite() && cost > 0.0 {
+                    if !spans.is_empty() {
+                        spans.push("  ".fg(Color::TRANSPARENT));
+                    }
+                    spans.push(crate::plugins::sidebar_context::money(cost).fg(theme.text.muted));
+                }
+                if agents > 0 {
+                    if !spans.is_empty() {
+                        spans.push("  ".fg(Color::TRANSPARENT));
+                    }
+                    spans.push(format!("{agents} agents").fg(theme.text.muted));
+                }
+            }
+            pane.footer.set_text(spans);
+        }
+
+        // --- Transcript ---
+        let timestamp_mode = ro.timestamp_mode();
+        let mut hasher = DefaultHasher::new();
+        session.as_ref().map(|id| id.0.as_str()).hash(&mut hasher);
+        link_signature(&link).hash(&mut hasher);
+        messages
+            .iter()
+            .map(|message| serde_json::to_string(message).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .hash(&mut hasher);
+        let signature = hasher.finish();
+        if pane.rendered.borrow().as_ref() == Some(&signature) {
+            return;
+        }
+        pane.rendered.replace(Some(signature));
+        pane.transcript.clear();
+        if messages.is_empty() {
+            let (text, color) = match (&link, &session) {
+                (Link::Offline(error), _) => (
+                    format!("Server unavailable — {error}. Press alt+↓ to choose another server."),
+                    theme.text.feedback.error.base,
+                ),
+                (Link::Connecting, _) => ("Connecting…".to_owned(), theme.text.muted),
+                (Link::Online, None) => (
+                    "No chat selected. Press alt+↑ to pick a saved chat, or alt+t to start a temporary one.".to_owned(),
+                    theme.text.muted,
+                ),
+                (Link::Online, Some(_)) => (
+                    "No messages yet. Write below to start the conversation.".to_owned(),
+                    theme.text.muted,
+                ),
             };
             pane.transcript.add(
-                &Text::new(&tui.app, empty)
-                    .fg(theme.text.muted)
-                    .wrap(WrapMode::Word),
+                &View::new(&tui.app)
+                    .padding_edge(Edge::Left, 3)
+                    .child(&Text::new(&tui.app, text).fg(color).wrap(WrapMode::Word)),
             );
         } else {
-            for (kind, text) in rows {
-                let color = match kind {
-                    RowKind::User => theme.text.base,
-                    RowKind::Assistant => theme.text.base,
-                    RowKind::Tool => theme.text.muted,
-                    RowKind::Error => theme.text.feedback.error.base,
-                    RowKind::Meta => theme.text.muted,
-                };
-                let mut widget = Text::new(&tui.app, text).fg(color).wrap(WrapMode::Word);
-                if matches!(kind, RowKind::User) {
-                    widget = widget.bold();
-                }
-                pane.transcript.add(&widget);
+            for message in &messages {
+                render_message(tui, pane, &theme, message, agent_color, timestamp_mode);
             }
         }
         pane.scroll.scroll_to_bottom();
+    }
+
+    fn permission_key(&self, tui: &Rc<Tui>, key: &KeyEvent) -> bool {
+        let Some(pane) = self.focused_pane() else { return false };
+        let (Some(data), Some(session)) = (pane.data.borrow().clone(), pane.session.borrow().clone()) else {
+            return false;
+        };
+        let request = data.read(|state| {
+            state
+                .permissions(&session)
+                .first()
+                .map(|request| (*request).clone())
+        });
+        let Some(request) = request else { return false };
+        let decision = if key.matches("y") || matches!(key.code, KeyCode::Enter) {
+            PermissionReply::Once
+        } else if key.matches("a") {
+            PermissionReply::Always
+        } else if key.matches("n") || key.matches("escape") {
+            PermissionReply::Reject
+        } else {
+            return false;
+        };
+        let input = PermissionReplyInput {
+            session_id: session,
+            request_id: request.id.clone(),
+            decision,
+            message: None,
+        };
+        tui.app.spawn(data.permission_reply(input), bind!(tui, |tui, _, result| {
+            if let Err(error) = result {
+                tui.toasts.error(error.to_string());
+            }
+        }));
+        true
+    }
+
+    fn interrupt(&self, tui: &Rc<Tui>) {
+        let Some(pane) = self.focused_pane() else { return };
+        let (Some(data), Some(session)) = (pane.data.borrow().clone(), pane.session.borrow().clone()) else {
+            return;
+        };
+        if data.read(|state| state.status(&session) != SessionStatus::Running) {
+            return;
+        }
+        let client = data.client().clone();
+        let input = SessionInterruptInput { session_id: session, resume: Some(true) };
+        tui.app.spawn(
+            async move {
+                let _ = client.session_interrupt(&input).await;
+                Ok::<_, String>(())
+            },
+            |_, _| {},
+        );
     }
 
     fn submit(self: &SideView, tui: &Rc<Tui>) {
@@ -1008,25 +1677,39 @@ impl SideView {
             .map(|store| store.profiles)
             .unwrap_or_default();
         let mut options = vec![
-            SelectOption::new("This machine (local)", Target::Local)
-                .description("Local OpenCode service on this machine"),
+            SelectOption::new("This machine", Target::Local)
+                .category("Local")
+                .footer("local service"),
             SelectOption::new("Main connection", Target::Main)
-                .description("The server this TUI started with"),
+                .category("Local")
+                .footer(
+                    tui.startup
+                        .args
+                        .server_profile
+                        .clone()
+                        .unwrap_or_else(|| "startup server".to_owned()),
+                ),
         ];
         for profile in profiles {
             let description = match profile.kind {
                 servers::ProfileKind::Ssh => profile
                     .ssh
                     .as_ref()
-                    .map(|ssh| format!("SSH · {}", ssh.target()))
-                    .unwrap_or_else(|| "SSH".into()),
-                servers::ProfileKind::Direct => format!("URL · {}", profile.url),
+                    .map(|ssh| format!("ssh · {}", ssh.target()))
+                    .unwrap_or_else(|| "ssh".into()),
+                servers::ProfileKind::Direct => format!("url · {}", profile.url),
             };
-            options.push(SelectOption::new(profile.name.clone(), Target::Profile(profile.name)).description(description));
+            let mut option = SelectOption::new(profile.name.clone(), Target::Profile(profile.name))
+                .category("Saved servers")
+                .footer(description);
+            option.current = option.value == current;
+            options.push(option);
+        }
+        for option in &mut options {
+            option.current = option.value == current;
         }
         let weak_tui = tui.weak();
         let weak_side = Rc::downgrade(&self.0);
-        let _ = current;
         let on_select: Rc<dyn Fn(&SelectOption<Target>)> = Rc::new(move |option: &SelectOption<Target>| {
             let Some(tui) = weak_tui.upgrade() else { return };
             tui.dialogs.clear();
@@ -1041,25 +1724,24 @@ impl SideView {
         });
         tui.dialogs.replace(
             move |cx| {
-                let mut props = SelectProps::new("Server for pane", options.clone());
+                let mut props = SelectProps::new("Servers", options.clone());
                 props.description = Some("Choose which server this pane talks to".into());
                 props.render_filter = false;
+                props.preserve_selection = true;
+                props.current = Some(current.clone());
                 props.on_select = Some(on_select.clone());
                 select::select(cx, props).0
             },
             None,
-            DialogOptions::new(DialogSize::Medium).key("side.server"),
+            DialogOptions::new(DialogSize::Large).key("side.server"),
         );
     }
 
     fn set_target(self: &SideView, tui: &Rc<Tui>, pane_id: u64, target: Target) {
         let Some(pane) = self.pane_by_id(pane_id) else { return };
         let old_target = pane.target.borrow().clone();
-        let old_label = pane.label.borrow().clone();
-        if old_target == target && matches!(target, Target::Main) {
-            return;
-        }
-        if old_label == target.label(tui) && old_target == target {
+        if old_target == target {
+            self.focus_by_id(tui, pane_id);
             return;
         }
         self.drop_temp_session(tui, &pane);
@@ -1081,20 +1763,21 @@ impl SideView {
         };
         let client = data.client().clone();
         let pane_id = pane.id;
-        let directory = pane.directory.borrow().clone();
         let weak = tui.weak();
         tui.app.spawn(
             async move {
                 let input = SessionListInput {
-                    limit: Some(50),
+                    limit: Some(60),
                     order: Some(SessionListInputOrder::Desc),
+                    parent_id: Some(None),
+                    archived: Some(false),
                     ..SessionListInput::default()
                 };
-                let mut sessions = client.session_list(&input).await.map(|output| output.data).unwrap_or_default();
-                // If the server returned sessions from many directories, keep the most recent ones; no hard error.
-                if sessions.is_empty() && !directory.is_empty() {
-                    sessions = Vec::new();
-                }
+                let sessions = client
+                    .session_list(&input)
+                    .await
+                    .map(|output| output.data)
+                    .unwrap_or_default();
                 Ok::<_, String>(sessions)
             },
             move |_cx, result| {
@@ -1110,22 +1793,42 @@ impl SideView {
         );
     }
 
-    fn chat_menu(self: &SideView, tui: &Rc<Tui>, pane_id: u64, sessions: Vec<opencode_api::generated::SessionInfo>) {
+    fn chat_menu(self: &SideView, tui: &Rc<Tui>, pane_id: u64, sessions: Vec<SessionInfo>) {
+        let Some(pane) = self.pane_by_id(pane_id) else { return };
+        let current_session = pane.session.borrow().clone();
+        let theme = tui.page();
+        let today = crate::dialogs::session_list::date_string(crate::dialogs::session_list::now_ms());
         let mut options = vec![
-            SelectOption::new("New temporary chat", ChatChoice {
-                id: None,
-                temporary: true,
-                directory: None,
-                title: "New temporary chat".into(),
-            })
-            .description("Not kept after this pane or TUI closes"),
-            SelectOption::new("New chat", ChatChoice {
-                id: None,
-                temporary: false,
-                directory: None,
-                title: "New chat".into(),
-            })
-            .description("Create a new saved session"),
+            {
+                let mut option = SelectOption::new(
+                    "New saved chat",
+                    ChatChoice {
+                        id: None,
+                        temporary: false,
+                        directory: None,
+                        title: "New saved chat".into(),
+                    },
+                )
+                .category("New")
+                .footer("kept in history");
+                option.current = current_session.is_none() && !pane.temporary.get();
+                option
+            },
+            {
+                let mut option = SelectOption::new(
+                    "New temporary chat",
+                    ChatChoice {
+                        id: None,
+                        temporary: true,
+                        directory: None,
+                        title: "New temporary chat".into(),
+                    },
+                )
+                .category("New")
+                .footer("deleted when this pane or TUI closes");
+                option.current = current_session.is_none() && pane.temporary.get();
+                option
+            },
         ];
         for session in sessions {
             let title = session
@@ -1133,16 +1836,44 @@ impl SideView {
                 .clone()
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| crate::dialogs::session_list::title(&session));
-            options.push(SelectOption::new(title.clone(), ChatChoice {
-                id: Some(session.id.clone()),
-                temporary: false,
-                directory: Some(session.location.directory.0.clone()),
-                title,
-            })
-            .description(format!("{} · {}", session.id.0, session.location.directory.0)));
+            let date = crate::dialogs::session_list::date_string(session.time.updated);
+            let category = if date == today { "Today".to_owned() } else { date.clone() };
+            let directory = session.location.directory.0.clone();
+            let short_dir = short_directory(&directory);
+            let mut option = SelectOption::new(
+                title.clone(),
+                ChatChoice {
+                    id: Some(session.id.clone()),
+                    temporary: false,
+                    directory: Some(directory.clone()),
+                    title,
+                },
+            )
+            .category(category)
+            .search_text(format!("{} {} {}", option_title(&session), session.id.0, directory));
+            option.footer = Some(short_dir);
+            let is_current = current_session.as_ref() == Some(&session.id);
+            option.current = is_current;
+            let color = if is_current {
+                theme.accent().step(200)
+            } else {
+                theme.text.muted
+            };
+            option.gutter = Some(Rc::new(move |app: &App, _: Color| {
+                Text::new(app, if is_current { "●" } else { " " })
+                    .fg(color)
+                    .as_any()
+            }));
+            options.push(option);
         }
         let weak_tui = tui.weak();
         let weak_side = Rc::downgrade(&self.0);
+        let current_choice = current_session.map(|id| ChatChoice {
+            id: Some(id),
+            temporary: false,
+            directory: None,
+            title: String::new(),
+        });
         let on_select: Rc<dyn Fn(&SelectOption<ChatChoice>)> = Rc::new(move |option: &SelectOption<ChatChoice>| {
             let Some(tui) = weak_tui.upgrade() else { return };
             tui.dialogs.clear();
@@ -1158,7 +1889,12 @@ impl SideView {
         tui.dialogs.replace(
             move |cx| {
                 let mut props = SelectProps::new("Chats", options.clone());
-                props.description = Some("Choose a chat for this pane or start a new one".into());
+                props.description = Some("Pick a chat for this pane or create a new one".into());
+                props.search_in_title = true;
+                props.title_placeholder = Some("Search chats".into());
+                props.preserve_selection = true;
+                props.focus_current = true;
+                props.current = current_choice.clone();
                 props.on_select = Some(on_select.clone());
                 select::select(cx, props).0
             },
@@ -1178,8 +1914,10 @@ impl SideView {
             return;
         };
         self.drop_temp_session(tui, &pane);
+        crate::tabs::open(tui, id.as_str());
         pane.session.replace(Some(id.clone()));
         pane.temporary.set(false);
+        pane.rendered.borrow_mut().take();
         if let Some(directory) = choice.directory {
             pane.directory.replace(directory);
         }
@@ -1205,12 +1943,17 @@ impl SideView {
         });
         pane.session.replace(Some(id.clone()));
         pane.temporary.set(temporary);
+        pane.rendered.borrow_mut().take();
         let pane_id = pane.id;
         tui.app.spawn(task, bind!(tui, |tui, _, result| {
             let Some(pane) = tui.side_view.pane_by_id(pane_id) else { return };
             match result {
                 Ok(info) => {
                     pane.session.replace(Some(info.id.clone()));
+                    if !temporary {
+                        crate::tabs::open(&tui, info.id.as_str());
+                    }
+                    pane.rendered.borrow_mut().take();
                     tui.side_view.sync_pane(&tui, &pane);
                     tui.side_view.render_pane(&tui, &pane);
                     tui.side_view.persist();
@@ -1345,6 +2088,284 @@ impl SideView {
     }
 }
 
+fn option_title(session: &SessionInfo) -> String {
+    session
+        .title
+        .clone()
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| crate::dialogs::session_list::title(session))
+}
+
+fn link_signature(link: &Link) -> String {
+    match link {
+        Link::Connecting => "connecting".into(),
+        Link::Online => "online".into(),
+        Link::Offline(error) => format!("offline:{error}"),
+    }
+}
+
+fn format_timestamp(mode: TimestampMode, ms: f64) -> Option<String> {
+    if ms <= 0.0 || mode == TimestampMode::Off {
+        return None;
+    }
+    let date = opencode_util::time::Zone::Local.at(ms as i64)?;
+    match mode {
+        TimestampMode::Off => None,
+        TimestampMode::Time => Some(format!("{:02}:{:02}", date.hour, date.minute)),
+        TimestampMode::Full => Some(format!("{} {:02}:{:02}", date.date, date.hour, date.minute)),
+    }
+}
+
+/// Finds a child session ID (`ses_…`) inside a tool state/output value.
+fn find_session_id(value: &Value) -> Option<SessionID> {
+    fn walk(value: &Value) -> Option<String> {
+        match value {
+            Value::String(text) => {
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("ses_") {
+                    let candidate = &rest[at..];
+                    let token: String = candidate
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if token.len() > 4 {
+                        return Some(token);
+                    }
+                    rest = &candidate[4..];
+                }
+                None
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            Value::Object(map) => map.values().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(value).map(SessionID)
+}
+
+fn render_message(
+    tui: &Tui,
+    pane: &Rc<SidePane>,
+    theme: &Theme,
+    message: &SessionMessageInfo,
+    agent_color: Color,
+    timestamp_mode: TimestampMode,
+) {
+    let app = &tui.app;
+    match message {
+        SessionMessageInfo::User(user) => {
+            let text = user.text.trim();
+            if text.is_empty() {
+                return;
+            }
+            let raised = theme.background.raised.base;
+            let body_text = Text::new(app, text).fg(theme.text.base).wrap(WrapMode::Word);
+            let mut body = View::new(app)
+                .column()
+                .shrink(0.0)
+                .padding_edge(Edge::Top, 1)
+                .padding_edge(Edge::Bottom, 1)
+                .padding_edge(Edge::Left, 2)
+                .padding_edge(Edge::Right, 2)
+                .bg(raised);
+            if let Some(stamp) = format_timestamp(timestamp_mode, user.time.created) {
+                body = body.child(&Text::new(app, stamp).fg(theme.text.muted).wrap(WrapMode::None));
+            }
+            body = body.child(&body_text);
+            if let Some(files) = user.files.as_ref().filter(|files| !files.is_empty()) {
+                let names: Vec<String> = files
+                    .iter()
+                    .map(|file| {
+                        file.name
+                            .clone()
+                            .unwrap_or_else(|| "attachment".to_owned())
+                    })
+                    .collect();
+                body = body.child(
+                    &Text::new(app, format!("files · {}", names.join(", ")))
+                        .fg(theme.text.muted)
+                        .wrap(WrapMode::None)
+                        .truncate(true),
+                );
+            }
+            if let Some(skills) = user.skills.as_ref().filter(|skills| !skills.is_empty()) {
+                let names: Vec<String> = skills
+                    .iter()
+                    .map(|skill| skill.name.as_str().to_owned())
+                    .collect();
+                body = body.child(
+                    &Text::new(app, format!("skills · {}", names.join(", ")))
+                        .fg(theme.text.muted)
+                        .wrap(WrapMode::None)
+                        .truncate(true),
+                );
+            }
+            let row = View::new(app)
+                .column()
+                .shrink(0.0)
+                .border(BorderStyle::Heavy)
+                .border_sides(Sides::LEFT)
+                .border_color(agent_color)
+                .bg(raised)
+                .child(&body);
+            pane.transcript.add(&row);
+        }
+        SessionMessageInfo::Assistant(assistant) => {
+            let streaming = assistant.time.completed.is_none();
+            if !assistant.content.is_empty() || assistant.error.is_some() {
+                if let Some(stamp) = format_timestamp(timestamp_mode, assistant.time.created) {
+                    pane.transcript.add(
+                        &View::new(app).padding_edge(Edge::Left, 3).child(
+                            &Text::new(app, stamp).fg(theme.text.muted).wrap(WrapMode::None),
+                        ),
+                    );
+                }
+            }
+            for item in &assistant.content {
+                match item {
+                    SessionMessageAssistantContentItem::Text(text) => {
+                        let text = text.text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let markdown = crate::plugins::host::markdown(tui);
+                        markdown.set_markdown(text);
+                        markdown.streaming(streaming);
+                        let body = View::new(app)
+                            .padding_edge(Edge::Left, 3)
+                            .shrink(0.0)
+                            .child(&markdown);
+                        pane.transcript.add(&body);
+                    }
+                    SessionMessageAssistantContentItem::Tool(tool) => {
+                        let value = serde_json::to_value(tool).unwrap_or(Value::Null);
+                        let status = value
+                            .pointer("/state/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("running");
+                        let (glyph, color) = match status {
+                            "completed" => ("✓", theme.text.feedback.success.base),
+                            "error" => ("✗", theme.text.feedback.error.base),
+                            _ => ("◌", theme.accent().step(200)),
+                        };
+                        let summary = value
+                            .pointer("/state/input")
+                            .and_then(Value::as_object)
+                            .map(|input| call_summary(&tool.name, input.iter()))
+                            .filter(|summary| !summary.is_empty())
+                            .unwrap_or_else(|| tool.name.clone());
+                        let child_id = if tool.name == "subagent" || tool.name == "task" {
+                            find_session_id(&value)
+                                .filter(|id| pane.session.borrow().as_ref() != Some(id))
+                        } else {
+                            None
+                        };
+                        let mut row = View::new(app)
+                            .row()
+                            .shrink(0.0)
+                            .padding_edge(Edge::Left, 3)
+                            .gap(1)
+                            .child(&Text::new(app, glyph).fg(color).shrink(0.0))
+                            .child(
+                                &Text::new(app, summary)
+                                    .fg(if status == "error" {
+                                        theme.text.feedback.error.base
+                                    } else {
+                                        theme.text.muted
+                                    })
+                                    .truncate(true)
+                                    .wrap(WrapMode::None)
+                                    .min_width(0)
+                                    .grow(1.0),
+                            );
+                        if let Some(stamp) = format_timestamp(timestamp_mode, tool.time.created) {
+                            row = row.child(
+                                &Text::new(app, stamp)
+                                    .fg(theme.text.muted)
+                                    .shrink(0.0)
+                                    .wrap(WrapMode::None),
+                            );
+                        }
+                        if let Some(child_id) = child_id {
+                            let weak = tui.weak();
+                            let pane_id = pane.id;
+                            row = row.mouse_pointer(MousePointer::POINTER);
+                            row.on_mouse(move |_, event: &MouseEvent| {
+                                if !matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+                                    return;
+                                }
+                                let Some(tui) = weak.upgrade() else { return };
+                                if tui.dialogs.is_open() {
+                                    return;
+                                }
+                                let weak = weak.clone();
+                                let id = child_id.clone();
+                                tui.app.defer(move |_| {
+                                    if let Some(tui) = weak.upgrade() {
+                                        tui.side_view.open_session_by_id(&tui, pane_id, id.clone());
+                                    }
+                                });
+                            });
+                        }
+                        pane.transcript.add(&row);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(error) = &assistant.error
+                && !error.message.is_empty()
+            {
+                pane.transcript.add(
+                    &View::new(app).padding_edge(Edge::Left, 3).child(
+                        &Text::new(app, format!("✗ {}", error.message))
+                            .fg(theme.text.feedback.error.base)
+                            .wrap(WrapMode::Word),
+                    ),
+                );
+            }
+        }
+        SessionMessageInfo::Synthetic(message) => {
+            let text = message.text.trim();
+            if !text.is_empty() {
+                let text = match format_timestamp(timestamp_mode, message.time.created) {
+                    Some(stamp) => format!("{stamp}  {text}"),
+                    None => text.to_owned(),
+                };
+                pane.transcript.add(
+                    &View::new(app).padding_edge(Edge::Left, 3).child(
+                        &Text::new(app, text)
+                            .fg(theme.text.muted)
+                            .wrap(WrapMode::Word),
+                    ),
+                );
+            }
+        }
+        SessionMessageInfo::System(message) => {
+            let text = message.text.trim();
+            if !text.is_empty() {
+                pane.transcript.add(
+                    &View::new(app).padding_edge(Edge::Left, 3).child(
+                        &Text::new(app, text)
+                            .fg(theme.text.muted)
+                            .wrap(WrapMode::Word),
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn short_directory(directory: &str) -> String {
+    let trimmed = directory.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if last.is_empty() {
+        truncate(directory, 28)
+    } else {
+        truncate(last, 28)
+    }
+}
+
 fn target_label_is_local(tui: &Tui, target: &Target) -> bool {
     matches!(target, Target::Main) || (matches!(target, Target::Local) && tui.startup.args.local)
 }
@@ -1359,104 +2380,8 @@ fn default_peer(tui: &Tui) -> Target {
     if let Some(name) = names.into_iter().find(|name| Some(name) != main_profile.as_ref()) {
         return Target::Profile(name);
     }
-    if main_profile.is_some() {
-        Target::Local
-    } else {
-        Target::Local
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RowKind {
-    User,
-    Assistant,
-    Tool,
-    Error,
-    Meta,
-}
-
-fn message_rows(message: &SessionMessageInfo) -> Vec<(RowKind, String)> {
-    let truncate_text = |text: &str, max: usize| -> String {
-        if text.chars().count() <= max {
-            text.trim().to_owned()
-        } else {
-            let mut cut: String = text.chars().take(max).collect();
-            cut.push('…');
-            cut.trim().to_owned()
-        }
-    };
-    match message {
-        SessionMessageInfo::User(user) => {
-            let text = truncate_text(&user.text, 4000);
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![(RowKind::User, format!("› {text}"))]
-            }
-        }
-        SessionMessageInfo::Synthetic(message) => {
-            let text = truncate_text(&message.text, 2000);
-            (!text.is_empty()).then(|| vec![(RowKind::Meta, text)]).unwrap_or_default()
-        }
-        SessionMessageInfo::System(message) => {
-            let text = truncate_text(&message.text, 1000);
-            (!text.is_empty()).then(|| vec![(RowKind::Meta, text)]).unwrap_or_default()
-        }
-        SessionMessageInfo::Assistant(message) => {
-            let mut rows = Vec::new();
-            for item in &message.content {
-                match item {
-                    SessionMessageAssistantContentItem::Text(text) => {
-                        let text = truncate_text(&text.text, 6000);
-                        if !text.is_empty() {
-                            rows.push((RowKind::Assistant, text));
-                        }
-                    }
-                    SessionMessageAssistantContentItem::Tool(tool) => {
-                        let value = serde_json::to_value(tool).unwrap_or(Value::Null);
-                        let status = value
-                            .pointer("/state/status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("running");
-                        let glyph = match status {
-                            "completed" => "✓",
-                            "error" => "✗",
-                            "streaming" | "running" => "◌",
-                            _ => "·",
-                        };
-                        let summary = tool_summary(value.pointer("/state/input"));
-                        let text = match summary {
-                            Some(summary) => format!("  {glyph} {} · {summary}", tool.name),
-                            None => format!("  {glyph} {}", tool.name),
-                        };
-                        rows.push((if status == "error" { RowKind::Error } else { RowKind::Tool }, text));
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(error) = &message.error
-                && !error.message.is_empty()
-            {
-                rows.push((RowKind::Error, format!("! {}", truncate_text(&error.message, 1000))));
-            }
-            rows
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn tool_summary(input: Option<&Value>) -> Option<String> {
-    let input = input?;
-    let keys = [
-        "command", "path", "filePath", "file", "pattern", "url", "query", "description", "prompt",
-    ];
-    let text = keys
-        .iter()
-        .find_map(|key| input.get(*key).and_then(Value::as_str))
-        .or_else(|| input.as_object()?.values().find_map(Value::as_str))?;
-    let text = text.trim().replace('\n', " ");
-    let text = truncate(&text, 64);
-    (!text.is_empty()).then_some(text)
+    // With no other saved profile, share the connection this TUI already has.
+    Target::Main
 }
 
 fn truncate(text: &str, max: usize) -> String {

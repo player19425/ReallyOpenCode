@@ -4,8 +4,41 @@ use serde_json::{Value, json};
 
 use crate::jobs::{JobService, StartSubagentInput};
 use crate::session::{CreateSessionInput, PromptRequest, SessionService};
+use crate::store::SessionFilter;
 use crate::tools::{Tool, ToolContext, ToolError, ToolFuture, ToolOutput};
 use crate::util::str_field;
+
+/// `reallyopencode.mega_swarm` from the separate settings file.
+#[derive(Debug, Clone, Copy)]
+struct MegaSwarm {
+    enabled: bool,
+    max_children: usize,
+    max_active: usize,
+    max_depth: usize,
+}
+
+impl MegaSwarm {
+    fn read(config: &crate::config::ConfigService) -> Self {
+        let root = config.get("reallyopencode").unwrap_or(Value::Null);
+        let swarm = root.get("mega_swarm").unwrap_or(&Value::Null);
+        let flag = |key: &str, default: bool| {
+            swarm.get(key).and_then(Value::as_bool).unwrap_or(default)
+        };
+        let number = |key: &str, default: u64, min: u64, max: u64| {
+            swarm
+                .get(key)
+                .and_then(Value::as_u64)
+                .unwrap_or(default)
+                .clamp(min, max) as usize
+        };
+        Self {
+            enabled: flag("enabled", false),
+            max_children: number("max_children", 5, 1, 1024),
+            max_active: number("max_active", 5, 1, 1024),
+            max_depth: number("max_depth", 3, 1, 64),
+        }
+    }
+}
 
 pub struct SubagentTool {
     name: &'static str,
@@ -38,7 +71,12 @@ impl SubagentTool {
             .get(&ctx.session_id)
             .map_err(|_| ToolError::new(format!("Parent session not found: {}", ctx.session_id)))?;
 
-        let depth_limit = self.depth_limit();
+        let mega = MegaSwarm::read(&self.sessions.config);
+        let depth_limit = if mega.enabled {
+            mega.max_depth
+        } else {
+            self.depth_limit()
+        };
         let mut current = parent.clone();
         let mut reached = true;
         for _ in 0..depth_limit {
@@ -53,9 +91,49 @@ impl SubagentTool {
             current = next;
         }
         if reached {
+            let hint = if mega.enabled {
+                "Raise \"mega_swarm.max_depth\" in reallyopencode.json or turn Mega Swarm off."
+            } else {
+                "Enable Mega Swarm in Settings or increase \"experimental.subagent_depth\" to allow nested subagents."
+            };
             return Err(ToolError::new(format!(
-                "Subagent depth limit reached ({depth_limit}). Increase \"experimental.subagent_depth\" to allow nested subagents."
+                "Subagent depth limit reached ({depth_limit}). {hint}"
             )));
+        }
+        if mega.enabled {
+            let children = self
+                .sessions
+                .db
+                .list_sessions(SessionFilter {
+                    parent_id: Some(Some(ctx.session_id.clone())),
+                    limit: None,
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            if existing_id.is_none() && children.len() >= mega.max_children {
+                return Err(ToolError::new(format!(
+                    "Mega Swarm limit reached: this agent may have at most {} subagents (mega_swarm.max_children).",
+                    mega.max_children
+                )));
+            }
+            let active = children
+                .iter()
+                .filter(|child| {
+                    child
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.sessions.is_active(id))
+                })
+                .count();
+            let continuing_active = existing_id
+                .as_deref()
+                .is_some_and(|id| self.sessions.is_active(id));
+            if !continuing_active && active >= mega.max_active {
+                return Err(ToolError::new(format!(
+                    "Mega Swarm limit reached: this agent may run at most {} subagents at once (mega_swarm.max_active).",
+                    mega.max_active
+                )));
+            }
         }
 
         let agents = crate::api::handlers::builtin_agents_for_config(&self.sessions.config);

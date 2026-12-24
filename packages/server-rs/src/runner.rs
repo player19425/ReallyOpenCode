@@ -639,6 +639,12 @@ async fn run(svc: SessionService, session_id: String) {
             if let Some(raw) = &raw_finish {
                 obj.insert("rawFinish".into(), json!(raw));
             }
+            // Persist provider usage on the message itself so later reads (context indicator, /stats) see it too, not
+            // only live clients that caught `session.step.ended`.
+            if let Some(usage) = result.usage.as_ref() {
+                obj.insert("tokens".into(), usage_tokens(Some(usage)));
+                obj.insert("cost".into(), json!(0.0));
+            }
         }
         set_time(&mut assistant, "completed", now_ms());
         persist_message(&svc, &session_id, &assistant);

@@ -158,6 +158,10 @@ impl Tabs {
     }
 
     pub fn current(&self, tui: &Tui) -> Option<String> {
+        // Like a split window in a browser: while Side View is open, the strip follows the focused pane.
+        if let Some(id) = tui.side_view.focused_main_session() {
+            return Some(tui.data.read(|state| state.root(&id).to_owned()));
+        }
         match &*tui.route() {
             Route::Session { id } => Some(tui.data.read(|state| state.root(&id).to_owned())),
             _ => None,
