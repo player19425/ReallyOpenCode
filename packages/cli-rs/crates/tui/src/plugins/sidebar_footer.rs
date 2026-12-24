@@ -23,7 +23,12 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.surface(Surface::new("footer", Place::Slot(Placement::append(slot::SIDEBAR_FOOTER)), |cx| {
         let session = cx.input.slot.as_ref().and_then(|slot| slot.session_id.as_deref()).unwrap_or_default();
         let changed = &cx.input.changed;
-        if !(changed.all || changed.local || changed.size || changed.session(session) || !changed.locations.is_empty())
+        if !cx.input.full
+            && !(changed.all
+                || changed.local
+                || changed.size
+                || changed.session(session)
+                || !changed.locations.is_empty())
         {
             return kept(ROOT);
         }

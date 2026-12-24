@@ -35,8 +35,9 @@ const TARGETS: [&str; 5] = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 ];
-const RELEASES: &str = "https://github.com/anomalyco/opencode/releases/download";
-const TAGS: &str = "https://api.github.com/repos/anomalyco/opencode/git/matching-refs/tags/cli-rs-v";
+const REPO: &str = "player19425/ReallyOpenCode";
+const RELEASES: &str = "https://github.com/player19425/ReallyOpenCode/releases/download";
+const TAGS: &str = "https://api.github.com/repos/player19425/ReallyOpenCode/git/matching-refs/tags/";
 /// How long GitHub may leave a request, or a download, without a byte.
 const STALL: Duration = Duration::from_secs(30);
 const INTERRUPTED: &str = "Interrupted; nothing was changed";
@@ -93,29 +94,39 @@ async fn release(
     install: Option<Install>,
     stop: impl Fn() -> bool,
 ) -> error::Result<()> {
-    let (version, sums) = match wanted {
+    let (version, tag, sums) = match wanted {
         Some(version) => {
-            (version.clone(), release_sums(version).await?.with_context(|| format!("There is no release {version}"))?)
+            let (tag, sums) = release_sums_for(version)
+                .await?
+                .with_context(|| format!("There is no release {version} in {REPO}"))?;
+            (version.clone(), tag, sums)
         }
         None => latest(paths).await?,
     };
     if wanted.is_none() && Version::parse(VERSION).is_some_and(|current| current >= version) {
         return print(&format!("opencode-native {VERSION} is up to date\n"));
     }
-    let name = format!("opencode-native-{version}-{TARGET}");
-    let expected = checksum(&sums, &format!("{name}.tar.gz"))
+    let archive_name = format!("{}.tar.gz", format!("opencode-native-{version}-{TARGET}"));
+    let expected = checksum(&sums, &archive_name)
+        .or_else(|| checksum(&sums, &format!("opencode-native-{TARGET}.tar.gz")))
         .with_context(|| format!("Release {version} has no archive for {TARGET}"))?;
+    let asset = if checksum(&sums, &archive_name).is_some() {
+        archive_name.clone()
+    } else {
+        format!("opencode-native-{TARGET}.tar.gz")
+    };
+    let name = format!("opencode-native-{version}-{TARGET}");
     let Some(install) = install else {
         let next = match development() {
-            true => "rebuild this development build to update it".to_owned(),
+            true => format!("download it from https://github.com/{REPO}/releases"),
             false => format!("`opencode-native upgrade {version}` installs it"),
         };
         return print(&format!("opencode-native {version} is available (this is {VERSION}); {next}\n"));
     };
     eprintln!("Downloading opencode-native {version} for {TARGET}...");
     let staging = install.staging.path();
-    let archive = staging.join(format!("{name}.tar.gz"));
-    let digest = download(&format!("{RELEASES}/cli-rs-v{version}/{name}.tar.gz"), &archive).await?;
+    let archive = staging.join(&asset);
+    let digest = download(&format!("{RELEASES}/{tag}/{asset}"), &archive).await?;
     let unpacked = install::unpack(&archive, &digest, &expected, staging, &name, &stop)?;
     if stop() {
         bail!(INTERRUPTED);
@@ -128,9 +139,10 @@ async fn release(
         Err(error)
             if error.downcast_ref::<install::Failure>().is_some_and(|failure| {
                 failure.restored
-                    && failure.name == opencode_util::bundle::SERVER
+                    && (failure.name == opencode_util::bundle::SERVER
+                        || failure.name == opencode_util::bundle::SERVER_NATIVE)
                     && opencode_util::busy::busy(&failure.error)
-            }) && stop_services(paths, &install.dir.join(opencode_util::bundle::SERVER)).await =>
+            }) && stop_services(paths, &install.dir).await =>
         {
             install::replace(&RealFs, &install.dir, staging, &unpacked)
         }
@@ -178,7 +190,7 @@ impl Install {
 
 /// The newest release with a published SHA256SUMS, and that file. The tags come from GitHub's API, asked again with
 /// the ETag of its last answer: a 304 does not count against an authenticated rate limit.
-async fn latest(paths: &Paths) -> error::Result<(Version, String)> {
+async fn latest(paths: &Paths) -> error::Result<(Version, String, String)> {
     let file = paths.cache.join("native-upgrade-tags.json");
     let cached = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok());
     let mut request = get(TAGS).header(reqwest::header::ACCEPT, "application/vnd.github+json");
@@ -211,16 +223,21 @@ async fn latest(paths: &Paths) -> error::Result<(Version, String)> {
     {
         let _ = std::fs::write(&file, serde_json::to_vec(&Cached { etag, body })?);
     }
-    let mut versions: Vec<Version> =
-        refs.iter().filter_map(|tag| Version::parse(tag.name.strip_prefix("refs/tags/")?)).collect();
-    versions.sort_by(|a, b| b.cmp(a));
+    let mut versions: Vec<(Version, String)> = refs
+        .iter()
+        .filter_map(|tag| {
+            let name = tag.name.strip_prefix("refs/tags/")?;
+            Version::parse(name).map(|version| (version, name.to_owned()))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
     // A tag can come before its release is published.
-    for version in versions {
-        if let Some(sums) = release_sums(&version).await? {
-            return Ok((version, sums));
+    for (version, tag) in versions {
+        if let Some(sums) = release_sums(&tag).await? {
+            return Ok((version, tag, sums));
         }
     }
-    bail!("opencode-native has no published release")
+    bail!("opencode-native has no published release in {REPO}")
 }
 
 /// GitHub's last answer to [`latest`] that came with an ETag, which a 304 repeats.
@@ -237,14 +254,25 @@ struct Ref {
 }
 
 /// The release's SHA256SUMS; `None` when it is not published.
-async fn release_sums(version: &Version) -> error::Result<Option<String>> {
-    let url = format!("{RELEASES}/cli-rs-v{version}/SHA256SUMS");
+async fn release_sums(tag: &str) -> error::Result<Option<String>> {
+    let url = format!("{RELEASES}/{tag}/SHA256SUMS");
     let response = send(get(&url)).await?;
     match response.status().as_u16() {
         404 => Ok(None),
         200 => Ok(Some(text(response).await?)),
         status => bail!("GitHub answered {status} for {url}"),
     }
+}
+
+/// Finds the tag and SHA256SUMS of a requested version, accepting the fork's `vX.Y.Z`, `cli-rs-vX.Y.Z`
+/// and bare version tag names.
+async fn release_sums_for(version: &Version) -> error::Result<Option<(String, String)>> {
+    for tag in [format!("v{version}"), format!("cli-rs-v{version}"), version.to_string()] {
+        if let Some(sums) = release_sums(&tag).await? {
+            return Ok(Some((tag, sums)));
+        }
+    }
+    Ok(None)
 }
 
 /// The SHA-256 SHA256SUMS lists for the file `name`, as `sha256sum` writes it.
@@ -296,13 +324,19 @@ pub fn sweep() {
 /// Stops every registered service whose process runs `server`, the `opencode.exe` a swap could not move, handing its
 /// terminals to the next one. Whether it stopped any.
 #[cfg(windows)]
-async fn stop_services(paths: &Paths, server: &Path) -> bool {
+async fn stop_services(paths: &Paths, dir: &Path) -> bool {
     use opencode_service::{discover, stop};
+    let servers = [
+        dir.join(opencode_util::bundle::SERVER),
+        dir.join(opencode_util::bundle::SERVER_NATIVE),
+    ];
     let files: Vec<_> = discover::scan(&paths.state, &[])
         .into_iter()
         .filter(|file| {
-            opencode_local::registration::read(file)
-                .is_some_and(|service| discover::process_executable(service.pid).as_deref() == Some(server))
+            opencode_local::registration::read(file).is_some_and(|service| {
+                discover::process_executable(service.pid)
+                    .is_some_and(|executable| servers.iter().any(|server| executable == *server))
+            })
         })
         .collect();
     if !files.is_empty() {

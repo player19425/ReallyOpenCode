@@ -61,7 +61,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     let shown = state.clone();
     let page = Surface::new(ROUTE, Place::Route(ROUTE.to_owned()), move |cx| {
         let changed = &cx.input.changed;
-        if !(changed.all || changed.size || changed.woken) {
+        if !cx.input.full && !(changed.all || changed.size || changed.woken) {
             return Node::Keep { key: PAGE.to_owned() };
         }
         let node = match &*shown.stats.borrow() {

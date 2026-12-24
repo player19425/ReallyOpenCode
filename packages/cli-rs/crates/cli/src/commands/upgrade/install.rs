@@ -17,6 +17,9 @@ use tar::EntryType;
 use super::INTERRUPTED;
 
 const CLIENT: &str = if cfg!(windows) { "opencode-native.exe" } else { "opencode-native" };
+/// ReallyOpenCode's dist layout: the client is `opencode` and the native server `opencode-server`.
+const FORK_CLIENT: &str = if cfg!(windows) { "opencode.exe" } else { "opencode" };
+const FORK_SERVER: &str = if cfg!(windows) { "opencode-server.exe" } else { "opencode-server" };
 
 /// The server's version, which a release ships beside it.
 const SERVER_VERSION: &str = "opencode.version";
@@ -67,7 +70,15 @@ pub fn unpack(
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(
                     &mut options,
-                    if inside == Path::new(CLIENT) || inside == Path::new(SERVER) { 0o755 } else { 0o644 },
+                    if inside == Path::new(CLIENT)
+                        || inside == Path::new(SERVER)
+                        || inside == Path::new(FORK_CLIENT)
+                        || inside == Path::new(FORK_SERVER)
+                    {
+                        0o755
+                    } else {
+                        0o644
+                    },
                 );
                 let mut file = options.open(&target)?;
                 io::copy(&mut entry, &mut file)?;
@@ -77,10 +88,21 @@ pub fn unpack(
             kind => bail!("The archive has {} as {kind:?}; a release has only files and folders", path.display()),
         }
     }
-    for file in [CLIENT, SERVER, SERVER_VERSION] {
-        if !fs::symlink_metadata(folder.join(file)).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
-            bail!("The archive has no {file} in {name}");
-        }
+    let present = |file: &str| {
+        fs::symlink_metadata(folder.join(file))
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    };
+    if !present(SERVER_VERSION) {
+        bail!("The archive has no {SERVER_VERSION} in {name}");
+    }
+    // Accept both layouts: upstream's opencode-native client + opencode server, and ReallyOpenCode's
+    // opencode client + opencode-server.
+    let legacy = present(CLIENT) && present(SERVER);
+    let fork = present(FORK_CLIENT) && present(FORK_SERVER);
+    if !legacy && !fork {
+        bail!(
+            "The archive is incomplete in {name}: expected {FORK_CLIENT} and {FORK_SERVER}, or {CLIENT} and {SERVER}"
+        );
     }
     Ok(folder)
 }

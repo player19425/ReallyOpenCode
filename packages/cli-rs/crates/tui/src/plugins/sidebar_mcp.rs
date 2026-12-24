@@ -30,7 +30,9 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
             return hidden(ROOT);
         };
         let changed = &cx.input.changed;
-        if !(changed.all || changed.local || changed.session(session) || !changed.locations.is_empty()) {
+        if !cx.input.full
+            && !(changed.all || changed.local || changed.session(session) || !changed.locations.is_empty())
+        {
             return kept(ROOT);
         }
         // Where the TUI works while the session is not known.
@@ -53,7 +55,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
                         _ => false,
                     }
             });
-            if same {
+            if same && !cx.input.full {
                 return if hidden_now { hidden(ROOT) } else { kept(ROOT) };
             }
             *cached = Some((session.to_owned(), open, list.clone(), hidden_now));

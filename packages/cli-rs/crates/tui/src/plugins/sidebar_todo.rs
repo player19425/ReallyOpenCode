@@ -35,7 +35,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         let last = recent(&mut last, |last| last.session == session, new);
         let open = unfolded(cx.read);
         let list_changed = last.update(cx.read, changed, fresh);
-        if !list_changed && !fresh && last.open == Some(open) {
+        if !cx.input.full && !list_changed && !fresh && last.open == Some(open) {
             return kept(ROOT);
         }
         last.open = Some(open);

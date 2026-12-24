@@ -16,7 +16,9 @@ const ROOT: &str = "limit";
 fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.surface(Surface::new("limit", Place::Slot(Placement::append(slot::SIDEBAR_CONTENT)), |cx| {
         let changed = &cx.input.changed;
-        if !(changed.all || changed.local || !changed.sessions.is_empty() || !changed.locations.is_empty()) {
+        if !cx.input.full
+            && !(changed.all || changed.local || !changed.sessions.is_empty() || !changed.locations.is_empty())
+        {
             return kept(ROOT);
         }
         let Some((left, danger)) = model(cx.read) else { return hidden(ROOT) };

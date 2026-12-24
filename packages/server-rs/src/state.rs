@@ -47,7 +47,10 @@ impl Default for ServerOptions {
             password: None,
             database: None,
             ephemeral: false,
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: match option_env!("OPENCODE_VERSION") {
+                Some(version) => version.to_string(),
+                None => env!("CARGO_PKG_VERSION").to_string(),
+            },
             stdio: false,
         }
     }

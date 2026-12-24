@@ -154,6 +154,11 @@ pub(crate) async fn stop_session(svc: &SessionService, session_id: &str, reason:
         svc.clear_active(session_id);
     }
     let cleaned = settle_interrupted(svc, session_id, reason, interrupted_message(reason));
+    if !cleaned {
+        // An explicit stop must answer a client that still shows this session as running (a lost runner, a
+        // restart, or a legacy chat), even when the native store holds nothing left to clean.
+        emit_status(svc, session_id, "idle");
+    }
     svc.notify_finished(session_id);
     had_active || cleaned
 }
@@ -456,7 +461,17 @@ async fn run(svc: SessionService, session_id: String) {
         .unwrap_or("build")
         .to_string();
     let (provider_id, model_id) = session_model(&svc, &session);
-    let model_ref = json!({ "providerID": provider_id, "id": model_id });
+    let variant = session
+        .pointer("/model/variant")
+        .and_then(Value::as_str)
+        .filter(|variant| !variant.is_empty() && *variant != "default")
+        .map(str::to_string);
+    let mut model_ref = json!({ "providerID": provider_id, "id": model_id });
+    if let Some(variant) = variant.as_deref()
+        && let Some(object) = model_ref.as_object_mut()
+    {
+        object.insert("variant".into(), json!(variant));
+    }
 
     if provider_id.is_empty() || model_id.is_empty() {
         fail_execution(
@@ -552,6 +567,12 @@ async fn run(svc: SessionService, session_id: String) {
         );
 
         let mut request = Request::messages(model.clone(), messages).system(system.clone());
+        if let Some(effort) = variant
+            .as_deref()
+            .and_then(|variant| reasoning_effort_for(variant, model.base_url()))
+        {
+            request = request.reasoning_effort(effort);
+        }
         if !tools.is_empty() {
             request = request.tools(tools.clone());
         }
@@ -1882,6 +1903,24 @@ fn persist_interval_ms() -> f64 {
     PERSIST_INTERVAL_MS * (active / 32.0).clamp(1.0, 8.0)
 }
 
+/// Maps a model variant id to the OpenAI-style reasoning effort. ApiX documents low/medium/high; its
+/// `xhigh`/`max` aliases are clamped to `high` and `minimal`/`none` to `low` so requests are accepted.
+fn reasoning_effort_for(variant: &str, base_url: Option<&str>) -> Option<opencode_ai::ReasoningEffort> {
+    let variant = variant.trim().to_ascii_lowercase();
+    let apix = base_url.is_some_and(|url| url.to_ascii_lowercase().contains("apixx.playersito.cat"));
+    let clamped = if apix {
+        match variant.as_str() {
+            "xhigh" | "max" => "high",
+            "minimal" | "none" => "low",
+            other => other,
+        }
+    } else {
+        variant.as_str()
+    };
+    matches!(clamped, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        .then(|| opencode_ai::ReasoningEffort::from(clamped))
+}
+
 fn session_model(svc: &SessionService, session: &Value) -> (String, String) {
     let provider = session
         .pointer("/model/providerID")
@@ -2390,6 +2429,33 @@ fn set_time(message: &mut Value, key: &str, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variant_reasoning_effort_maps_and_clamps_for_apix() {
+        let apix = Some("https://apixx.playersito.cat/v1");
+        assert_eq!(
+            reasoning_effort_for("low", apix).map(|effort| effort.as_str().to_owned()),
+            Some("low".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for("max", apix).map(|effort| effort.as_str().to_owned()),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for("xhigh", apix).map(|effort| effort.as_str().to_owned()),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for("minimal", apix).map(|effort| effort.as_str().to_owned()),
+            Some("low".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for("max", Some("https://api.example.com/v1"))
+                .map(|effort| effort.as_str().to_owned()),
+            Some("max".to_string())
+        );
+        assert_eq!(reasoning_effort_for("default", apix), None);
+    }
 
     #[test]
     fn finish_reasons_map_to_wire_strings() {

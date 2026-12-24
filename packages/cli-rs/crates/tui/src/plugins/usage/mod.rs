@@ -114,7 +114,7 @@ impl Live {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum OverlayState {
     None,
     Tooltip {
@@ -822,41 +822,48 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
             if suffix != "title" && suffix != "model" && suffix != "id" {
                 return;
             }
+            let mut changed = false;
             if *inside {
-                let state = shared.borrow();
-                let Some(child) = state.subs.get(id) else { return };
-                let kind = if suffix == "id" { view::TooltipKind::Id } else { view::TooltipKind::Title };
-                let title = model::child_title(child);
-                let agent = model::sub_agent_name(child);
-                let (width, height) = tooltip_size(
-                    kind.clone(),
-                    &title,
-                    &agent,
-                    &child.id,
-                    &child.model,
-                    &child.variant,
-                    state.config.display.agent_popup_style,
-                );
-                let data = OverlayState::Tooltip {
-                    kind,
-                    title,
-                    agent,
-                    session_id: child.id.clone(),
-                    model: child.model.clone(),
-                    provider_id: child.provider_id.clone(),
-                    variant: child.variant.clone(),
-                    width,
+                let data = {
+                    let state = shared.borrow();
+                    let Some(child) = state.subs.get(id) else { return };
+                    let kind = if suffix == "id" { view::TooltipKind::Id } else { view::TooltipKind::Title };
+                    let title = model::child_title(child);
+                    let agent = model::sub_agent_name(child);
+                    let (width, height) = tooltip_size(
+                        kind.clone(),
+                        &title,
+                        &agent,
+                        &child.id,
+                        &child.model,
+                        &child.variant,
+                        state.config.display.agent_popup_style,
+                    );
+                    let data = OverlayState::Tooltip {
+                        kind,
+                        title,
+                        agent,
+                        session_id: child.id.clone(),
+                        model: child.model.clone(),
+                        provider_id: child.provider_id.clone(),
+                        variant: child.variant.clone(),
+                        width,
+                    };
+                    (data, width, height)
                 };
-                let popup = state.config.display.agent_popup_style;
-                drop(state);
-                shared.borrow_mut().overlay = data;
-                host.overlay(Overlay {
-                    surface: TOOLTIP.to_owned(),
-                    anchor: Anchor::Node { node: node.clone() },
-                    width,
-                    height,
-                });
-                let _ = popup;
+                let (data, width, height) = data;
+                // Moving within the same row (title/model/id, repeated hover or a redraw) must not close and
+                // reopen the overlay: that flickers and makes the host feel busy under the pointer.
+                if shared.borrow().overlay != data {
+                    shared.borrow_mut().overlay = data;
+                    host.overlay(Overlay {
+                        surface: TOOLTIP.to_owned(),
+                        anchor: Anchor::Node { node: node.clone() },
+                        width,
+                        height,
+                    });
+                    changed = true;
+                }
             } else {
                 let tooltip = match shared.borrow().overlay.clone() {
                     OverlayState::Tooltip { session_id, kind, .. } => Some((session_id, kind)),
@@ -871,10 +878,11 @@ fn handle_panel_event(host: &dyn abi::Host, event: &Event, shared: &Rc<RefCell<S
                     if same {
                         shared.borrow_mut().overlay = OverlayState::None;
                         host.close_overlay(TOOLTIP);
+                        changed = true;
                     }
                 }
             }
-            if let Some(waker) = waker {
+            if changed && let Some(waker) = waker {
                 waker.wake();
             }
         }
@@ -1000,6 +1008,7 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
         return hidden(ROOT);
     };
     let changed = &cx.input.changed;
+    let full = cx.input.full;
     let now_instant = Instant::now();
     let mut cached_render = false;
     let mut ttl_only = false;
@@ -1038,7 +1047,7 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             state.subs_dirty = true;
             state.children_all_dirty = true;
         }
-        if changed.all {
+        if changed.all || full {
             state.dirty = true;
             state.subs_dirty = true;
             state.children_all_dirty = true;
@@ -1079,14 +1088,17 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
         if family_changed {
             state.subs_dirty = true;
         }
-        need_subs = state.subs_dirty || switched || config_changed || state.sub_agents_root != session;
+        if full {
+            force_compute = true;
+        }
+        need_subs = full || state.subs_dirty || switched || config_changed || state.sub_agents_root != session;
         if need_subs {
             state.dirty = true;
         }
         let throttle = state.config.display.update_throttle_ms.max(0.0) as u64;
         let elapsed =
             state.last_compute.map(|at| now_instant.duration_since(at).as_millis() as u64).unwrap_or(u64::MAX);
-        if !state.dirty && !switched && !config_changed {
+        if !full && !state.dirty && !switched && !config_changed {
             if state.ttl_active && elapsed >= 1000 && state.cached_usage.is_some() && !changed.local && !changed.size {
                 ttl_only = true;
                 state.last_compute = Some(now_instant);
@@ -1106,7 +1118,8 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             }
         }
         if !ttl_only && !cached_render {
-            if state.dirty && elapsed < throttle && !changed.all && !switched && !force_compute && throttle > 0 {
+            if state.dirty && elapsed < throttle && !changed.all && !full && !switched && !force_compute && throttle > 0
+            {
                 // Defer heavy recompute; the ticker wakes us when the window passes.
                 let deadline = state.last_compute.map(|at| at + Duration::from_millis(throttle));
                 if let Some(ticker) = &state.ticker {
@@ -1135,7 +1148,9 @@ fn render_panel(cx: &mut View<'_>, shared: &Rc<RefCell<Shared>>) -> Node {
             });
             (usage, folds, config, cache_ttl)
         };
-        let Some(usage) = usage else { return kept(ROOT) };
+        let Some(usage) = usage else {
+            return if full { hidden(ROOT) } else { kept(ROOT) };
+        };
         let width = if cx.input.width > 0 { cx.input.width } else { model::DEFAULT_PANEL_WIDTH as u16 };
         let node = view::panel(&view::ViewInput {
             usage: &usage,

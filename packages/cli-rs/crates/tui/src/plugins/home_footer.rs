@@ -15,12 +15,12 @@ const ROOT: &str = "footer";
 fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     setup.surface(Surface::new("footer", Place::Slot(Placement::append(slot::HOME_FOOTER)), |cx| {
         let changed = &cx.input.changed;
-        if !(changed.all || changed.size || changed.local || !changed.locations.is_empty()) {
+        if !cx.input.full && !(changed.all || changed.size || changed.local || !changed.locations.is_empty()) {
             return kept(ROOT);
         }
         let read = cx.read;
         let info = read.info();
-        if !(changed.all || changed.size || changed.local || changed.location(&info.location)) {
+        if !cx.input.full && !(changed.all || changed.size || changed.local || changed.location(&info.location)) {
             return kept(ROOT);
         }
         let (width, height) = info.size;

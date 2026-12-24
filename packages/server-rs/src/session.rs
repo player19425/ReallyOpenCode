@@ -1151,6 +1151,26 @@ impl SessionService {
     pub async fn stop_tree(&self, id: &str, reason: &str) -> ApiResult<bool> {
         self.load_session(id)?;
         let mut descendants = self.db.descendant_ids(id)?;
+        if let Some(legacy) = &self.legacy {
+            let mut queue = vec![id.to_string()];
+            while let Some(current) = queue.pop() {
+                let children = legacy.list_sessions(
+                    &SessionFilter {
+                        parent_id: Some(Some(current)),
+                        ..Default::default()
+                    },
+                    &self.config.directory(),
+                );
+                for child in children {
+                    if let Some(child_id) = child.get("id").and_then(Value::as_str)
+                        && !descendants.iter().any(|known| known == child_id)
+                    {
+                        descendants.push(child_id.to_string());
+                        queue.push(child_id.to_string());
+                    }
+                }
+            }
+        }
         descendants.push(id.to_string());
         // Stop tracking background jobs before interrupting children so their watchers cannot
         // deliver late reports; stop-tree cancellation is quiet by contract.
@@ -2843,6 +2863,27 @@ mod tests {
                 .iter()
                 .all(|session| session["id"] != "ses_legacy_a")
         );
+    }
+
+    #[tokio::test]
+    async fn stopping_clean_or_legacy_sessions_still_emits_idle_status() {
+        let fixture = legacy_fixture();
+        let service = service_with_legacy(&fixture, Store::open_memory().unwrap());
+        let mut events = service.events.subscribe();
+        // Legacy parent + child are not native rows, so there is nothing in the native store to clean.
+        service.stop_tree("ses_legacy_a", "user").await.unwrap();
+        let mut idle = HashSet::new();
+        while let Ok(raw) = events.try_recv() {
+            if let Ok(event) = serde_json::from_str::<Value>(&raw)
+                && event.get("type").and_then(Value::as_str) == Some("session.status")
+                && event.pointer("/data/status/type").and_then(Value::as_str) == Some("idle")
+                && let Some(id) = event.pointer("/data/sessionID").and_then(Value::as_str)
+            {
+                idle.insert(id.to_string());
+            }
+        }
+        assert!(idle.contains("ses_legacy_a"));
+        assert!(idle.contains("ses_legacy_b"));
     }
 
     #[tokio::test]

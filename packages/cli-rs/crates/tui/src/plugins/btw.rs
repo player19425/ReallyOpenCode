@@ -49,7 +49,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     // The spinner shows what the plugin's own state holds: its handlers' work (`woken`).
     let spinner = Surface::new("spinner", Place::Slot(Placement::append(slot::PROMPT_FOOTER_STATUS)), move |cx| {
         let changed = &cx.input.changed;
-        if !(changed.all || changed.woken) {
+        if !cx.input.full && !(changed.all || changed.woken) {
             return kept(SPINNER);
         }
         match shown.pending.borrow().is_empty() {

@@ -30,7 +30,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         // A fresh read keeps the usage it read at the tail, while the transcript is away from it.
         let last = recent(&mut last, |last| last.session == session, || Last::new(session));
         let model = last.update(cx.read, changed, fresh);
-        if !fresh && last.shown == Some(model) {
+        if !cx.input.full && !fresh && last.shown == Some(model) {
             return kept(ROOT);
         }
         last.shown = Some(model);

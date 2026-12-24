@@ -69,8 +69,9 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
         let glyphs = Glyphs::read(read);
         let mut mounts = mounts.borrow_mut();
         let (footer, pies) = mounts.entry(cx.mount.clone()).or_default();
+        let full = cx.input.full;
         let mut pie = |percent, hovered| Pies::sync(pies, cx, glyphs, percent, hovered);
-        footer.render(read, surface, &shown, &open, tip.get(), &mut pie)
+        footer.render(read, surface, full, &shown, &open, tip.get(), &mut pie)
     })
     .mounts()
     .on({
@@ -99,7 +100,7 @@ fn setup(setup: &mut abi::Setup) -> Result<(), String> {
     // Learns where the sidebar shows, so the indicator does not repeat its numbers; it draws nothing.
     let waker = setup.waker();
     let probe = Surface::new("sidebar", Place::Slot(Placement::append(slot::SIDEBAR_CONTENT)), |cx| {
-        match cx.input.changed.all {
+        match cx.input.changed.all || cx.input.full {
             true => hidden(PROBE),
             false => kept(PROBE),
         }
@@ -236,10 +237,12 @@ struct Keys {
 }
 
 impl Footer {
+    #[allow(clippy::too_many_arguments)]
     fn render(
         &mut self,
         read: &dyn abi::Read,
         surface: &SurfaceInput,
+        full: bool,
         goals: &Goals,
         sidebars: &Sidebars,
         hovered: bool,
@@ -337,7 +340,7 @@ impl Footer {
             },
             pie: pie(self.printed.and_then(|snapshot| snapshot.usage?.percent), hovered),
         };
-        if !fresh && self.shown.as_ref() == Some(&model) {
+        if !full && !fresh && self.shown.as_ref() == Some(&model) {
             return kept(ROOT);
         }
         let node = view(&model, input.session_id.as_deref().unwrap_or_default());

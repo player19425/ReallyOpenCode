@@ -43,7 +43,7 @@ pub struct ViewInput<'a> {
 }
 
 /// Tooltip overlay node (for the hover/agent tooltip surface) or context-menu overlay node.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TooltipKind {
     Title,
     Id,

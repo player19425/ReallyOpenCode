@@ -211,12 +211,18 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+/// Release version: `OPENCODE_VERSION` at build time when set, else the crate version.
+const VERSION: &str = match option_env!("OPENCODE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 fn print_help() {
     println!(
         "opencode-server {}\n\nThe ReallyOpenCode native server (HTTP API + session runner).\n\n\
 Usage:\n  opencode-server [serve] [options]\n\n\
 Options:\n  --hostname <host>     Interface to bind (default 127.0.0.1)\n  --port <port>         Port to bind; 0 picks a free port (default 0)\n  --password <password> Basic-auth password for user \"opencode\" (or OPENCODE_PASSWORD)\n  --directory <path>    Working directory (default current directory)\n  --database <path>     SQLite database path (default under the data directory)\n  --ephemeral           Keep all sessions, messages, events and jobs in RAM; nothing is written to disk and it disappears on exit (or OPENCODE_NATIVE_EPHEMERAL=1)\n  --stdio               Print one ready line ({{\"url\": ...}}) and stop when stdin closes\n  --service             Run as the registered background service\n  --cors <origin...>    Accepted for CLI compatibility\n  -h, --help            Show this help\n  -v, --version         Print version",
-        env!("CARGO_PKG_VERSION")
+        VERSION
     );
 }
 
@@ -281,7 +287,7 @@ fn prepare_service(args: &Args) -> ServicePlan {
     let version = std::env::var("OPENCODE_VERSION")
         .ok()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .unwrap_or_else(|| VERSION.to_string());
     ServicePlan {
         paths,
         registration_file,
@@ -305,7 +311,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.version {
-        println!("opencode-server {}", env!("CARGO_PKG_VERSION"));
+        println!("opencode-server {}", VERSION);
         return ExitCode::SUCCESS;
     }
 

@@ -252,7 +252,7 @@ impl JobService {
                 }
             }
         }
-        if sessions.session_exists(&child_id) {
+        if sessions.get(&child_id).is_ok() {
             let _ = sessions.stop_tree(&child_id, "user").await;
         }
 

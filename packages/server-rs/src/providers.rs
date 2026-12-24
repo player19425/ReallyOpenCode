@@ -13,7 +13,7 @@ use opencode_ai::providers::{Anthropic, Google, OpenAi, OpenAiCompatible};
 use opencode_ai::{AuthSource, Client, FreeformFormat, Model, ModelDefinition, Provider};
 use opencode_api_types::{
     IntegrationID, ModelCapabilities, ModelCost, ModelCostCache, ModelCostTier, ModelInfo,
-    ModelInfoLimit, ModelInfoStatus, ModelInfoTime, ProviderCompatibility, ProviderID,
+    ModelInfoLimit, ModelInfoStatus, ModelInfoTime, ModelVariant, ProviderCompatibility, ProviderID,
     ProviderInfo, ProviderInfoActivation, ProviderInfoExperimental, ProviderSettings,
     ToolFreeformFormat,
 };
@@ -110,6 +110,15 @@ const KNOWN_PROVIDERS: &[KnownProvider] = &[
         base_url: "https://opencode.ai/inference/openai/v1",
         kind: ProviderKind::OpenCode,
         bundled: true,
+    },
+    KnownProvider {
+        id: "apixx",
+        name: "ApiX",
+        package: "openai-compatible",
+        env: &["APIX_API_KEY", "APIX_KEY"],
+        base_url: "https://apixx.playersito.cat/v1",
+        kind: ProviderKind::OpenAiCompatible,
+        bundled: false,
     },
     KnownProvider {
         id: "openrouter",
@@ -1564,6 +1573,22 @@ fn model_info_value(
     let cost = config_cost(model_cfg)
         .or_else(|| resolved.and_then(cost_from_model))
         .unwrap_or_default();
+    // Model variants configured for the model (for example ApiX reasoning levels low/medium/high).
+    let variants: Vec<ModelVariant> = model_cfg
+        .and_then(|value| value.get("variants"))
+        .and_then(Value::as_object)
+        .map(|variants| {
+            variants
+                .keys()
+                .map(|id| ModelVariant {
+                    id: id.clone(),
+                    settings: None,
+                    headers: None,
+                    body: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let info = ModelInfo {
         id: model_id.to_string(),
         model_id: model_id.to_string(),
@@ -1582,7 +1607,7 @@ fn model_info_value(
         headers: None,
         body: None,
         capabilities,
-        variants: Vec::new(),
+        variants,
         experimental: None,
         time: ModelInfoTime {
             released: release_timestamp(model_cfg),

@@ -8,6 +8,7 @@ use opencode_api::generated::{
     ConnectionCredentialInfo, ConnectionInfo, CredentialID, IntegrationID, IntegrationInfo, ProviderInfo,
     ProviderInfoActivation,
 };
+use opencode_api::transport::http_client;
 use opencode_local::jsonc::{self, Segment};
 use opencode_store::Catalog;
 use opencode_tui_ui::dialog::{DIALOG_INSET, DIALOG_LIST_INSET, DialogCx, HeaderProps, header, layout_view};
@@ -394,6 +395,7 @@ struct CustomEntry {
     base_url: String,
     models: Vec<String>,
     has_api_key: bool,
+    api_key: Option<String>,
 }
 
 fn load_custom_entries(local: &Local) -> Vec<CustomEntry> {
@@ -437,15 +439,26 @@ fn custom_entry(id: &str, map: ConfigMap, value: &Value) -> CustomEntry {
         .and_then(Value::as_object)
         .map(|models| models.keys().cloned().collect())
         .unwrap_or_default();
-    let has_api_key =
-        ["settings", "options"].iter().filter_map(|key| value.get(*key)).chain(std::iter::once(value)).any(
-            |container| {
-                ["apiKey", "api_key", "key"]
-                    .iter()
-                    .any(|key| container.get(*key).and_then(Value::as_str).is_some_and(|key| !key.is_empty()))
-            },
-        );
-    CustomEntry { id: id.to_owned(), map, name, base_url: base_url_of(value), models, has_api_key }
+    let api_key = ["settings", "options"]
+        .iter()
+        .filter_map(|key| value.get(*key))
+        .chain(std::iter::once(value))
+        .find_map(|container| {
+            ["apiKey", "api_key", "key"].iter().find_map(|key| {
+                container.get(*key).and_then(Value::as_str).map(str::trim).filter(|key| !key.is_empty()).map(str::to_owned)
+            })
+        })
+        .or_else(|| {
+            value
+                .get("env")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find_map(|name| std::env::var(name).ok().filter(|key| !key.trim().is_empty()))
+        });
+    let has_api_key = api_key.is_some();
+    CustomEntry { id: id.to_owned(), map, name, base_url: base_url_of(value), models, has_api_key, api_key }
 }
 
 fn base_url_of(value: &Value) -> String {
@@ -527,6 +540,8 @@ enum DetailTarget {
 enum DetailAction {
     Accounts,
     ChooseModel,
+    RefreshModels,
+    AddModel,
     Edit,
     RemoveKey,
     RemoveCredential,
@@ -677,6 +692,21 @@ fn detail_options(state: &DetailState, theme: &Theme) -> Vec<SelectOption<Detail
         );
     }
     if is_custom {
+        let base = entry.as_ref().map(|entry| entry.base_url.clone()).unwrap_or_default();
+        if !base.is_empty() {
+            options.push(
+                SelectOption::new("Refresh models from API", DetailAction::RefreshModels)
+                    .description("Fetch the provider's model list from /models and update the config")
+                    .category("Provider")
+                    .search_text("refresh models fetch api catalog sync"),
+            );
+        }
+        options.push(
+            SelectOption::new("Add model manually…", DetailAction::AddModel)
+                .description("Type one or more model IDs to add to this provider")
+                .category("Provider")
+                .search_text("add model manual custom id"),
+        );
         options.push(
             SelectOption::new("Edit provider…", DetailAction::Edit)
                 .description("Change name, base URL, models, or replace the API key")
@@ -746,6 +776,8 @@ impl DetailState {
             DetailAction::ChooseModel => {
                 crate::dialogs::model::show(&self.local, Some(self.model_filter.clone()));
             }
+            DetailAction::RefreshModels => self.refresh_models(),
+            DetailAction::AddModel => self.add_model(),
             DetailAction::Edit => wizard_edit(&self.local, &self.provider_id),
             DetailAction::RemoveKey => self.remove_key(),
             DetailAction::RemoveCredential => self.remove_credential(),
@@ -758,6 +790,79 @@ impl DetailState {
             .as_ref()
             .and_then(|id| self.local.integration(&id.0))
             .or_else(|| self.local.integration(&self.provider_id))
+    }
+
+    fn refresh_models(self: &Rc<Self>) {
+        let Some(entry) = load_custom_entries(&self.local).into_iter().find(|entry| entry.id == self.provider_id)
+        else {
+            self.local.toasts.error(format!("Provider {} is not defined in your config", self.provider_id));
+            return;
+        };
+        if entry.base_url.trim().is_empty() {
+            self.local.toasts.error("This provider has no base URL configured");
+            return;
+        }
+        let local = self.local.clone();
+        let (id, source, base, key) =
+            (entry.id.clone(), entry.map, entry.base_url.clone(), entry.api_key.clone());
+        local.toasts.show(ToastOptions::new(Variant::Info, format!("Fetching models from {base}…")));
+        let weak = Rc::downgrade(&local);
+        local.app.spawn(
+            async move { fetch_provider_models(&base, key.as_deref()).await },
+            move |_, result| {
+                let Some(local) = weak.upgrade() else { return };
+                match result {
+                    Ok(models) => match save_provider_models(&local, &id, source, &models) {
+                        Ok(count) => {
+                            after_models_saved(local.clone(), id.clone(), format!("Updated {count} models for {id}"));
+                        }
+                        Err(error) => local.toasts.error(error),
+                    },
+                    Err(error) => local.toasts.error(format!("Model refresh failed: {error}")),
+                }
+            },
+        );
+    }
+
+    fn add_model(self: &Rc<Self>) {
+        let Some(entry) = load_custom_entries(&self.local).into_iter().find(|entry| entry.id == self.provider_id)
+        else {
+            self.local.toasts.error(format!("Provider {} is not defined in your config", self.provider_id));
+            return;
+        };
+        let local = self.local.clone();
+        let id = entry.id.clone();
+        let source = entry.map;
+        let handler: Rc<dyn Fn(&str, Rc<dyn Fn(String)>)> = Rc::new(move |input, set_error| {
+            match parse_models(input) {
+                Ok(models) => match add_provider_models(&local, &id, source, &models) {
+                    Ok(()) => {
+                        let message = if models.len() == 1 {
+                            format!("Added model {} to {id}", models[0])
+                        } else {
+                            format!("Added {} models to {id}", models.len())
+                        };
+                        let local_done = local.clone();
+                        let id_done = id.clone();
+                        refresh_catalogs_then(&local_done, move |local| {
+                            local.toasts.show(ToastOptions::new(Variant::Success, message.clone()));
+                            open_detail(&local, DetailTarget::Provider(id_done.clone()));
+                        });
+                    }
+                    Err(error) => set_error(error),
+                },
+                Err(error) => set_error(error),
+            }
+        });
+        prompt_step(
+            &self.local,
+            "Add model",
+            format!("Add model · {}", self.provider_id),
+            Some("Enter one or more model IDs, comma separated. They are added to the provider's models.".into()),
+            Some("4/glm-5.3-flash, auto".into()),
+            None,
+            handler,
+        );
     }
 
     fn remove_key(self: &Rc<Self>) {
@@ -858,6 +963,7 @@ fn after_removal(local: &Rc<Local>, generation: u64, message: String, result: Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Preset {
     OpenAiCompatible,
+    Apixx,
     OpenRouter,
     Ollama,
     LmStudio,
@@ -865,13 +971,21 @@ enum Preset {
     LiteLlm,
 }
 
-const PRESETS: [Preset; 6] =
-    [Preset::OpenAiCompatible, Preset::OpenRouter, Preset::Ollama, Preset::LmStudio, Preset::Vllm, Preset::LiteLlm];
+const PRESETS: [Preset; 7] = [
+    Preset::OpenAiCompatible,
+    Preset::Apixx,
+    Preset::OpenRouter,
+    Preset::Ollama,
+    Preset::LmStudio,
+    Preset::Vllm,
+    Preset::LiteLlm,
+];
 
 impl Preset {
     fn label(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::Apixx => "ApiX",
             Self::OpenRouter => "OpenRouter",
             Self::Ollama => "Ollama",
             Self::LmStudio => "LM Studio",
@@ -883,6 +997,7 @@ impl Preset {
     fn description(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "Any endpoint that speaks the OpenAI Chat Completions API",
+            Self::Apixx => "ApiX multi-provider gateway (OpenAI Chat and Anthropic Messages)",
             Self::OpenRouter => "OpenRouter's unified model gateway",
             Self::Ollama => "Models served by a local Ollama instance",
             Self::LmStudio => "Models loaded in LM Studio's local server",
@@ -894,6 +1009,7 @@ impl Preset {
     fn base_url(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "",
+            Self::Apixx => "https://apixx.playersito.cat/v1",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
             Self::Ollama => "http://localhost:11434/v1",
             Self::LmStudio => "http://localhost:1234/v1",
@@ -905,6 +1021,7 @@ impl Preset {
     fn models_placeholder(self) -> &'static str {
         match self {
             Self::OpenAiCompatible => "gpt-4o-mini, gpt-4.1",
+            Self::Apixx => "4/glm-5.3-flash, auto",
             Self::OpenRouter => "anthropic/claude-sonnet-4, openai/gpt-4o",
             Self::Ollama => "llama3.2:latest, qwen2.5-coder:latest",
             Self::LmStudio => "llama-3.2-3b-instruct",
@@ -1547,6 +1664,312 @@ fn merge_provider_entry(source: ConfigMap, existing: Value, name: &str, base_url
     Value::Object(object)
 }
 
+/// Fetches the provider's model catalog: OpenAI-compatible `/v1/models`, plus ApiX's richer
+/// `/apix/models/info` when the endpoint is ApiX. Returns `(id, model config)` pairs.
+async fn fetch_provider_models(base_url: &str, key: Option<&str>) -> Result<Vec<(String, Value)>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("The provider has no base URL".into());
+    }
+    let models_url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+    let mut last_error = String::new();
+    match fetch_json(&models_url, key).await {
+        Ok(value) => {
+            for (id, config) in parse_models_json(&value) {
+                by_id.insert(id, config);
+            }
+        }
+        Err(error) => last_error = error,
+    }
+    if let Some(info_url) = apix_models_info_url(base) {
+        match fetch_json(&info_url, key).await {
+            Ok(value) => {
+                for (id, config) in parse_models_json(&value) {
+                    // ApiX's info catalog carries context, prices, modalities and tool support.
+                    let merged = merge_model_config(by_id.remove(&id).unwrap_or_else(|| json!({})), &config);
+                    by_id.insert(id, merged);
+                }
+            }
+            Err(error) if by_id.is_empty() => last_error = error,
+            Err(_) => {}
+        }
+    }
+    if by_id.is_empty() {
+        return Err(if last_error.is_empty() { "The provider returned no models".to_owned() } else { last_error });
+    }
+    let mut models: Vec<(String, Value)> = by_id.into_iter().collect();
+    models.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(models)
+}
+
+async fn fetch_json(url: &str, key: Option<&str>) -> Result<Value, String> {
+    let mut request = http_client().get(url).header("accept", "application/json");
+    if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = tokio::time::timeout(Duration::from_secs(30), opencode_api::transport::fetch(request))
+        .await
+        .map_err(|_| "request timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        let detail: String = text.chars().take(180).collect();
+        return Err(format!("HTTP {} {detail}", status.as_u16()));
+    }
+    serde_json::from_str::<Value>(&text).map_err(|error| format!("Invalid JSON: {error}"))
+}
+
+fn apix_models_info_url(base: &str) -> Option<String> {
+    let url = url::Url::parse(base).ok()?;
+    let host = url.host_str()?;
+    if !host.to_ascii_lowercase().contains("apixx.playersito.cat") {
+        return None;
+    }
+    Some(format!("{}://{}/apix/models/info", url.scheme(), host))
+}
+
+fn parse_models_json(value: &Value) -> Vec<(String, Value)> {
+    // Map form: { "models": { "id": {...} } }.
+    if let Value::Object(map) = value
+        && let Some(Value::Object(models)) = map.get("models")
+        && !models.is_empty()
+        && models
+            .values()
+            .all(|entry| entry.is_object() && entry.get("id").is_none())
+    {
+        return models
+            .iter()
+            .map(|(id, entry)| (id.clone(), catalog_model_config(id, entry)))
+            .collect();
+    }
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => match map.get("data").or_else(|| map.get("models")) {
+            Some(Value::Array(items)) => items.iter().collect(),
+            _ => vec![value],
+        },
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let (id, config) = match entry {
+            Value::String(id) => (id.clone(), json!({ "name": id })),
+            Value::Object(map) => {
+                let Some(id) = map
+                    .get("id")
+                    .or_else(|| map.get("model"))
+                    .or_else(|| map.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                (id.to_owned(), catalog_model_config(id, entry))
+            }
+            _ => continue,
+        };
+        out.push((id, config));
+    }
+    out
+}
+
+fn catalog_model_config(id: &str, entry: &Value) -> Value {
+    let mut model = serde_json::Map::new();
+    model.insert("name".into(), json!(entry.get("name").and_then(Value::as_str).unwrap_or(id)));
+    let number = |value: Option<&Value>| value.and_then(Value::as_f64);
+    let context = number(entry.get("context"))
+        .or_else(|| number(entry.get("context_length")))
+        .or_else(|| number(entry.pointer("/limit/context")))
+        .or_else(|| number(entry.pointer("/top_provider/context_length")));
+    let output = number(entry.get("max_output_tokens"))
+        .or_else(|| number(entry.get("max_completion_tokens")))
+        .or_else(|| number(entry.pointer("/limit/output")))
+        .or_else(|| number(entry.pointer("/top_provider/max_completion_tokens")));
+    if context.is_some() || output.is_some() {
+        let mut limit = serde_json::Map::new();
+        if let Some(context) = context {
+            limit.insert("context".into(), json!(context));
+            limit.insert("input".into(), json!(context));
+        }
+        if let Some(output) = output {
+            limit.insert("output".into(), json!(output));
+        }
+        model.insert("limit".into(), Value::Object(limit));
+    }
+    if let Some(reasoning) = entry
+        .get("reasoning")
+        .and_then(Value::as_bool)
+        .or_else(|| entry.pointer("/capabilities/reasoning").and_then(Value::as_bool))
+    {
+        model.insert("reasoning".into(), json!(reasoning));
+    }
+    if let Some(tools) = entry
+        .get("supports_tools")
+        .and_then(Value::as_bool)
+        .or_else(|| entry.pointer("/capabilities/tools").and_then(Value::as_bool))
+    {
+        model.insert("tool_call".into(), json!(tools));
+    }
+    let modality = |key: &str| -> Option<Vec<String>> {
+        entry
+            .get(key)
+            .or_else(|| entry.pointer(&format!("/modalities/{key}")))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .filter(|items: &Vec<String>| !items.is_empty())
+    };
+    if let (Some(input), Some(output)) = (
+        modality("input_modalities").or_else(|| modality("input")),
+        modality("output_modalities").or_else(|| modality("output")),
+    ) {
+        model.insert("modalities".into(), json!({ "input": input, "output": output }));
+    }
+    let price_in = number(entry.get("input_price_per_mtok"))
+        .or_else(|| number(entry.pointer("/pricing/prompt")))
+        .or_else(|| number(entry.pointer("/cost/input")));
+    let price_out = number(entry.get("output_price_per_mtok"))
+        .or_else(|| number(entry.pointer("/pricing/completion")))
+        .or_else(|| number(entry.pointer("/cost/output")));
+    if price_in.is_some() || price_out.is_some() {
+        model.insert(
+            "cost".into(),
+            json!({ "input": price_in.unwrap_or(0.0), "output": price_out.unwrap_or(0.0), "cache_read": 0.0, "cache_write": 0.0 }),
+        );
+    }
+    if model.get("reasoning").and_then(Value::as_bool) == Some(true) && entry.get("variants").is_none() {
+        // ApiX reasoning models accept reasoning_effort low / medium / high.
+        model.insert(
+            "variants".into(),
+            json!({
+                "default": { "thinking": "default" },
+                "low": { "thinking": "low" },
+                "medium": { "thinking": "medium" },
+                "high": { "thinking": "high" },
+            }),
+        );
+    }
+    if let Some(variants) = entry.get("variants").filter(|value| value.is_object()) {
+        model.insert("variants".into(), variants.clone());
+    }
+    Value::Object(model)
+}
+
+fn merge_model_config(mut old: Value, fetched: &Value) -> Value {
+    let (Some(target), Some(source)) = (old.as_object_mut(), fetched.as_object()) else {
+        return fetched.clone();
+    };
+    for (key, value) in source {
+        if value.is_null() && target.contains_key(key) {
+            continue;
+        }
+        // Keep hand-written reasoning variants when the catalog only offers defaults.
+        if key == "variants"
+            && target
+                .get("variants")
+                .and_then(Value::as_object)
+                .is_some_and(|variants| !variants.is_empty())
+        {
+            continue;
+        }
+        target.insert(key.clone(), value.clone());
+    }
+    old
+}
+
+fn selected_provider_object<'a>(
+    root: &'a Value,
+    id: &str,
+    source: ConfigMap,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    root.get(source.key())
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get(id))
+        .and_then(Value::as_object)
+}
+
+fn save_provider_models(
+    local: &Rc<Local>,
+    id: &str,
+    source: ConfigMap,
+    fetched: &[(String, Value)],
+) -> Result<usize, String> {
+    let (file, text) = read_config(local)?;
+    let root = jsonc::parse(&text).ok_or_else(|| format!("{} is not valid JSON", file.display()))?;
+    let existing = selected_provider_object(&root, id, source)
+        .cloned()
+        .ok_or_else(|| format!("Provider {id} is no longer defined in your config"))?;
+    let old_models = existing.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut next_models = serde_json::Map::new();
+    for (model_id, fetched_config) in fetched {
+        let old = old_models.get(model_id).cloned().unwrap_or_else(|| json!({}));
+        let mut merged = merge_model_config(old, fetched_config);
+        if merged.get("variants").is_none()
+            && let Some(old_variants) = old_models.get(model_id).and_then(|old| old.get("variants"))
+        {
+            if let Some(object) = merged.as_object_mut() {
+                object.insert("variants".into(), old_variants.clone());
+            }
+        }
+        next_models.insert(model_id.clone(), merged);
+    }
+    let mut updated = existing;
+    updated.insert("models".into(), Value::Object(next_models));
+    let path = [key_segment(source.key()), key_segment(id)];
+    let modified = modify_json(&text, &path, Some(&Value::Object(updated)))?;
+    write_config(&file, &modified)?;
+    Ok(fetched.len())
+}
+
+fn add_provider_models(
+    local: &Rc<Local>,
+    id: &str,
+    source: ConfigMap,
+    models: &[String],
+) -> Result<(), String> {
+    let (file, text) = read_config(local)?;
+    let root = jsonc::parse(&text).ok_or_else(|| format!("{} is not valid JSON", file.display()))?;
+    let existing = selected_provider_object(&root, id, source)
+        .cloned()
+        .ok_or_else(|| format!("Provider {id} is no longer defined in your config"))?;
+    let mut old_models = existing.get("models").and_then(Value::as_object).cloned().unwrap_or_default();
+    for model_id in models {
+        old_models
+            .entry(model_id.clone())
+            .or_insert_with(|| json!({ "name": model_id }));
+    }
+    let mut updated = existing;
+    updated.insert("models".into(), Value::Object(old_models));
+    let path = [key_segment(source.key()), key_segment(id)];
+    let modified = modify_json(&text, &path, Some(&Value::Object(updated)))?;
+    write_config(&file, &modified)
+}
+
+fn after_models_saved(local: Rc<Local>, id: String, message: String) {
+    let weak = Rc::downgrade(&local);
+    let client = local.client.clone();
+    local.app.spawn(
+        async move {
+            let _ = client.location_reload().await;
+        },
+        move |_, _| {
+            let Some(local) = weak.upgrade() else { return };
+            let id = id.clone();
+            let message = message.clone();
+            refresh_catalogs_then(&local, move |local| {
+                local.toasts.show(ToastOptions::new(Variant::Success, message.clone()));
+                open_detail(local, DetailTarget::Provider(id.clone()));
+            });
+        },
+    );
+}
+
 fn start_pending(local: &Rc<Local>, pending: Pending) {
     show_saving(local, &pending);
     let client = local.client.clone();
@@ -1782,6 +2205,81 @@ fn write_config_api_key(local: &Local, id: &str, key: &str) -> Result<(), String
     };
     let updated = modify_json(&text, &path, Some(&Value::String(key.to_owned())))?;
     write_config(&file, &updated)
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_model_list_and_apix_model_info() {
+        let openai = json!({
+            "object": "list",
+            "data": [
+                { "id": "auto", "object": "model" },
+                { "id": "4/glm-5.3-flash", "object": "model", "context_length": 1000000 }
+            ]
+        });
+        let parsed = parse_models_json(&openai);
+        assert_eq!(parsed.len(), 2);
+        let glm = parsed.iter().find(|(id, _)| id == "4/glm-5.3-flash").unwrap();
+        assert_eq!(glm.1["limit"]["context"], 1_000_000.0);
+
+        let apix_entry = json!({
+            "id": "2/kimi-k3",
+            "provider": "2",
+            "context": 200000,
+            "max_output_tokens": 65536,
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["text"],
+            "supports_tools": true,
+            "input_price_per_mtok": 0.15,
+            "output_price_per_mtok": 0.5,
+            "protocols": { "openai_chat": "native" }
+        });
+        let config = catalog_model_config("2/kimi-k3", &apix_entry);
+        assert_eq!(config["limit"]["context"], 200000.0);
+        assert_eq!(config["limit"]["output"], 65536.0);
+        assert_eq!(config["tool_call"], true);
+        assert_eq!(config["modalities"]["input"][1], "image");
+        assert_eq!(config["cost"]["input"], 0.15);
+        assert_eq!(config["name"], "2/kimi-k3");
+        // Reasoning models get the documented ApiX effort levels.
+        let reasoner = catalog_model_config("2/r", &json!({ "id": "2/r", "reasoning": true }));
+        for variant in ["default", "low", "medium", "high"] {
+            assert!(reasoner["variants"].get(variant).is_some(), "{variant}");
+        }
+        // The model-info URL maps both the documented host and its mirrors.
+        assert_eq!(
+            apix_models_info_url("https://apixx.playersito.cat/v1").as_deref(),
+            Some("https://apixx.playersito.cat/apix/models/info")
+        );
+        assert_eq!(
+            apix_models_info_url("https://vipp.apixx.playersito.cat/v1").as_deref(),
+            Some("https://vipp.apixx.playersito.cat/apix/models/info")
+        );
+        assert_eq!(apix_models_info_url("https://api.example.com/v1"), None);
+    }
+
+    #[test]
+    fn fetch_merge_keeps_hand_written_variants_and_metadata_is_refreshed() {
+        let old = json!({
+            "name": "Custom name",
+            "reasoning": true,
+            "variants": { "max": { "thinking": "max" } },
+            "limit": { "context": 1000 }
+        });
+        let fresh = json!({
+            "name": "2/r",
+            "reasoning": true,
+            "limit": { "context": 200000, "output": 32000 },
+            "variants": { "low": { "thinking": "low" } }
+        });
+        let merged = merge_model_config(old, &fresh);
+        assert_eq!(merged["limit"]["context"], 200000.0);
+        assert_eq!(merged["variants"]["max"]["thinking"], "max");
+        assert!(merged["variants"].get("low").is_none());
+    }
 }
 
 fn remove_custom_config(local: &Local, id: &str) -> Result<bool, String> {

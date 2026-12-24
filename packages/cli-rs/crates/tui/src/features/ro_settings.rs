@@ -31,7 +31,7 @@ pub struct Settings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SideViewSettings {
-    /// `"off"`, `"time"` (HH:MM) or `"full"` (YYYY-MM-DD HH:MM).
+    /// `"off"`, `"time"`/`"24h"` (HH:MM:SS) or `"12h"` (hh:MM:SS AM/PM). Rows older than 24 hours add the exact date.
     pub timestamps: String,
     /// Ring, percent, tokens, cost and cache line below each pane's composer.
     pub context_indicator: bool,
@@ -47,8 +47,8 @@ impl SideViewSettings {
     pub fn timestamp_mode(&self) -> TimestampMode {
         match self.timestamps.as_str() {
             "off" => TimestampMode::Off,
-            "full" => TimestampMode::Full,
-            _ => TimestampMode::Time,
+            "12h" | "12" | "h12" => TimestampMode::Clock12,
+            _ => TimestampMode::Clock24,
         }
     }
 }
@@ -56,20 +56,44 @@ impl SideViewSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimestampMode {
     Off,
-    Time,
-    Full,
+    /// 24-hour clock with seconds: `23:45:12`.
+    Clock24,
+    /// 12-hour clock with seconds and AM/PM: `11:45:12 PM`.
+    Clock12,
 }
+
+/// Over 24 hours old: the exact date is shown too.
+const DATE_AFTER_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 
 /// Formats a timestamp in the local zone for any transcript row (Side View and main chat).
 pub fn timestamp(mode: TimestampMode, ms: f64) -> Option<String> {
+    timestamp_at(mode, ms, opencode_util::time::now_ms() as f64)
+}
+
+/// [`timestamp`] with an explicit current time (tests and deterministic renders).
+pub fn timestamp_at(mode: TimestampMode, ms: f64, now: f64) -> Option<String> {
     if ms <= 0.0 || mode == TimestampMode::Off {
         return None;
     }
     let date = opencode_util::time::Zone::Local.at(ms as i64)?;
-    match mode {
-        TimestampMode::Off => None,
-        TimestampMode::Time => Some(format!("{:02}:{:02}", date.hour, date.minute)),
-        TimestampMode::Full => Some(format!("{} {:02}:{:02}", date.date, date.hour, date.minute)),
+    let clock = match mode {
+        TimestampMode::Off => return None,
+        TimestampMode::Clock24 => {
+            format!("{:02}:{:02}:{:02}", date.hour, date.minute, date.second)
+        }
+        TimestampMode::Clock12 => {
+            let hour = (date.hour % 12 + 11) % 12 + 1;
+            let meridiem = if date.hour < 12 { "AM" } else { "PM" };
+            format!("{:02}:{:02}:{:02} {meridiem}", hour, date.minute, date.second)
+        }
+    };
+    if now - ms > DATE_AFTER_MS {
+        Some(format!(
+            "{:02}/{:02}/{:04} {clock}",
+            date.date.day, date.date.month, date.date.year
+        ))
+    } else {
+        Some(clock)
     }
 }
 
@@ -197,4 +221,52 @@ pub fn is_ro(path: &[&str]) -> bool {
 /// Path relative to the ReallyOpenCode file root.
 pub fn ro_path<'a>(path: &'a [&'a str]) -> &'a [&'a str] {
     path.strip_prefix(&[NAMESPACE]).unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_use_seconds_12_or_24_hours_and_date_past_a_day() {
+        let ms = 1_700_000_000_000.0;
+        let date = opencode_util::time::Zone::Local.at(ms as i64).unwrap();
+        let clock24 = format!("{:02}:{:02}:{:02}", date.hour, date.minute, date.second);
+        let within = timestamp_at(TimestampMode::Clock24, ms, ms + 23.0 * 3600.0 * 1000.0).unwrap();
+        assert_eq!(within, clock24);
+        assert!(!within.contains('/'));
+
+        let old = timestamp_at(TimestampMode::Clock24, ms, ms + 25.0 * 3600.0 * 1000.0).unwrap();
+        assert_eq!(
+            old,
+            format!(
+                "{:02}/{:02}/{:04} {clock24}",
+                date.date.day, date.date.month, date.date.year
+            )
+        );
+
+        let hour12 = (date.hour % 12 + 11) % 12 + 1;
+        let meridiem = if date.hour < 12 { "AM" } else { "PM" };
+        let clock12 = timestamp_at(TimestampMode::Clock12, ms, ms + 1000.0).unwrap();
+        assert_eq!(
+            clock12,
+            format!(
+                "{hour12:02}:{:02}:{:02} {meridiem}",
+                date.minute, date.second
+            )
+        );
+        let old12 = timestamp_at(TimestampMode::Clock12, ms, ms + 30.0 * 3600.0 * 1000.0).unwrap();
+        assert!(old12.starts_with(&format!("{:02}/{:02}/{:04} ", date.date.day, date.date.month, date.date.year)));
+
+        assert_eq!(timestamp_at(TimestampMode::Off, ms, ms), None);
+        assert_eq!(timestamp_at(TimestampMode::Clock24, 0.0, ms), None);
+        assert_eq!(
+            SideViewSettings { timestamps: "12h".into(), context_indicator: true }.timestamp_mode(),
+            TimestampMode::Clock12
+        );
+        assert_eq!(
+            SideViewSettings { timestamps: "time".into(), context_indicator: true }.timestamp_mode(),
+            TimestampMode::Clock24
+        );
+    }
 }
