@@ -1557,7 +1557,9 @@ pub async fn fs_write(
 
 #[allow(dead_code)]
 async fn git_output(dir: &FsPath, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    crate::util::hide_console(&mut command);
+    let output = command
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -1573,7 +1575,9 @@ async fn git_output(dir: &FsPath, args: &[&str]) -> Option<String> {
 pub async fn vcs_get(State(state): State<AppState>) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let current = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        crate::util::hide_console_std(&mut command);
+        command
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(&dir)
             .output()
@@ -1587,7 +1591,9 @@ pub async fn vcs_get(State(state): State<AppState>) -> ApiResult<Response> {
     let default = tokio::task::spawn_blocking({
         let dir = state.options().directory.clone();
         move || {
-            std::process::Command::new("git")
+            let mut command = std::process::Command::new("git");
+            crate::util::hide_console_std(&mut command);
+            command
                 .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
                 .current_dir(&dir)
                 .output()
@@ -1627,7 +1633,9 @@ pub async fn vcs_base(State(state): State<AppState>) -> ApiResult<Response> {
 pub async fn vcs_status(State(state): State<AppState>) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let status = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        crate::util::hide_console_std(&mut command);
+        command
             .args(["status", "--porcelain"])
             .current_dir(&dir)
             .output()
@@ -1662,7 +1670,9 @@ pub async fn vcs_status(State(state): State<AppState>) -> ApiResult<Response> {
 pub async fn vcs_branch(State(state): State<AppState>) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let branches = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        crate::util::hide_console_std(&mut command);
+        command
             .args(["branch", "--format=%(refname:short)"])
             .current_dir(&dir)
             .output()
@@ -1692,7 +1702,9 @@ pub async fn vcs_diff(State(state): State<AppState>) -> ApiResult<Response> {
 
 pub async fn vcs_init(State(state): State<AppState>) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    crate::util::hide_console(&mut command);
+    let output = command
         .args(["init"])
         .current_dir(&dir)
         .stdin(Stdio::null())
