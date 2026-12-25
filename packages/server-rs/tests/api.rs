@@ -600,6 +600,47 @@ async fn message_list_defaults_to_newest_first_and_follows_cursors() {
     assert_eq!(users["cursor"], json!({}));
 }
 
+#[tokio::test]
+async fn catalogs_answer_the_requested_location() {
+    let server = start(None).await;
+    let requested = "C:/Users/test/legacy-project";
+    let query = format!("location[directory]={}", urlencode(requested));
+    for path in ["/api/agent", "/api/model", "/api/provider", "/api/command", "/api/skill"] {
+        let body: Value = server
+            .client
+            .get(format!("{}{path}?{query}", server.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["location"]["directory"], requested, "{path}");
+    }
+    let info: Value = server
+        .client
+        .get(format!("{}/api/location?{query}", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["directory"], requested);
+    assert!(info["project"]["id"].is_string());
+    // Without a location query the server still answers with its own directory.
+    let body: Value = server
+        .client
+        .get(format!("{}/api/agent", server.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(body["location"]["directory"], requested);
+}
+
 fn urlencode(value: &str) -> String {
     value
         .bytes()

@@ -7,7 +7,7 @@ use std::process::Stdio;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -43,6 +43,30 @@ fn encode_uri_component(input: &str) -> String {
 
 fn location(state: &AppState) -> Value {
     json!({ "directory": state.options().directory.to_string_lossy() })
+}
+
+/// The `location[directory]` (or `location`) the client asked for, if any.
+fn requested_directory(raw: &RawQuery) -> Option<String> {
+    let query = raw.0.as_deref()?;
+    url::form_urlencoded::parse(query.as_bytes()).find_map(|(key, value)| {
+        if key == "location[directory]" || key == "location" {
+            let value = value.into_owned();
+            (!value.is_empty()).then_some(value)
+        } else {
+            None
+        }
+    })
+}
+
+/// The response's `location` envelope. The native server serves one directory, but a client reading the
+/// catalogs of a session stored elsewhere (for example a legacy session whose directory uses `/` on
+/// Windows) publishes them under the directory it asked for: answer with that directory so the
+/// client's per-location store finds agents, models and commands for the session.
+fn answered_location(state: &AppState, raw: &RawQuery) -> Value {
+    match requested_directory(raw) {
+        Some(directory) => json!({ "directory": directory }),
+        None => location(state),
+    }
 }
 
 fn canonical_dir(state: &AppState) -> String {
@@ -177,10 +201,21 @@ pub async fn server_connect(
     response
 }
 
-pub async fn location_get(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn location_get(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
+    let directory = requested_directory(&raw)
+        .unwrap_or_else(|| state.options().directory.to_string_lossy().into_owned());
+    let canonical = crate::util::clean_path(
+        std::fs::canonicalize(&directory).unwrap_or_else(|_| PathBuf::from(&directory)),
+    )
+    .to_string_lossy()
+    .to_string();
     Ok(json_response(json!({
-        "directory": state.options().directory.to_string_lossy(),
-        "project": project(&state)
+        "directory": directory,
+        "project": {
+            "id": crate::config::ConfigService::project_id(FsPath::new(&canonical)),
+            "directory": canonical,
+            "canonical": canonical
+        }
     })))
 }
 
@@ -365,16 +400,17 @@ pub(crate) fn permission_value_to_rules(value: &Value) -> Option<Vec<Value>> {
     }
 }
 
-pub async fn agent_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn agent_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     state.sync_config();
     Ok(json_response(
-        json!({ "location": location(&state), "data": builtin_agents(&state) }),
+        json!({ "location": answered_location(&state, &raw), "data": builtin_agents(&state) }),
     ))
 }
 
 pub async fn agent_get(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
+    raw: RawQuery,
 ) -> ApiResult<Response> {
     state.sync_config();
     let agents = builtin_agents(&state);
@@ -383,7 +419,7 @@ pub async fn agent_get(
         .find(|a| a.get("id").and_then(Value::as_str) == Some(agent_id.as_str()))
     {
         Some(agent) => Ok(json_response(
-            json!({ "location": location(&state), "data": agent }),
+            json!({ "location": answered_location(&state, &raw), "data": agent }),
         )),
         None => Err(ApiError::not_found(
             "AgentNotFoundError",
@@ -393,14 +429,14 @@ pub async fn agent_get(
     }
 }
 
-pub async fn model_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn model_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     state.sync_config();
     Ok(json_response(
-        json!({ "location": location(&state), "data": state.providers().list_models() }),
+        json!({ "location": answered_location(&state, &raw), "data": state.providers().list_models() }),
     ))
 }
 
-pub async fn model_default(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn model_default(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     state.sync_config();
     let models = state.providers().list_models();
     let default = state
@@ -416,20 +452,21 @@ pub async fn model_default(State(state): State<AppState>) -> ApiResult<Response>
                 .cloned()
         });
     Ok(json_response(
-        json!({ "location": location(&state), "data": default }),
+        json!({ "location": answered_location(&state, &raw), "data": default }),
     ))
 }
 
-pub async fn provider_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn provider_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     state.sync_config();
     Ok(json_response(
-        json!({ "location": location(&state), "data": state.providers().list_providers() }),
+        json!({ "location": answered_location(&state, &raw), "data": state.providers().list_providers() }),
     ))
 }
 
 pub async fn provider_get(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
+    raw: RawQuery,
 ) -> ApiResult<Response> {
     state.sync_config();
     let providers = state.providers().list_providers();
@@ -438,7 +475,7 @@ pub async fn provider_get(
         .find(|p| p.get("id").and_then(Value::as_str) == Some(provider_id.as_str()))
     {
         Some(provider) => Ok(json_response(
-            json!({ "location": location(&state), "data": provider }),
+            json!({ "location": answered_location(&state, &raw), "data": provider }),
         )),
         None => Err(ApiError::not_found(
             "ProviderNotFoundError",
@@ -474,17 +511,17 @@ pub async fn config_update(State(state): State<AppState>, body: Bytes) -> ApiRes
     }
 }
 
-pub async fn command_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn command_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let data = state.commands().list();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
-pub async fn skill_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn skill_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let data = state.skills().list();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
@@ -554,15 +591,15 @@ pub async fn session_command(
     Ok(no_content())
 }
 
-pub async fn plugin_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn plugin_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
-pub async fn plugin_gui(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn plugin_gui(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
@@ -576,22 +613,23 @@ pub async fn plugin_update() -> ApiResult<Response> {
     Ok(no_content())
 }
 
-pub async fn integration_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn integration_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     state.sync_config();
     let data = crate::integrations::list(state.config(), state.credentials());
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
 pub async fn integration_get(
     State(state): State<AppState>,
     Path(integration_id): Path<String>,
+    raw: RawQuery,
 ) -> ApiResult<Response> {
     state.sync_config();
     match crate::integrations::get(state.config(), state.credentials(), &integration_id) {
         Some(integration) => Ok(json_response(
-            json!({ "location": location(&state), "data": integration }),
+            json!({ "location": answered_location(&state, &raw), "data": integration }),
         )),
         None => Err(ApiError::not_found(
             "IntegrationNotFoundError",
@@ -770,22 +808,22 @@ fn credential_error(error: crate::credential::CredentialError) -> ApiError {
     }
 }
 
-pub async fn mcp_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn mcp_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let data = state.mcp().statuses();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
-pub async fn mcp_resources(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn mcp_resources(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": { "resources": [], "templates": [] } }),
+        json!({ "location": answered_location(&state, &raw), "data": { "resources": [], "templates": [] } }),
     ))
 }
 
-pub async fn form_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn form_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
@@ -801,30 +839,30 @@ pub async fn project_update(Path(project_id): Path<String>) -> ApiResult<Respons
     .with("projectID", project_id))
 }
 
-pub async fn reference_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn reference_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
-pub async fn flag_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn flag_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": {} }),
+        json!({ "location": answered_location(&state, &raw), "data": {} }),
     ))
 }
 
-pub async fn usage_get(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn usage_get(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": {} }),
+        json!({ "location": answered_location(&state, &raw), "data": {} }),
     ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 // Permissions (location-level)
 
-pub async fn permission_requests(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn permission_requests(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": state.permissions().pending(None) }),
+        json!({ "location": answered_location(&state, &raw), "data": state.permissions().pending(None) }),
     ))
 }
 
@@ -1422,6 +1460,7 @@ fn relative_to(root: &FsPath, path: &FsPath) -> String {
 pub async fn fs_list(
     State(state): State<AppState>,
     Query(params): Query<PathParams>,
+    raw: RawQuery,
 ) -> ApiResult<Response> {
     let root = state.options().directory.clone();
     let target = match params.path.as_deref() {
@@ -1461,13 +1500,14 @@ pub async fn fs_list(
         .map(|(path, kind)| json!({ "path": path, "type": kind }))
         .collect();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
 pub async fn fs_find(
     State(state): State<AppState>,
     Query(params): Query<PathParams>,
+    raw: RawQuery,
 ) -> ApiResult<Response> {
     let root = state.options().directory.clone();
     let query = params.query.unwrap_or_default().to_lowercase();
@@ -1528,7 +1568,7 @@ pub async fn fs_find(
         .map(|(_, path, kind)| json!({ "path": path, "type": kind }))
         .collect();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
@@ -1586,6 +1626,7 @@ pub async fn fs_read(
 pub async fn fs_write(
     State(state): State<AppState>,
     Query(params): Query<PathParams>,
+    raw: RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
     let requested = params.path.unwrap_or_default();
@@ -1605,7 +1646,7 @@ pub async fn fs_write(
         .map_err(|e| ApiError::internal(format!("failed to write file: {e}")))?;
     let absolute = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     Ok(json_response(
-        json!({ "location": location(&state), "data": { "path": absolute.to_string_lossy() } }),
+        json!({ "location": answered_location(&state, &raw), "data": { "path": absolute.to_string_lossy() } }),
     ))
 }
 
@@ -1629,7 +1670,7 @@ async fn git_output(dir: &FsPath, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-pub async fn vcs_get(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn vcs_get(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let current = tokio::task::spawn_blocking(move || {
         let mut command = std::process::Command::new("git");
@@ -1677,17 +1718,17 @@ pub async fn vcs_get(State(state): State<AppState>) -> ApiResult<Response> {
     let mut info = serde_json::Map::new();
     info.insert("branch".into(), Value::Object(branch));
     Ok(json_response(
-        json!({ "location": location(&state), "data": Value::Object(info) }),
+        json!({ "location": answered_location(&state, &raw), "data": Value::Object(info) }),
     ))
 }
 
-pub async fn vcs_base(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn vcs_base(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": Value::Null }),
+        json!({ "location": answered_location(&state, &raw), "data": Value::Null }),
     ))
 }
 
-pub async fn vcs_status(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn vcs_status(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let status = tokio::task::spawn_blocking(move || {
         let mut command = std::process::Command::new("git");
@@ -1720,11 +1761,11 @@ pub async fn vcs_status(State(state): State<AppState>) -> ApiResult<Response> {
         })
         .collect();
     Ok(json_response(
-        json!({ "location": location(&state), "data": data }),
+        json!({ "location": answered_location(&state, &raw), "data": data }),
     ))
 }
 
-pub async fn vcs_branch(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn vcs_branch(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     let dir = state.options().directory.clone();
     let branches = tokio::task::spawn_blocking(move || {
         let mut command = std::process::Command::new("git");
@@ -1747,13 +1788,13 @@ pub async fn vcs_branch(State(state): State<AppState>) -> ApiResult<Response> {
     .await
     .unwrap_or_default();
     Ok(json_response(
-        json!({ "location": location(&state), "data": branches }),
+        json!({ "location": answered_location(&state, &raw), "data": branches }),
     ))
 }
 
-pub async fn vcs_diff(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn vcs_diff(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
@@ -1793,9 +1834,9 @@ pub async fn worktree_refresh() -> ApiResult<Response> {
     Ok(no_content())
 }
 
-pub async fn shell_list(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn shell_list(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
@@ -1866,27 +1907,27 @@ pub async fn experimental_client_mcp_token() -> ApiResult<Response> {
     ))
 }
 
-pub async fn debug_location(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn debug_location(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": {} }),
+        json!({ "location": answered_location(&state, &raw), "data": {} }),
     ))
 }
 
-pub async fn websearch_provider(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn websearch_provider(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": [] }),
+        json!({ "location": answered_location(&state, &raw), "data": [] }),
     ))
 }
 
-pub async fn experimental_flag(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn experimental_flag(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": {} }),
+        json!({ "location": answered_location(&state, &raw), "data": {} }),
     ))
 }
 
-pub async fn usage_limits(State(state): State<AppState>) -> ApiResult<Response> {
+pub async fn usage_limits(State(state): State<AppState>, raw: RawQuery) -> ApiResult<Response> {
     Ok(json_response(
-        json!({ "location": location(&state), "data": {} }),
+        json!({ "location": answered_location(&state, &raw), "data": {} }),
     ))
 }
 

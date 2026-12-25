@@ -188,7 +188,7 @@ struct Model {
     glyphs: Glyphs,
     /// The pixel ring of the context's percent, in place of the ring's glyph, and the rings decoded ahead.
     pie: Shown,
-    /// Short server badge (`Rust 0.2.1` / `TS 2.5.1`) and its semantic color token.
+    /// Short server badge (`Rust 0.2.3` / `TS 2.5.1`) and its semantic color token.
     server: Option<String>,
     server_color: &'static str,
 }
@@ -396,7 +396,9 @@ fn view(model: &Model, session: &str) -> Node {
         .map(|(label, _)| 2 + string_width(label))
         .or_else(|| model.status_label.as_ref().map(|label| 2 + string_width(label)))
         .unwrap_or(0);
-    let server = model.server.as_ref().filter(|_| model.width >= 70);
+    // One badge per screen, in its bottom-right corner: the home status bar and the sidebar footer
+    // already show the server, so the prompt footer only carries it when neither is there.
+    let server = model.server.as_ref().filter(|_| model.width >= 70 && !model.home && !model.sidebar);
     let server_width = server.map_or(0, |label| string_width(label) + 2);
     let budget = room(model.width)
         .saturating_sub(if live_width > 0 { live_width + 2 } else { 0 })
