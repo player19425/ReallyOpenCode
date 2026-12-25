@@ -439,12 +439,76 @@ pub(crate) fn sync_statuses(tui: &Tui, changes: &Changes) -> bool {
     let open = tui.tabs.tabs(tui);
     let mut statuses = tui.tabs.statuses.borrow_mut();
     statuses.retain(|session, _| open.iter().any(|tab| tab.session_id == *session));
-    tui.data.read(|state| {
+    let mut notes: Vec<(String, String, &'static str)> = Vec::new();
+    let changed = tui.data.read(|state| {
         open.iter().fold(false, |changed, tab| {
+            let previous = statuses.get(&tab.session_id).copied();
             let next = status(state, &tab.session_id, 0);
+            if let Some(previous) = previous
+                && previous != next
+            {
+                let title = state
+                    .session(&SessionID(tab.session_id.clone()))
+                    .and_then(|session| session.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| tab.session_id.clone());
+                if previous.attention.is_none() && next.attention.is_some() {
+                    let kind = match next.attention {
+                        Some(Attention::Permission) => "permission",
+                        Some(Attention::Question) => "question",
+                        None => "attention",
+                    };
+                    notes.push((title.clone(), format!("{title} necesita tu atención"), kind));
+                } else if previous.busy && !next.busy {
+                    if next.unread == Some(Unread::Error) {
+                        notes.push((title.clone(), format!("{title} terminó con error"), "error"));
+                    } else {
+                        notes.push((title.clone(), format!("{title} ha terminado"), "done"));
+                    }
+                }
+            }
             changed | (statuses.insert(tab.session_id.clone(), next) != Some(next))
         })
-    })
+    });
+    drop(statuses);
+    let notifications = tui
+        .settings
+        .info()
+        .attention
+        .as_ref()
+        .and_then(|attention| attention.notifications)
+        .unwrap_or(false);
+    if notifications {
+        for (title, message, kind) in notes {
+            tui.toasts.show(
+                ToastOptions::new(
+                    if kind == "error" { Variant::Error } else { Variant::Info },
+                    message.clone(),
+                )
+                .title(title.clone())
+                .duration(Duration::from_millis(6000)),
+            );
+            let sound = match kind {
+                "question" | "permission" => opencode_local::cli_config::AttentionSoundName::Question,
+                "error" => opencode_local::cli_config::AttentionSoundName::Error,
+                _ => opencode_local::cli_config::AttentionSoundName::Done,
+            };
+            let _ = crate::features::attention::notify::notify(
+                tui,
+                &crate::features::attention::notify::Request {
+                    title: Some(title),
+                    message,
+                    notification: Some(crate::features::attention::focus::When::Blurred),
+                    sound: Some(crate::features::attention::notify::Sound {
+                        name: sound,
+                        when: crate::features::attention::focus::When::Blurred,
+                        volume: None,
+                    }),
+                },
+            );
+        }
+    }
+    changed
 }
 
 /// Prefetch tab families and location metadata when tabs change or the connection returns.

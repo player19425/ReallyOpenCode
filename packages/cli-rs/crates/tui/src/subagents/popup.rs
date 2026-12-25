@@ -1007,7 +1007,10 @@ impl Popup {
                 let marker = if focused { foreground } else { theme.text.formfield.selected };
                 spans.push(Span::styled("▪ ", Style::new().fg(marker)));
             }
-            spans.push(Span::raw("  ".repeat(row.depth)));
+            if row.depth > 0 {
+                let prefix = format!("{}├─ ", "│ ".repeat(row.depth.saturating_sub(1)));
+                spans.push(Span::styled(prefix, Style::new().fg(theme.text.muted)));
+            }
             if let Some(glyph) = row.glyph {
                 let placeholder = if glyph == Glyph::Working
                     && let Some((sprites, phase, neutral, bg, target)) = &kitty
