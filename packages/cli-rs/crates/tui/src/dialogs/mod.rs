@@ -22,6 +22,7 @@ pub mod pending_steer;
 pub mod provider;
 pub mod queued;
 pub mod rename;
+pub mod ro_tools;
 pub mod server;
 pub mod session_list;
 pub mod settings;

@@ -747,6 +747,7 @@ pub fn mount_with(app: &App, deps: Deps, args: Args) -> Rc<Tui> {
     crate::dialogs::mcp::install(&tui);
     crate::dialogs::working_directory::install(&tui);
     crate::dialogs::theme_list::install(&tui);
+    crate::dialogs::ro_tools::install(&tui);
     crate::dialogs::status::install(&tui);
     crate::dialogs::pair::install(&tui);
     crate::dialogs::server::install(&tui);

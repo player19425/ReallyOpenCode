@@ -1649,6 +1649,20 @@ impl SessionService {
     // Transcripts / inbox / permissions
     // -------------------------------------------------------------------------------------------------
 
+    /// The full transcript of a session (native store or legacy bridge), oldest first.
+    pub fn raw_messages(&self, id: &str) -> ApiResult<Vec<Value>> {
+        if self.db.get_session(id)?.is_some() {
+            return Ok(self.db.list_messages(id)?);
+        }
+        self.load_session(id)?;
+        Ok(self
+            .legacy
+            .as_ref()
+            .filter(|_| !self.legacy_is_deleted(id))
+            .map(|legacy| legacy.messages(id))
+            .unwrap_or_default())
+    }
+
     pub fn messages(&self, id: &str, query: MessagesQuery) -> ApiResult<Value> {
         let native = self.db.get_session(id)?.is_some();
         self.load_session(id)?;

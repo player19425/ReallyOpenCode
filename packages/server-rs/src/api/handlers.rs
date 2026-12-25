@@ -2061,3 +2061,120 @@ fn _now() -> f64 {
 fn _map() -> HashMap<String, String> {
     HashMap::new()
 }
+
+// ---- convertback & storage -------------------------------------------------
+
+pub async fn session_convertback(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    let overwrite = value.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let drop_native = value.get("dropNative").and_then(Value::as_bool).unwrap_or(true);
+    let session = state.sessions().get(&session_id)?;
+    let messages = state.sessions().raw_messages(&session_id)?;
+    let result = crate::convert::convertback(&session, &messages, overwrite).map_err(|err| {
+        if let Some(rest) = err.strip_prefix("EXISTS: ") {
+            ApiError::conflict(rest.to_string())
+        } else {
+            ApiError::bad_request(err)
+        }
+    })?;
+    if drop_native && state.db().get_session(&session_id)?.is_some() {
+        state.db().delete_session_tree(&session_id)?;
+    }
+    Ok(json_response(json!({ "data": result })))
+}
+
+pub async fn storage_report(State(state): State<AppState>) -> ApiResult<Response> {
+    let native_rows = state
+        .db()
+        .storage_rows()
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let legacy = crate::convert::legacy_storage().unwrap_or_else(|_| json!({"bytes": 0, "sessions": []}));
+    let mut map = std::collections::BTreeMap::<String, Value>::new();
+    for row in legacy["sessions"].as_array().cloned().unwrap_or_default() {
+        if let Some(id) = row.get("id").and_then(Value::as_str) {
+            map.insert(id.to_owned(), row);
+        }
+    }
+    for mut row in native_rows {
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let native_bytes = row.get("messageBytes").and_then(Value::as_i64).unwrap_or(0)
+            + row.get("eventBytes").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(existing) = map.get_mut(&id) {
+            existing["source"] = json!("both");
+            existing["nativeBytes"] = json!(native_bytes);
+        } else {
+            row["source"] = json!("native");
+            row["nativeBytes"] = json!(native_bytes);
+            map.insert(id, row);
+        }
+    }
+    let mut sessions: Vec<Value> = map.into_values().collect();
+    sessions.sort_by(|a, b| {
+        let updated = |v: &Value| {
+            v.get("updated")
+                .and_then(|value| value.as_f64().or_else(|| value.as_i64().map(|n| n as f64)))
+                .unwrap_or(0.0)
+        };
+        updated(b).total_cmp(&updated(a))
+    });
+    let native_db = state
+        .options()
+        .database
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    Ok(json_response(json!({
+        "data": {
+            "summary": { "legacyBytes": legacy["bytes"], "nativeBytes": native_db },
+            "sessions": sessions
+        }
+    })))
+}
+
+pub async fn storage_delete(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let ids: Vec<String> = value
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return Err(ApiError::bad_request("Missing ids"));
+    }
+    let scope = value.get("scope").and_then(Value::as_str).unwrap_or("native");
+    let mut native_deleted = 0usize;
+    let mut legacy_deleted = 0usize;
+    if scope == "native" || scope == "both" {
+        for id in &ids {
+            if let Some(session) = state.db().get_session(id)? {
+                let messages = state.db().list_messages(id)?;
+                let _ = crate::convert::backup(
+                    &format!("storage-native-{id}-{}.json", now_ms() as i64),
+                    &json!({ "session": session, "messages": messages }),
+                );
+                native_deleted += state.db().delete_session_tree(id)?.len();
+            }
+        }
+    }
+    if scope == "legacy" || scope == "both" {
+        let result = crate::convert::legacy_delete(&ids).map_err(ApiError::bad_request)?;
+        legacy_deleted = result.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize;
+    }
+    Ok(json_response(json!({
+        "data": { "nativeDeleted": native_deleted, "legacyDeleted": legacy_deleted }
+    })))
+}

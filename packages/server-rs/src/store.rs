@@ -576,6 +576,31 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes a session and every descendant session in its subagent tree, returning the removed ids.
+    pub fn delete_session_tree(&self, id: &str) -> Result<Vec<String>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT id FROM sessions WHERE id = ?1
+                    UNION
+                    SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+                 ) SELECT id FROM tree",
+            )?;
+            let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for session_id in &ids {
+            tx.execute("DELETE FROM messages WHERE session_id = ?1", [session_id])?;
+            tx.execute("DELETE FROM inbox WHERE session_id = ?1", [session_id])?;
+            tx.execute("DELETE FROM session_events WHERE session_id = ?1", [session_id])?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     pub fn delete_message(&self, session_id: &str, id: &str) -> Result<bool> {
         let conn = self.lock();
         let removed = conn.execute(

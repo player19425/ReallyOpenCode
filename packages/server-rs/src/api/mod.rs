@@ -202,6 +202,12 @@ pub fn router(state: AppState) -> Router {
             post(extra::session_import),
         )
         .route("/api/experimental/session/stats", get(extra::session_stats))
+        .route("/api/experimental/storage", get(handlers::storage_report))
+        .route("/api/experimental/storage/delete", post(handlers::storage_delete))
+        .route(
+            "/api/experimental/session/{sessionID}/convertback",
+            post(handlers::session_convertback),
+        )
         .route("/api/experimental/generate/image", post(extra::generate_image))
         .route(
             "/api/experimental/migration/v1",
