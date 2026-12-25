@@ -37,6 +37,8 @@ const RING_STYLE: &str = "session.context_ring";
 const NARROW: u16 = 60;
 /// The setting that shows the session's cost beside the tokens.
 const COST: &str = "session.footer_cost";
+/// The setting that shows or completely hides the context usage indicator.
+const USAGE: &str = "session.footer_usage";
 /// The indicator's node, whose hover shows its numbers in words.
 const INDICATOR: &str = "indicator";
 /// What the host answers with the surface a subagent's strip draws on, where the footer mounts on a child.
@@ -182,6 +184,10 @@ struct Model {
     sidebar: bool,
     /// The user chose to see the session's cost beside the tokens.
     cost: bool,
+    /// Whether the context usage indicator is shown at all (`session.footer_usage`).
+    usage_on: bool,
+    /// Number of assistant turns in the session.
+    turns: usize,
     /// The pointer is on the indicator, which then says its numbers in words.
     hovered: bool,
     /// How the ring is drawn.
@@ -328,6 +334,8 @@ impl Footer {
             sidebar: input.session_id.as_ref().is_some_and(|session| sidebars.borrow().contains(session))
                 && read.plugin_active(CONTEXT),
             cost: read.setting(COST) == Some(serde_json::Value::Bool(true)),
+            usage_on: read.setting(USAGE) != Some(serde_json::Value::Bool(false)),
+            turns: self.printed.map_or(0, |snapshot| snapshot.turns),
             hovered,
             glyphs: match Glyphs::read(read) {
                 // The host sends the image of this percent in the ring's colour and names its id.
@@ -398,16 +406,21 @@ fn view(model: &Model, session: &str) -> Node {
         .unwrap_or(0);
     // One badge per screen, in its bottom-right corner: the home status bar and the sidebar footer
     // already show the server, so the prompt footer only carries it when neither is there.
-    let server = model.server.as_ref().filter(|_| model.width >= 70 && !model.home && !model.sidebar);
+    // The fork's server badge stays out of the prompt footer (UI parity with OpenCode); `/debug` reports it.
+    let server = model.server.as_ref().filter(|_| false);
     let server_width = server.map_or(0, |label| string_width(label) + 2);
     let budget = room(model.width)
         .saturating_sub(if live_width > 0 { live_width + 2 } else { 0 })
         .saturating_sub(if server_width > 0 { server_width + 2 } else { 0 });
     let hint_fits = commands.is_some() && hint_width <= budget;
     let usage_room = if hint_fits { budget.saturating_sub(hint_width + 2) } else { budget };
-    let numbers = model.usage.map_or_else(Vec::new, |snapshot| {
-        fitted_in(snapshot, model.width, usage_room, model.sidebar, model.cost, model.glyphs)
-    });
+    let numbers = if model.usage_on {
+        model.usage.map_or_else(Vec::new, |snapshot| {
+            fitted_in(snapshot, model.width, usage_room, model.sidebar, model.cost, model.glyphs)
+        })
+    } else {
+        Vec::new()
+    };
     let usage = !numbers.is_empty();
     let shortcuts = if model.home { model.hints && model.width >= 44 } else { hint_fits };
     let details = model.prompt.show_details;
@@ -524,7 +537,7 @@ fn fitted_in(snapshot: Snapshot, width: u16, room: usize, sidebar: bool, show_co
     [Detail::Cost, Detail::Tokens, Detail::Percent, Detail::Ring]
         .into_iter()
         .filter(|detail| *detail <= first && (!sidebar || *detail == Detail::Ring))
-        .map(|detail| indicator(snapshot.usage, cost, detail, glyphs))
+        .map(|detail| indicator(snapshot.usage, snapshot.turns, cost, detail, glyphs))
         .find(fits)
         .unwrap_or_default()
 }
@@ -535,33 +548,45 @@ fn room(width: u16) -> usize {
     (width - (width / 2).min(28)) as usize
 }
 
-/// The usage up to `detail`: the ring, then `429k $3.1k`, with the percent before them once the context nears full:
-/// `◕ 86% 172k $3.1k`. The spans without a role take the indicator's colour.
-fn indicator(usage: Option<Usage>, cost: f64, detail: Detail, glyphs: Glyphs) -> Vec<Span> {
-    let percent = usage.and_then(|usage| usage.percent);
-    let ring = percent.map(|percent| glyphs.ring(percent));
-    let lead = percent
-        .filter(|_| detail >= Detail::Percent)
-        .and_then(|percent| Some(Span::new(format!("{percent}%")).fg(role(percent)?)));
-    let tokens = usage.filter(|_| detail >= Detail::Tokens).map(|usage| compact(usage.tokens));
-    let figures: Vec<String> =
-        [tokens, (detail >= Detail::Cost && cost.is_finite() && cost > 0.0).then(|| short_money(cost))]
-            .into_iter()
-            .flatten()
-            .collect();
-    let figures = (!figures.is_empty()).then(|| Span::new(figures.join(" ")));
+/// The usage in OpenCode's footer format: `176.6K (17%)`, then `· 5 turns` and the session cost.
+fn indicator(usage: Option<Usage>, turns: usize, cost: f64, detail: Detail, _glyphs: Glyphs) -> Vec<Span> {
     let mut spans = Vec::new();
-    let mut push = |span: Option<Span>, gap: &'static str| {
-        let Some(span) = span else { return };
-        if !spans.is_empty() {
-            spans.push(Span::new(gap));
+    if detail >= Detail::Tokens
+        && let Some(usage) = usage
+    {
+        let mut text = format!("{}", compact_ts(usage.tokens));
+        if let Some(percent) = usage.percent {
+            text.push_str(&format!(" ({percent}%)"));
         }
+        let span = Span::new(text);
+        let span = usage.percent.and_then(role).map_or(span.clone(), |role| span.fg(role));
         spans.push(span);
-    };
-    push(ring, " ");
-    push(lead, " ");
-    push(figures, " ");
+    }
+    if turns > 0 {
+        if !spans.is_empty() {
+            spans.push(Span::new(" · "));
+        }
+        let plural = if turns == 1 { "" } else { "s" };
+        spans.push(Span::new(format!("{turns} turn{plural}")));
+    }
+    if detail >= Detail::Cost && cost.is_finite() && cost > 0.0 {
+        if !spans.is_empty() {
+            spans.push(Span::new(" · "));
+        }
+        spans.push(Span::new(short_money(cost)));
+    }
     spans
+}
+
+/// Token count like OpenCode: `176.6K`, `1.2M`, `980`.
+fn compact_ts(tokens: f64) -> String {
+    if tokens >= 999_500.0 {
+        format!("{:.1}M", tokens / 1_000_000.0)
+    } else if tokens >= 1_000.0 {
+        format!("{:.1}K", tokens / 1_000.0)
+    } else {
+        format!("{tokens:.0}")
+    }
 }
 
 /// A cost in at most six characters, rounded to the unit it shows: `$4.31`, `$312`, `$3.1k`, `$120k`.

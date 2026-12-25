@@ -72,7 +72,12 @@ impl Tool for BashTool {
                 None => ctx.directory.clone(),
             };
 
-            let mut cmd = build_command(&command);
+            let configured = ctx
+                .environment
+                .iter()
+                .find(|(name, _)| name == "OPENCODE_SHELL")
+                .map(|(_, value)| value.as_str());
+            let mut cmd = build_command(&command, configured);
             cmd.envs(ctx.environment.iter().map(|(name, value)| (name.as_str(), value.as_str())))
                 .env("OPENCODE_SESSION_ID", &ctx.session_id)
                 .current_dir(&cwd)
@@ -180,19 +185,56 @@ impl Tool for BashTool {
     }
 }
 
-fn build_command(command: &str) -> Command {
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", command]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", command]);
-        cmd
-    };
+/// The shell program and args for `command`, matching OpenCode: `shell` config / `OPENCODE_SHELL` selects it;
+/// Windows defaults to PowerShell (full scripts work, not only cmd builtins), other platforms to `sh`.
+pub fn shell_command(command: &str, configured: Option<&str>) -> (String, Vec<String>) {
+    let configured = configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let selected = configured
+        .clone()
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                Some("powershell.exe".to_owned())
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::var("SHELL").ok()
+            }
+        })
+        .unwrap_or_else(|| "sh".to_owned());
+    let base = std::path::Path::new(&selected)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(selected.as_str())
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    match base {
+        "cmd" => (selected, vec!["/C".to_owned(), command.to_owned()]),
+        "powershell" | "pwsh" => (
+            selected,
+            vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                command.to_owned(),
+            ],
+        ),
+        "zsh" => (
+            selected,
+            vec!["+o".to_owned(), "nomatch".to_owned(), "-c".to_owned(), command.to_owned()],
+        ),
+        _ => (selected, vec!["-c".to_owned(), command.to_owned()]),
+    }
+}
+
+fn build_command(command: &str, configured: Option<&str>) -> Command {
+    let (program, args) = shell_command(command, configured);
+    let mut cmd = Command::new(program);
+    cmd.args(args);
     crate::util::hide_console(&mut cmd);
     cmd
 }
@@ -325,7 +367,7 @@ mod tests {
             "tool-env-value".to_string(),
         )];
         #[cfg(windows)]
-        let command = "echo %OPENCODE_TOOL_ENV% %OPENCODE_SESSION_ID%";
+        let command = "Write-Output \"$env:OPENCODE_TOOL_ENV $env:OPENCODE_SESSION_ID\"";
         #[cfg(not(windows))]
         let command = "printf '%s %s' \"$OPENCODE_TOOL_ENV\" \"$OPENCODE_SESSION_ID\"";
         let output = BashTool
@@ -340,7 +382,7 @@ mod tests {
     async fn kills_command_after_timeout() {
         let ctx = test_context();
         let command = if cfg!(windows) {
-            "ping -n 8 127.0.0.1 > nul"
+            "Start-Sleep -Seconds 8"
         } else {
             "sleep 8"
         };

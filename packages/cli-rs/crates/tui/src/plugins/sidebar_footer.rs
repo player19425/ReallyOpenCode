@@ -63,15 +63,7 @@ fn view(read: &dyn abi::Read, session: &str) -> Node {
         .truncate()
         .on_click(Click::command("workspace.directory").input(location.directory));
     children.push(Node::column(vec![path]));
-    if let Some(label) = info.server_label() {
-        let badge = Node::text([
-            Span::new("● ").fg(info.server_color()),
-            Span::new(label).fg(info.server_color()),
-        ])
-        .wrap(Wrap::None)
-        .truncate();
-        children.push(Node::column(vec![badge]));
-    }
+    // The server badge is not repeated in session sidebars: UI parity with OpenCode; `/debug` reports it.
     Node::column(children).gap(1)
 }
 

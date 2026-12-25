@@ -109,6 +109,10 @@ pub fn start(svc: SessionService, session_id: String) {
                     runs.remove(&wrapper_id);
                 }
             }
+            // A prompt queued during the run starts now, after the previous turn fully settled.
+            if let Err(error) = wrapper_svc.deliver_next_queued(&wrapper_id) {
+                tracing::warn!(session = %wrapper_id, error = ?error, "failed to deliver queued prompt");
+            }
             wrapper_svc.notify_finished(&wrapper_id);
             let _ = done_tx.send(true);
         });
@@ -1284,13 +1288,17 @@ async fn execute_tool_call(
     let outcome = match decision {
         Decision::Deny => Err(("permission", "Permission denied".to_string(), false)),
         Decision::Allow => {
+            let mut environment = svc.environment(session_id);
+            if let Some(shell) = svc.config.get("shell").and_then(|value| value.as_str().map(str::to_owned)) {
+                environment.push(("OPENCODE_SHELL".to_owned(), shell));
+            }
             let ctx = ToolContext {
                 session_id: session_id.to_string(),
                 agent: agent.to_string(),
                 message_id: assistant_id.to_string(),
                 call_id: call.id.clone(),
                 directory: directory.to_path_buf(),
-                environment: svc.environment(session_id),
+                environment,
                 snapshot: Some(context_snapshot(svc, session_id, agent, directory, assistant_id, &call.id)),
             };
             execute_routed_tool(
@@ -1502,6 +1510,10 @@ fn deliver_inbox(svc: &SessionService, session_id: &str) -> Option<String> {
             continue;
         };
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("user");
+        // A queued prompt waits for this whole run to finish; only steer items join the current turn.
+        if item.get("delivery").and_then(Value::as_str) == Some("queue") && kind != "compaction" {
+            continue;
+        }
         if kind == "compaction" {
             if let Err(err) = svc.db.remove_inbox(session_id, &inbox_id) {
                 tracing::warn!(session = %session_id, error = %err, "failed to remove compaction inbox item");

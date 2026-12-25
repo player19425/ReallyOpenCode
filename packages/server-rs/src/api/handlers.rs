@@ -1293,24 +1293,115 @@ pub async fn session_inbox_cancel(
 pub async fn session_inbox_update(
     State(state): State<AppState>,
     Path((session_id, inbox_id)): Path<(String, String)>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    state.sessions().get(&session_id)?;
-    // Delivery mode updates are accepted and treated as immediate delivery.
-    Ok(json_response(json!({ "id": inbox_id })))
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    let delivery = value
+        .get("delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("steer");
+    state.sessions().inbox_update(&session_id, &inbox_id, delivery)?;
+    Ok(no_content())
+}
+
+pub async fn session_message_insert(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let after = params
+        .get("after")
+        .map(String::as_str)
+        .or_else(|| value.get("after").and_then(Value::as_str))
+        .map(str::to_owned);
+    let message = state
+        .sessions()
+        .fake_insert_message(&session_id, value, after.as_deref())?;
+    Ok(json_response(json!({ "data": message })))
+}
+
+pub async fn session_message_update(
+    State(state): State<AppState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let message = state
+        .sessions()
+        .fake_update_message(&session_id, &message_id, value)?;
+    Ok(json_response(json!({ "data": message })))
+}
+
+pub async fn session_message_delete(
+    State(state): State<AppState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    state
+        .sessions()
+        .fake_delete_message(&session_id, &message_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_fake_reset(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().fake_reset(&session_id)?;
+    Ok(no_content())
 }
 
 pub async fn session_view(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    body: Bytes,
 ) -> ApiResult<Response> {
-    state.sessions().get(&session_id)?;
+    let value: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or_else(|_| json!({}))
+    };
+    let idle = value.get("idle").and_then(Value::as_f64);
+    state.sessions().view(&session_id, idle)?;
     Ok(no_content())
 }
 
-pub async fn session_revert_stage() -> ApiResult<Response> {
-    Err(ApiError::bad_request(
-        "Revert is not supported by the native server yet",
-    ))
+pub async fn session_revert_stage(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let message_id = value
+        .get("messageID")
+        .or_else(|| value.get("messageId"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("Missing messageID"))?
+        .to_string();
+    let files = value.get("files").and_then(Value::as_bool);
+    let revert = state.sessions().revert_stage(&session_id, &message_id, files)?;
+    Ok(json_response(revert))
+}
+
+pub async fn session_revert_clear(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().revert_clear(&session_id)?;
+    Ok(no_content())
+}
+
+pub async fn session_revert_commit(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    state.sessions().revert_commit(&session_id)?;
+    Ok(no_content())
 }
 
 pub async fn session_no_content(

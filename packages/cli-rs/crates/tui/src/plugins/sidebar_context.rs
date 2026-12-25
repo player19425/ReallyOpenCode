@@ -47,6 +47,8 @@ pub struct Snapshot {
     pub cost: f64,
     /// Descendant spend for a root session, or `0.0` for a child session.
     pub subagent_cost: f64,
+    /// Assistant turns in the session (each model step/tool call is a turn).
+    pub turns: usize,
 }
 
 pub type Model = Option<Snapshot>;
@@ -65,6 +67,7 @@ pub struct Last {
     own_cost: f64,
     models: Option<std::sync::Arc<[ModelInfo]>>,
     usage: Option<Usage>,
+    turns: usize,
     from: usize,
     after: Vec<(String, u64)>,
     /// Witness ID of an assistant message before `from` carrying cache read/write tokens, if any.
@@ -162,6 +165,10 @@ impl Last {
                 Some(_) => {
                     let mut found = (None, 0);
                     read.messages(&self.session, &mut |messages| {
+                        self.turns = messages
+                            .iter()
+                            .filter(|message| matches!(message, SessionMessageInfo::Assistant(_)))
+                            .count();
                         found = usage(messages, self.models.as_deref(), self.boundary.as_deref());
                         let after = messages.get(found.1..).unwrap_or_default();
                         self.after = after.iter().map(|message| (message.id().to_owned(), mark(message))).collect();
@@ -187,7 +194,12 @@ impl Last {
         } else {
             (cost - self.own_cost).max(0.0)
         };
-        (self.usage.is_some() || cost > 0.0).then_some(Snapshot { usage: self.usage, cost, subagent_cost })
+        (self.usage.is_some() || cost > 0.0 || self.turns > 0).then_some(Snapshot {
+            usage: self.usage,
+            cost,
+            subagent_cost,
+            turns: self.turns,
+        })
     }
 }
 
@@ -202,6 +214,10 @@ fn view(model: Snapshot) -> Node {
         if let Some(line) = cache_line(usage) {
             children.push(muted(line));
         }
+    }
+    if model.turns > 0 {
+        let plural = if model.turns == 1 { "" } else { "s" };
+        children.push(muted(format!("{} turn{plural}", model.turns)));
     }
     if model.cost.is_finite() && model.cost > 0.0 {
         children.push(muted(format!("{} spent", money(model.cost))));

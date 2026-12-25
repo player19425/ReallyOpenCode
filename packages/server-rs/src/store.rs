@@ -576,6 +576,145 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_message(&self, session_id: &str, id: &str) -> Result<bool> {
+        let conn = self.lock();
+        let removed = conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND id = ?2",
+            rusqlite::params![session_id, id],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Deletes the messages at or after `seq` (a revert boundary), returning how many rows went.
+    pub fn delete_messages_from(&self, session_id: &str, seq: i64) -> Result<usize> {
+        let conn = self.lock();
+        let removed = conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND seq >= ?2",
+            rusqlite::params![session_id, seq],
+        )?;
+        Ok(removed)
+    }
+
+    pub fn message_seq(&self, session_id: &str, id: &str) -> Result<Option<i64>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![session_id, id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Inserts a message directly after `after` (or at the end), shifting later sequence numbers.
+    pub fn insert_message_after(
+        &self,
+        session_id: &str,
+        message: &Value,
+        after: Option<&str>,
+    ) -> Result<()> {
+        let id = str_field(message, "id").ok_or_else(|| anyhow!("message.id is required"))?;
+        let created = item_time(message);
+        let data = serde_json::to_string(message)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let seq = match after {
+            Some(after_id) => {
+                let after_seq: i64 = tx
+                    .query_row(
+                        "SELECT seq FROM messages WHERE session_id = ?1 AND id = ?2",
+                        rusqlite::params![session_id, after_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| i64::MAX / 2);
+                tx.execute(
+                    "UPDATE messages SET seq = -(seq + 1) WHERE session_id = ?1 AND seq >= ?2",
+                    rusqlite::params![session_id, after_seq],
+                )?;
+                tx.execute(
+                    "UPDATE messages SET seq = -seq WHERE session_id = ?1 AND seq < 0",
+                    [session_id],
+                )?;
+                after_seq
+            }
+            None => next_seq(&tx, "messages", session_id)?,
+        };
+        tx.execute(
+            "INSERT INTO messages (id, session_id, seq, created, data) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, seq = excluded.seq,
+               created = excluded.created, data = excluded.data",
+            rusqlite::params![id, session_id, seq, created, data],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Re-inserts a removed message at its original sequence (restoring a fake-context deletion or revert).
+    pub fn insert_message_at_seq(&self, session_id: &str, message: &Value, seq: i64) -> Result<()> {
+        let id = str_field(message, "id").ok_or_else(|| anyhow!("message.id is required"))?;
+        let created = item_time(message);
+        let data = serde_json::to_string(message)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE messages SET seq = -(seq + 1) WHERE session_id = ?1 AND seq >= ?2",
+            rusqlite::params![session_id, seq],
+        )?;
+        tx.execute(
+            "UPDATE messages SET seq = -seq WHERE session_id = ?1 AND seq < 0",
+            [session_id],
+        )?;
+        tx.execute(
+            "INSERT INTO messages (id, session_id, seq, created, data) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET session_id = excluded.session_id, seq = excluded.seq,
+               created = excluded.created, data = excluded.data",
+            rusqlite::params![id, session_id, seq, created, data],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Updates an inbox item in place (delivery mode changes), returning whether it existed.
+    pub fn update_inbox(&self, session_id: &str, item: &Value) -> Result<bool> {
+        let id = str_field(item, "id").ok_or_else(|| anyhow!("inbox item id is required"))?;
+        let data = serde_json::to_string(item)?;
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE inbox SET data = ?1 WHERE session_id = ?2 AND id = ?3",
+            rusqlite::params![data, session_id, id],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// All sessions with their message/event footprint in this store, for `/storage`.
+    pub fn storage_rows(&self) -> Result<Vec<Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.directory, s.updated,
+                    COALESCE((SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id), 0),
+                    COALESCE((SELECT SUM(LENGTH(CAST(m.data AS BLOB))) FROM messages m WHERE m.session_id = s.id), 0),
+                    COALESCE((SELECT SUM(LENGTH(CAST(e.data AS BLOB))) FROM session_events e WHERE e.session_id = s.id), 0)
+             FROM sessions s ORDER BY s.updated DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let updated: f64 = row.get(3)?;
+                Ok(serde_json::json!({
+                    "id": row.get::<_, String>(0)?,
+                    "title": row.get::<_, Option<String>>(1)?,
+                    "directory": row.get::<_, Option<String>>(2)?,
+                    "updated": updated,
+                    "messages": row.get::<_, i64>(4)?,
+                    "messageBytes": row.get::<_, i64>(5)?,
+                    "eventBytes": row.get::<_, i64>(6)?,
+                    "source": "native",
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<Value>>>()?;
+        Ok(rows)
+    }
+
     // ---- inbox -----------------------------------------------------------
 
     pub fn insert_inbox(&self, session_id: &str, item: &Value) -> Result<()> {

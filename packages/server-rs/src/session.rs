@@ -177,9 +177,386 @@ impl SessionService {
         if self.legacy_is_deleted(id) {
             return None;
         }
-        self.legacy
+        let mut session = self
+            .legacy
             .as_ref()
-            .and_then(|legacy| legacy.get_session(id))
+            .and_then(|legacy| legacy.get_session(id))?;
+        self.apply_view_overlay(&mut session);
+        Some(session)
+    }
+
+    fn viewed_overlay(&self) -> Map<String, Value> {
+        self.db
+            .kv_get("legacy_viewed")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Legacy sessions are read-only in the TS database; their viewed watermark lives in the native store.
+    fn apply_view_overlay(&self, session: &mut Value) {
+        let Some(id) = session.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        let Some(viewed) = self.viewed_overlay().get(&id).and_then(Value::as_f64) else {
+            return;
+        };
+        let current = session
+            .pointer("/time/viewed")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if viewed > current {
+            set_time_field(session, "viewed", json!(viewed));
+        }
+    }
+
+    /// Marks the session viewed up to `idle` (`POST /api/session/:id/view`), clearing unread/error markers.
+    pub fn view(&self, id: &str, idle: Option<f64>) -> ApiResult<Value> {
+        let idle = idle.unwrap_or_else(now_ms);
+        if let Some(mut session) = self.db.get_session(id)? {
+            set_time_field(&mut session, "viewed", json!(idle));
+            self.db.upsert_session(&session)?;
+        } else {
+            self.legacy_session(id)
+                .ok_or_else(|| ApiError::session_not_found(id))?;
+            let mut map = self.viewed_overlay();
+            map.insert(id.to_string(), json!(idle));
+            self.db.kv_set("legacy_viewed", &Value::Object(map))?;
+        }
+        self.publish_durable(
+            id,
+            "session.viewed",
+            json!({ "sessionID": id, "idle": idle }),
+            1,
+        )?;
+        Ok(json!({ "sessionID": id, "idle": idle }))
+    }
+
+    /// Stages a revert at `message_id`: hides that message and everything newer without deleting yet.
+    pub fn revert_stage(&self, id: &str, message_id: &str, files: Option<bool>) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
+        let mut session = self.load_session(id)?;
+        if self.db.get_message(id, message_id)?.is_none() {
+            return Err(ApiError::bad_request(format!(
+                "Message not found: {message_id}"
+            ))
+            .with("messageID", message_id));
+        }
+        let mut revert = Map::new();
+        revert.insert("messageID".into(), json!(message_id));
+        if files == Some(true) {
+            revert.insert("files".into(), json!([]));
+        }
+        let revert = Value::Object(revert);
+        set_field(&mut session, "revert", revert.clone());
+        set_time_field(&mut session, "updated", json!(now_ms()));
+        self.db.upsert_session(&session)?;
+        self.publish_durable(
+            id,
+            "session.revert.staged",
+            json!({ "sessionID": id, "revert": revert }),
+            1,
+        )?;
+        Ok(revert)
+    }
+
+    /// Removes a staged revert without deleting anything.
+    pub fn revert_clear(&self, id: &str) -> ApiResult<()> {
+        if let Some(mut session) = self.db.get_session(id)? {
+            if let Some(object) = session.as_object_mut() {
+                object.remove("revert");
+            }
+            set_time_field(&mut session, "updated", json!(now_ms()));
+            self.db.upsert_session(&session)?;
+        } else {
+            self.load_session(id)?;
+        }
+        self.publish_durable(id, "session.revert.cleared", json!({ "sessionID": id }), 1)?;
+        Ok(())
+    }
+
+    /// Commits a staged revert: deletes the boundary message and everything newer, keeping a JSON backup in `kv`.
+    pub fn revert_commit(&self, id: &str) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
+        let mut session = self.load_session(id)?;
+        let Some(boundary) = session
+            .pointer("/revert/messageID")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Ok(json!({ "removed": 0 }));
+        };
+        let mut removed_count = 0usize;
+        if let Some(seq) = self.db.message_seq(id, &boundary)? {
+            let all = self.db.list_messages(id)?;
+            let backup: Vec<Value> = all
+                .into_iter()
+                .filter(|message| {
+                    self.db
+                        .message_seq(id, message.get("id").and_then(Value::as_str).unwrap_or(""))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|value| value >= seq)
+                })
+                .collect();
+            if !backup.is_empty() {
+                let mut backups = self
+                    .db
+                    .kv_get("revert_backups")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.as_object().cloned())
+                    .unwrap_or_default();
+                backups.insert(id.to_string(), json!({ "at": now_ms(), "messages": backup }));
+                let _ = self.db.kv_set("revert_backups", &Value::Object(backups));
+            }
+            removed_count = self.db.delete_messages_from(id, seq)?;
+        }
+        if let Some(object) = session.as_object_mut() {
+            object.remove("revert");
+        }
+        set_time_field(&mut session, "updated", json!(now_ms()));
+        self.db.upsert_session(&session)?;
+        self.publish_durable(
+            id,
+            "session.revert.committed",
+            json!({ "sessionID": id, "to": boundary }),
+            1,
+        )?;
+        Ok(json!({ "removed": removed_count, "to": boundary }))
+    }
+
+    /// Changes the delivery mode of an inbox item (`PATCH /session/:id/inbox/:inboxID`).
+    pub fn inbox_update(&self, id: &str, inbox_id: &str, delivery: &str) -> ApiResult<()> {
+        let delivery = normalize_delivery(Some(delivery));
+        let items = self.db.list_inbox(id)?;
+        let Some(mut item) = items
+            .into_iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(inbox_id))
+        else {
+            return Err(ApiError::not_found(
+                "InboxItemNotFoundError",
+                format!("Inbox item not found: {inbox_id}"),
+            ));
+        };
+        if let Some(object) = item.as_object_mut() {
+            object.insert("delivery".into(), json!(delivery));
+        }
+        self.db.update_inbox(id, &item)?;
+        self.publish_durable(
+            id,
+            "session.inbox.delivery.changed",
+            json!({ "sessionID": id, "inboxID": inbox_id, "delivery": delivery }),
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Delivers the oldest queued inbox item as a new message and starts its run. Called once the previous
+    /// run has fully finished, so `queue` really waits for the turn instead of steering it.
+    pub fn deliver_next_queued(&self, id: &str) -> ApiResult<bool> {
+        let items = self.db.list_inbox(id)?;
+        let Some(item) = items
+            .into_iter()
+            .find(|item| item.get("delivery").and_then(Value::as_str) == Some("queue"))
+        else {
+            return Ok(false);
+        };
+        let Some(inbox_id) = item.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return Ok(false);
+        };
+        let payload = item
+            .get("payload")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_string();
+        let mut message = Map::new();
+        message.insert("id".into(), json!(inbox_id));
+        message.insert(
+            "time".into(),
+            item.get("time")
+                .cloned()
+                .unwrap_or_else(|| json!({ "created": now_ms() })),
+        );
+        message.insert("type".into(), json!(kind));
+        if let Some(fields) = payload.as_object() {
+            for (key, value) in fields {
+                if !value.is_null() {
+                    message.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        self.deliver_inbox(id, &inbox_id, Value::Object(message))?;
+        Ok(true)
+    }
+
+    /// Update one message (Fake Context) after materializing a legacy session. Keeps the original in `kv` so
+    /// `/fakecontext` reset can restore it.
+    pub fn fake_update_message(&self, id: &str, message_id: &str, mut message: Value) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
+        let Some(mut current) = self.db.get_message(id, message_id)? else {
+            return Err(ApiError::not_found(
+                "MessageNotFoundError",
+                format!("Message not found: {message_id}"),
+            ));
+        };
+        self.remember_original(id, message_id, Some(current.clone()));
+        if let Some(object) = message.as_object_mut() {
+            object.insert("id".into(), json!(message_id));
+            object.insert("fake".into(), json!(true));
+        }
+        if let Some(object) = current.as_object_mut() {
+            object.clear();
+        }
+        self.db.update_message(id, &message)?;
+        self.publish_durable(
+            id,
+            "message.updated",
+            json!({ "sessionID": id, "messageID": message_id, "message": message }),
+            1,
+        )?;
+        Ok(message)
+    }
+
+    /// Deletes one message (Fake Context), remembering it for reset.
+    pub fn fake_delete_message(&self, id: &str, message_id: &str) -> ApiResult<()> {
+        self.materialize_legacy(id)?;
+        let Some(original) = self.db.get_message(id, message_id)? else {
+            return Err(ApiError::not_found(
+                "MessageNotFoundError",
+                format!("Message not found: {message_id}"),
+            ));
+        };
+        let seq = self.db.message_seq(id, message_id)?.unwrap_or(0);
+        let mut entry = original.clone();
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("__fakeSeq".into(), json!(seq));
+        }
+        self.remember_original(id, message_id, Some(entry));
+        self.db.delete_message(id, message_id)?;
+        self.publish_durable(
+            id,
+            "message.deleted",
+            json!({ "sessionID": id, "messageID": message_id }),
+            1,
+        )?;
+        Ok(())
+    }
+
+    /// Creates a new message (Fake Context), optionally right after `after`.
+    pub fn fake_insert_message(&self, id: &str, message: Value, after: Option<&str>) -> ApiResult<Value> {
+        self.materialize_legacy(id)?;
+        let mut message = message;
+        let message_id = message
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| new_id("msg"));
+        if let Some(object) = message.as_object_mut() {
+            object.insert("id".into(), json!(message_id));
+            object.insert("fake".into(), json!(true));
+            if object.get("time").is_none() {
+                object.insert("time".into(), json!({ "created": now_ms() }));
+            }
+            if object.get("type").is_none() {
+                object.insert("type".into(), json!("user"));
+            }
+            match object.get("type").and_then(Value::as_str) {
+                Some("user") => {
+                    object.entry("text").or_insert_with(|| json!(""));
+                    object.entry("files").or_insert_with(|| json!([]));
+                    object.entry("agents").or_insert_with(|| json!([]));
+                }
+                Some("assistant") => {
+                    object.entry("content").or_insert_with(|| json!([]));
+                    object.entry("agent").or_insert_with(|| json!("build"));
+                }
+                _ => {}
+            }
+        }
+        self.remember_original(id, &message_id, None);
+        self.db.insert_message_after(id, &message, after)?;
+        self.publish_durable(
+            id,
+            "message.updated",
+            json!({ "sessionID": id, "messageID": message_id, "message": message }),
+            1,
+        )?;
+        Ok(message)
+    }
+
+    /// Restores every Fake Context edit of a session (updated, deleted and created messages).
+    pub fn fake_reset(&self, id: &str) -> ApiResult<()> {
+        let Some(originals) = self
+            .db
+            .kv_get("fake_originals")?
+            .and_then(|value| value.as_object().cloned())
+            .and_then(|mut map| map.remove(id))
+            .and_then(|value| value.as_object().cloned())
+        else {
+            return Ok(());
+        };
+        let existing: HashSet<String> = self
+            .db
+            .list_messages(id)?
+            .into_iter()
+            .filter_map(|message| {
+                message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        for (message_id, original) in originals {
+            if original.is_null() {
+                let _ = self.db.delete_message(id, &message_id);
+                continue;
+            }
+            if let Some(seq) = original.get("__fakeSeq").and_then(Value::as_i64) {
+                let mut message = original.clone();
+                if let Some(object) = message.as_object_mut() {
+                    object.remove("__fakeSeq");
+                }
+                let _ = self.db.insert_message_at_seq(id, &message, seq);
+                continue;
+            }
+            let mut message = original;
+            if let Some(object) = message.as_object_mut() {
+                object.remove("fake");
+            }
+            if existing.contains(&message_id) {
+                let _ = self.db.update_message(id, &message);
+            } else {
+                let _ = self.db.insert_message(id, &message);
+            }
+        }
+        Ok(())
+    }
+
+    fn remember_original(&self, session_id: &str, message_id: &str, original: Option<Value>) {
+        let mut map = self
+            .db
+            .kv_get("fake_originals")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        let mut session = map
+            .get(session_id)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        session
+            .entry(message_id.to_string())
+            .or_insert_with(|| original.unwrap_or(Value::Null));
+        map.insert(session_id.to_string(), Value::Object(session));
+        let _ = self.db.kv_set("fake_originals", &Value::Object(map));
     }
 
     /// Replaces the client environment used for shells and tools in this session (`PUT .../environment`).
@@ -384,13 +761,14 @@ impl SessionService {
                     limit: limit.map(|n| n + list.len() + deleted),
                     ..base.clone()
                 };
-                for session in legacy.list_sessions(&legacy_filter, &self.config.directory()) {
-                    let Some(id) = session.get("id").and_then(Value::as_str) else {
+                for mut session in legacy.list_sessions(&legacy_filter, &self.config.directory()) {
+                    let Some(id) = session.get("id").and_then(Value::as_str).map(str::to_owned) else {
                         continue;
                     };
-                    if self.legacy_is_deleted(id) || !seen.insert(id.to_owned()) {
+                    if self.legacy_is_deleted(&id) || !seen.insert(id) {
                         continue;
                     }
+                    self.apply_view_overlay(&mut session);
                     list.push(session);
                 }
             }
@@ -1033,18 +1411,19 @@ impl SessionService {
             .unwrap_or_else(|| self.config.directory().to_string_lossy().into_owned());
         let shell_id = new_id("sh");
         let started_at = now_ms();
-        let (program, args): (&str, Vec<String>) = if cfg!(windows) {
-            ("cmd", vec!["/C".to_string(), command.clone()])
-        } else {
-            ("sh", vec!["-c".to_string(), command.clone()])
-        };
+        let configured = self
+            .config
+            .get("shell")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let (program, args) =
+            crate::tools::shell::shell_command(&command, configured.as_deref());
 
         let running_info = json!({
             "id": shell_id,
             "status": "running",
             "command": command,
             "cwd": directory,
-            "shell": program,
+            "shell": program.clone(),
             "file": "",
             "metadata": {},
             "time": { "started": started_at },
@@ -1066,7 +1445,7 @@ impl SessionService {
         });
         self.db.insert_message(id, &message)?;
 
-        let mut child = tokio::process::Command::new(program);
+        let mut child = tokio::process::Command::new(&program);
         crate::util::hide_console(&mut child);
         child
             .args(&args)
@@ -1128,7 +1507,7 @@ impl SessionService {
             "status": status,
             "command": command,
             "cwd": directory,
-            "shell": program,
+            "shell": program.clone(),
             "file": "",
             "metadata": {},
             "time": { "started": started_at, "completed": completed_at },
@@ -2906,7 +3285,7 @@ mod tests {
             )
             .unwrap();
         #[cfg(windows)]
-        let command = "echo %OPENCODE_TEST_ENV% %OPENCODE_SESSION_ID%".to_string();
+        let command = "Write-Output \"$env:OPENCODE_TEST_ENV $env:OPENCODE_SESSION_ID\"".to_string();
         #[cfg(not(windows))]
         let command = "printf '%s %s' \"$OPENCODE_TEST_ENV\" \"$OPENCODE_SESSION_ID\"".to_string();
         let message = env.service.shell("ses_env", command).await.unwrap();

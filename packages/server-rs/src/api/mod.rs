@@ -164,11 +164,15 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/session/{sessionID}/revert",
-            delete(handlers::session_no_content),
+            delete(handlers::session_revert_clear),
         )
         .route(
             "/api/session/{sessionID}/revert/commit",
-            post(handlers::session_no_content),
+            post(handlers::session_revert_commit),
+        )
+        .route(
+            "/api/session/{sessionID}/fake/reset",
+            post(handlers::session_fake_reset),
         )
         .route("/api/experimental/worker", get(handlers::worker_list))
         .route("/api/experimental/worker/poll", post(handlers::worker_poll))
@@ -209,11 +213,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/session/{sessionID}/message",
-            get(handlers::session_messages),
+            get(handlers::session_messages).post(handlers::session_message_insert),
         )
         .route(
             "/api/session/{sessionID}/message/{messageID}",
-            get(handlers::session_message),
+            get(handlers::session_message)
+                .patch(handlers::session_message_update)
+                .delete(handlers::session_message_delete),
         )
         .route(
             "/api/session/{sessionID}/context",

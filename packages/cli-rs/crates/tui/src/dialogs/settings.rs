@@ -259,6 +259,14 @@ pub const SETTINGS: &[Setting] = &[
         false,
         &["spend", "cost", "price", "footer", "money"],
     ),
+    toggle(
+        "Usage indicator",
+        "Session",
+        &["session", "footer_usage"],
+        "Whether context usage (tokens, percent, turns) is shown in the footer",
+        true,
+        &["context", "usage", "tokens", "turns", "footer"],
+    ),
     choice(
         "New session location",
         "Session",
