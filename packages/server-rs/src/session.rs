@@ -529,7 +529,18 @@ impl SessionService {
             .as_object_mut()
             .ok_or_else(|| ApiError::bad_request("Expected a message object"))?;
         if let Some(expected) = obj.remove("__original") {
-            if original != Some(&expected) {
+            // API responses normalize whole floats to integer JSON tokens for V2 clients, while
+            // stored messages keep their original float representation (e.g. time.created). Compare
+            // both sides in the same wire form so a message read from the API is recognized as the
+            // stored one instead of reporting a phantom conflict.
+            let unchanged = match original {
+                Some(original) => {
+                    crate::util::normalize_json_numbers(original.clone())
+                        == crate::util::normalize_json_numbers(expected)
+                }
+                None => expected.is_null(),
+            };
+            if !unchanged {
                 return Err(ApiError::conflict("Message changed; reload before editing"));
             }
         }
@@ -4091,6 +4102,21 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "legacy page read took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fake_update_accepts_normalized_original_from_api() {
+        let env = service();
+        env.service.db.upsert_session(&json!({"id":"s"})).unwrap();
+        let stored = json!({"id":"a","type":"user","text":"real","time":{"created":1.0}});
+        env.service.db.insert_message("s", &stored).unwrap();
+        let from_api = json!({"id":"a","type":"user","text":"real","time":{"created":1}});
+        let edited = env
+            .service
+            .fake_update_message("s", "a", json!({"text":"one","__original":from_api}))
+            .unwrap();
+        assert_eq!(edited["text"], "one");
+        assert_eq!(edited["time"]["created"], 1.0);
     }
 
     #[tokio::test]
