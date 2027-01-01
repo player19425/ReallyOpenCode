@@ -1,0 +1,7 @@
+command.palette.show session.list session.new session.clear open.menu
+session.quick_switch.1 session.quick_switch.2 session.quick_switch.3 session.quick_switch.4 session.quick_switch.5 session.quick_switch.6 session.quick_switch.7 session.quick_switch.8 session.quick_switch.9
+session.tab.next session.tab.previous session.tab.next_unread session.tab.previous_unread session.tab.close session.tab.reopen
+session.tab.select.1 session.tab.select.2 session.tab.select.3 session.tab.select.4 session.tab.select.5 session.tab.select.6 session.tab.select.7 session.tab.select.8 session.tab.select.9 session.tab.select.10
+model.list model.cycle_recent model.cycle_recent_reverse model.cycle_favorite model.cycle_favorite_reverse
+agent.list mcp.list agent.cycle variant.cycle variant.list agent.cycle.reverse provider.connect
+opencode.highlights opencode.settings opencode.status opencode.update server.pair service.restart location.reload opencode.debug theme.switch theme.switch_mode theme.mode.lock help.show docs.open app.exit app.debug app.console terminal.suspend terminal.title.toggle app.toggle.animations app.toggle.file_context app.toggle.diffwrap app.toggle.paste_summary

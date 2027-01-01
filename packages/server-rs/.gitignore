@@ -1,0 +1,5 @@
+/target
+/parity/out
+*.db
+*.db-shm
+*.db-wal
