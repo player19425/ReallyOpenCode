@@ -953,6 +953,57 @@ pub(crate) fn visual_active(tui: &Tui, session: &SessionID) -> bool {
     tui.fake_context.borrow().as_ref() == Some(session)
 }
 
+/// Turns Fake Context visual mode on or off for [sid] and refreshes the transcript.
+fn set_visual(tui: &Tui, sid: &SessionID, enable: bool) {
+    *tui.fake_context.borrow_mut() = enable.then(|| sid.clone());
+    tui.dialogs.clear();
+    let task = tui.data.message_reload(sid);
+    crate::routes::session::form::quiet(tui, tui.data.session_sync(sid, true));
+    let notice = if enable {
+        "Visual mode enabled · click a message to edit · right-click for actions"
+    } else {
+        "Visual mode disabled"
+    };
+    tui.app.spawn(
+        task,
+        bind!(tui, |tui, _, result| {
+            let (variant, text) = match result {
+                Ok(()) => (Variant::Info, notice.to_owned()),
+                Err(error) => (Variant::Warning, format!("{notice} · Reload failed: {error}")),
+            };
+            toast(&tui, variant, text);
+        }),
+    );
+}
+
+/// Right-click actions on a transcript row (available with or without visual mode).
+pub(crate) fn context_menu(
+    tui: &Tui,
+    session: &SessionID,
+    message: &str,
+    part: Option<crate::routes::session::messages::list::Part>,
+) {
+    let sid = session.clone();
+    let id = message.to_owned();
+    let active = visual_active(tui, session);
+    let rows = vec![
+        fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode" }, "toggle"),
+        fake_row(if part.is_some() { "Edit this part…" } else { "Edit this message…" }, "edit"),
+        fake_row("Message options…", "menu"),
+    ];
+    let sid_for_toggle = sid.clone();
+    open_select(tui, "Message actions", None, rows, move |tui, choice| {
+        match choice.value.as_str() {
+            "toggle" => set_visual(tui, &sid_for_toggle, !visual_active(tui, &sid_for_toggle)),
+            "edit" => match part {
+                Some(part) => edit_part_clicked(tui, &sid, &id, part),
+                None => edit_message_clicked(tui, &sid, &id),
+            },
+            _ => edit_clicked(tui, &sid, &id),
+        }
+    });
+}
+
 fn fake_row(label: impl Into<String>, action: impl Into<String>) -> SelectOption<String> {
     SelectOption::new(label.into(), action.into())
 }
@@ -968,7 +1019,7 @@ fn fakecontext(tui: &Tui) {
     };
     let active = visual_active(tui, &session);
     let rows = vec![
-        fake_row(if active { "Disable visual mode" } else { "Enable visual mode · click to edit" }, "toggle"),
+        fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode · click to edit" }, "toggle"),
         fake_row("Recent messages…", "list"),
         fake_row("+ Create message…", "new"),
         fake_row("+ Create fake subagent…", "child"),
@@ -983,27 +1034,7 @@ fn fakecontext(tui: &Tui) {
         move |tui, choice| {
             let sid = &session;
             match choice.value.as_str() {
-                "toggle" => {
-                    *tui.fake_context.borrow_mut() = (!active).then(|| sid.clone());
-                    tui.dialogs.clear();
-                    let task = tui.data.message_reload(sid);
-                    crate::routes::session::form::quiet(tui, tui.data.session_sync(sid, true));
-                    let notice = if active {
-                        "Visual mode disabled"
-                    } else {
-                        "Click a message to edit it · /fakecontext to exit"
-                    };
-                    tui.app.spawn(
-                        task,
-                        bind!(tui, |tui, _, result| {
-                            let (variant, text) = match result {
-                                Ok(()) => (Variant::Info, notice.to_owned()),
-                                Err(error) => (Variant::Warning, format!("{notice} · Reload failed: {error}")),
-                            };
-                            toast(&tui, variant, text);
-                        }),
-                    );
-                }
+                "toggle" => set_visual(tui, sid, !visual_active(tui, sid)),
                 "list" => recent(tui, sid, None),
                 "new" => create_message(tui, sid.clone(), None),
                 "child" => {

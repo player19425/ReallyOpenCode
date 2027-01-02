@@ -81,16 +81,14 @@ impl User {
                 return;
             }
             let message = clicked.borrow().clone();
-            if crate::dialogs::ro_tools::visual_active(&tui, &session) {
+            if right {
                 cx.stop_propagation();
-                if right {
-                    crate::dialogs::ro_tools::edit_clicked(&tui, &session, &message);
-                } else {
-                    crate::dialogs::ro_tools::edit_message_clicked(&tui, &session, &message);
-                }
+                crate::dialogs::ro_tools::context_menu(&tui, &session, &message, None);
                 return;
             }
-            if !left {
+            if crate::dialogs::ro_tools::visual_active(&tui, &session) {
+                cx.stop_propagation();
+                crate::dialogs::ro_tools::edit_message_clicked(&tui, &session, &message);
                 return;
             }
             let delivery = tui.data.read(|state| crate::routes::session::queued::delivery(state, &session, &message));

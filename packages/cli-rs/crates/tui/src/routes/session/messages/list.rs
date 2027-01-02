@@ -3308,8 +3308,7 @@ impl Row {
         wrapper.add(body.root());
         // A collapsed group targets its first message. Expanded child rows handle the release first. Only attach the
         // click handler in Fake Context visual mode, so normal transcript reconciliation keeps its plugin fences.
-        if crate::dialogs::ro_tools::visual_active(cx.tui, &cx.session)
-            && matches!(spec, Spec::Part { .. } | Spec::Footer(_) | Spec::Group(_))
+        if matches!(spec, Spec::Part { .. } | Spec::Footer(_) | Spec::Group(_))
             && let Some(info) = spec.key().message().and_then(|key| cx.message(key))
         {
             let part = match spec {
@@ -3324,14 +3323,18 @@ impl Row {
                     return;
                 }
                 let Some(tui) = weak.upgrade() else { return };
-                if crate::dialogs::ro_tools::visual_active(&tui, &session)
-                    && tui.app.selected_text().is_none_or(|s| s.is_empty())
+                if tui.app.selected_text().is_none_or(|s| s.is_empty())
                     && crate::features::links::link_at(&tui.app, event.x, event.y).is_none()
                 {
-                    cx.stop_propagation();
-                    match (left, part) {
-                        (true, Some(part)) => crate::dialogs::ro_tools::edit_part_clicked(&tui, &session, &id, part),
-                        _ => crate::dialogs::ro_tools::edit_clicked(&tui, &session, &id),
+                    if right {
+                        cx.stop_propagation();
+                        crate::dialogs::ro_tools::context_menu(&tui, &session, &id, part);
+                    } else if crate::dialogs::ro_tools::visual_active(&tui, &session) {
+                        cx.stop_propagation();
+                        match part {
+                            Some(part) => crate::dialogs::ro_tools::edit_part_clicked(&tui, &session, &id, part),
+                            None => crate::dialogs::ro_tools::edit_clicked(&tui, &session, &id),
+                        }
                     }
                 }
             });
