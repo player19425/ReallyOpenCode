@@ -3912,6 +3912,18 @@ mod tests {
     }
 
     #[test]
+    fn request_history_keeps_trailing_assistant_for_prefill() {
+        let stored = vec![
+            json!({"id": "u1", "type": "user", "text": "Start a story"}),
+            json!({"id": "a1", "type": "assistant", "content": [{"type": "text", "text": "Once upon a time"}]}),
+        ];
+        let messages = request_history(&stored);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(messages.first(), Some(Message::User(_))));
+        assert!(matches!(messages.last(), Some(Message::Assistant(_))), "prefill must end with the edited assistant message");
+    }
+
+    #[test]
     fn request_history_without_compaction_matches_full_history() {
         let stored = vec![
             json!({ "id": "u1", "type": "user", "text": "hello" }),
