@@ -215,6 +215,78 @@ fn open_keyed_select(
     );
 }
 
+fn open_team_select(
+    tui: &Tui,
+    key: String,
+    sid: SessionID,
+    chats: Vec<Value>,
+    current_chat: String,
+    title: String,
+    description: Option<String>,
+    rows: Vec<SelectOption<String>>,
+    on_select: impl Fn(&Tui, SelectOption<String>) + 'static,
+) {
+    let weak = tui.weak();
+    let on_select: Rc<dyn Fn(&Tui, SelectOption<String>)> = Rc::new(on_select);
+    let chats_template = chats;
+    tui.dialogs.replace(
+        move |cx| {
+            let mut props = SelectProps::new(title.clone(), rows.clone());
+            props.description = description.clone();
+            props.placeholder = Some("Search…".into());
+            let weak_select = weak.clone();
+            let on_select = on_select.clone();
+            props.on_select = Some(Rc::new(move |option| {
+                if let Some(tui) = weak_select.upgrade() {
+                    on_select(&tui, option.clone());
+                }
+            }));
+            let (list_view, _) = select(cx, props);
+            let chats = chats_template.clone();
+            let options = chats
+                .iter()
+                .map(|chat| {
+                    let name = chat["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                        .or_else(|| chat["kind"].as_str())
+                        .unwrap_or("chat");
+                    opentui::widget::SelectOption::new(name, chat["id"].as_str().unwrap_or(""))
+                })
+                .collect::<Vec<_>>();
+            let selected = chats
+                .iter()
+                .position(|chat| chat["id"].as_str() == Some(current_chat.as_str()))
+                .unwrap_or(0);
+            let tabs = opentui::widget::TabSelect::new(&cx.app)
+                .options(options)
+                .select(selected)
+                .show_description(false)
+                .tab_width(18);
+            let weak_tab = weak.clone();
+            let sid_tab = sid.clone();
+            let chats_tab = chats_template.clone();
+            tabs.on_change(move |_, index, _| {
+                let Some(tui) = weak_tab.upgrade() else { return };
+                let Some(chat) = chats_tab.get(index) else { return };
+                let Some(id) = chat["id"].as_str() else { return };
+                let title = chat["title"].as_str().unwrap_or("Chat").to_owned();
+                team_chat_view(
+                    &tui,
+                    sid_tab.clone(),
+                    id.to_owned(),
+                    title,
+                    chat["enabled"].as_bool().unwrap_or(true),
+                    chat["muted"].as_bool().unwrap_or(false),
+                );
+            });
+            View::new(&cx.app).column().child(&tabs).child(&list_view)
+        },
+        None,
+        DialogOptions::new(DialogSize::Large).key(key),
+    );
+}
+
 pub(crate) fn open_select(
     tui: &Tui,
     title: impl Into<String>,
@@ -1996,13 +2068,31 @@ fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, ena
     let view_chat = chat_id.clone();
     let view_title = title.clone();
     let generation = TEAM_VIEW_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    let client = tui.data.client().clone();
+    let req_sid = sid.clone();
+    let req_chat = chat_id.clone();
     tui.app.spawn(
-        call_json(tui.data.client(), "GET", format!("/api/reallycode/session/{sid}/team-chats/{chat_id}/messages?limit=100"), None),
-        bind!(tui, |tui, _, result| {
+        async move {
+            let chats = call_json(&client, "GET", format!("/api/reallycode/session/{req_sid}/team-chats"), None).await;
+            let messages = call_json(
+                &client,
+                "GET",
+                format!("/api/reallycode/session/{req_sid}/team-chats/{req_chat}/messages?limit=100"),
+                None,
+            )
+            .await;
+            (chats, messages)
+        },
+        bind!(tui, |tui, _, pair| {
             if current_session(&tui).as_ref() != Some(&view_sid) {
                 return;
             }
-            let value = match result {
+            let (chats_result, messages_result) = pair;
+            let chats = chats_result
+                .ok()
+                .and_then(|value| value["data"].as_array().cloned())
+                .unwrap_or_default();
+            let value = match messages_result {
                 Ok(value) => value,
                 Err(error) => return toast(&tui, Variant::Error, error),
             };
@@ -2030,7 +2120,8 @@ fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, ena
             let timer_chat = chat.clone();
             let timer_title = title.clone();
             let description = if messages.is_empty() { format!("{title} · no messages yet") } else { format!("{title} · {} message(s)", messages.len()) };
-            open_keyed_select(&tui, dialog_key, format!("Team chat · {title}"), Some(description), rows, move |tui, choice| match choice.value.as_str() {
+            let current_chat_id = chat.clone();
+            open_team_select(&tui, dialog_key, sid.clone(), chats, current_chat_id, format!("Team chat · {title}"), Some(description), rows, move |tui, choice| match choice.value.as_str() {
                 "send" => {
                     let (sid, chat, title) = (sid.clone(), chat.clone(), title.clone());
                     fake_field(tui, "Team chat message", "", move |tui, text| {
