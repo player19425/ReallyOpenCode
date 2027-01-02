@@ -524,6 +524,28 @@ impl SessionService {
         Ok(self.model_menu())
     }
 
+    /// Mega Swarm settings stored under `reallyopencode.mega_swarm`.
+    pub fn mega_swarm(&self) -> Value {
+        let Some(root) = self.config.get("reallyopencode") else { return json!({}) };
+        root.get("mega_swarm").cloned().unwrap_or_else(|| json!({}))
+    }
+
+    /// Merge/replace `reallyopencode.mega_swarm` in the global ReallyCode settings file and reload.
+    pub fn set_mega_swarm(&self, settings: &Value) -> ApiResult<Value> {
+        let object = settings
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("mega_swarm must be a JSON object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "enabled" | "max_children" | "max_active" | "max_depth") {
+                return Err(ApiError::bad_request(format!("Unknown mega_swarm key: {key}")));
+            }
+        }
+        self.config
+            .update_really_global(&json!({ "mega_swarm": settings }))
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        Ok(self.mega_swarm())
+    }
+
     /// Pause provider stream consumption for an active run (used by Pause & edit).
     pub fn pause_session(&self, id: &str) -> ApiResult<Value> {
         self.load_session(id)?;

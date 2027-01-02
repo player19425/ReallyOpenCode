@@ -296,6 +296,10 @@ pub fn router(state: AppState) -> Router {
             get(handlers::reallycode_model_menu_get).put(handlers::reallycode_model_menu_put),
         )
         .route(
+            "/api/reallycode/mega-swarm",
+            get(handlers::reallycode_mega_swarm_get).put(handlers::reallycode_mega_swarm_put),
+        )
+        .route(
             "/api/reallycode/session/{sessionID}/team-chats",
             get(handlers::team_chat_list).post(handlers::team_chat_create),
         )

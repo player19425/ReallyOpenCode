@@ -1593,6 +1593,17 @@ pub async fn reallycode_model_menu_put(State(state): State<AppState>, body: Byte
     Ok(json_response(json!({ "data": updated })))
 }
 
+pub async fn reallycode_mega_swarm_get(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(json!({ "data": state.sessions().mega_swarm() })))
+}
+
+pub async fn reallycode_mega_swarm_put(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let settings = value.get("mega_swarm").unwrap_or(&value);
+    let updated = state.sessions().set_mega_swarm(settings)?;
+    Ok(json_response(json!({ "data": updated })))
+}
+
 pub async fn team_chat_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
