@@ -284,6 +284,7 @@ pub fn router(state: AppState) -> Router {
             "/api/session/{sessionID}/continue",
             post(handlers::session_continue),
         )
+        .route("/api/reallycode/info", get(handlers::reallycode_info))
         .route(
             "/api/reallycode/session/{sessionID}/team-chats",
             get(handlers::team_chat_list).post(handlers::team_chat_create),

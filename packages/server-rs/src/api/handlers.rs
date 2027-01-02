@@ -1566,6 +1566,27 @@ pub async fn team_chat_list(
     Ok(json_response(state.sessions().team_chats(&session_id)?))
 }
 
+/// Runtime capabilities of the ReallyCode native server, so clients can hide unsupported features
+/// instead of failing when they talk to an original OpenCode server.
+pub async fn reallycode_info() -> Response {
+    json_response(json!({
+        "data": {
+            "name": "ReallyCode",
+            "runtime": "rust",
+            "version": option_env!("OPENCODE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            "capabilities": {
+                "fakeContext": true,
+                "prefill": true,
+                "teamChat": true,
+                "teamChatSse": true,
+                "liveEdit": false,
+                "modelMenu": true,
+                "compression": true
+            }
+        }
+    }))
+}
+
 pub async fn team_chat_create(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
