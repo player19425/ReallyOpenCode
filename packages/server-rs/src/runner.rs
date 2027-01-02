@@ -1084,6 +1084,8 @@ async fn run(svc: SessionService, session_id: String, control_only: bool, mut pr
             last_usage_input = Some(tokens as f64);
         }
 
+        apply_live_edits(&svc, &session_id, &assistant_id, &mut assistant);
+
         let mut settled = result.failed_tools;
         if final_step {
             fail_open_tools(
@@ -2165,6 +2167,83 @@ fn deliver_inbox(svc: &SessionService, session_id: &str) -> Option<(String, bool
         );
     }
     None
+}
+
+/// Queued live edits for an in-flight assistant message: applied at the next step boundary.
+pub(crate) struct LiveEdit {
+    pub message_id: String,
+    pub kind: String,
+    pub ordinal: usize,
+    pub text: String,
+}
+
+fn live_edits() -> &'static Mutex<HashMap<String, Vec<LiveEdit>>> {
+    static EDITS: OnceLock<Mutex<HashMap<String, Vec<LiveEdit>>>> = OnceLock::new();
+    EDITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Queue a live edit for a running session's assistant message.
+pub(crate) fn queue_live_edit(session_id: &str, message_id: &str, kind: &str, ordinal: usize, text: &str) {
+    let mut edits = lock(live_edits());
+    edits.entry(session_id.to_string()).or_default().push(LiveEdit {
+        message_id: message_id.to_string(),
+        kind: kind.to_string(),
+        ordinal,
+        text: text.to_string(),
+    });
+}
+
+fn take_live_edits(session_id: &str) -> Vec<LiveEdit> {
+    lock(live_edits()).remove(session_id).unwrap_or_default()
+}
+
+/// Sets the nth `kind` part's text, adding it when the part does not exist yet.
+pub(crate) fn apply_part_text(assistant: &mut Value, kind: &str, ordinal: usize, text: &str) -> bool {
+    let Some(content) = assistant.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    if let Some(part) = content
+        .iter_mut()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some(kind))
+        .nth(ordinal)
+    {
+        if part.get("text").and_then(Value::as_str) == Some(text) {
+            return false;
+        }
+        if let Some(object) = part.as_object_mut() {
+            object.insert("text".into(), json!(text));
+            return true;
+        }
+        return false;
+    }
+    content.push(json!({"type": kind, "text": text}));
+    true
+}
+
+fn apply_live_edits(svc: &SessionService, session_id: &str, assistant_id: &str, assistant: &mut Value) -> bool {
+    let edits = take_live_edits(session_id);
+    if edits.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for edit in edits {
+        if edit.message_id != assistant_id {
+            continue;
+        }
+        if apply_part_text(assistant, &edit.kind, edit.ordinal, &edit.text) {
+            changed = true;
+        }
+    }
+    if changed {
+        persist_message(svc, session_id, assistant);
+        emit_durable(
+            svc,
+            session_id,
+            "session.message.content.updated",
+            json!({ "sessionID": session_id, "assistantMessageID": assistant_id }),
+        );
+    }
+    changed
 }
 
 fn load_history(svc: &SessionService, session_id: &str) -> Vec<Value> {
@@ -3909,6 +3988,16 @@ mod tests {
                 .iter()
                 .any(|message| message.text().contains("old request"))
         );
+    }
+
+    #[test]
+    fn apply_part_text_updates_reasoning_and_text_parts() {
+        let mut assistant = json!({"content": [{"type": "reasoning", "text": "old thought"}, {"type": "text", "text": "answer"}]});
+        assert!(apply_part_text(&mut assistant, "reasoning", 0, "new thought"));
+        assert_eq!(assistant["content"][0]["text"], "new thought");
+        assert!(!apply_part_text(&mut assistant, "reasoning", 0, "new thought"));
+        assert!(apply_part_text(&mut assistant, "reasoning", 1, "second thought"));
+        assert_eq!(assistant["content"].as_array().unwrap().len(), 3);
     }
 
     #[test]

@@ -500,6 +500,26 @@ impl SessionService {
         self.fake_edit(id, crate::store::FakeEdit::Reset).map(drop)
     }
 
+    /// Queue a live text/reasoning edit for a running session's assistant message; applied at the
+    /// next step boundary by the runner (pause-edit-resume foundation).
+    pub fn live_edit_message(&self, id: &str, message_id: &str, body: &Value) -> ApiResult<Value> {
+        self.load_session(id)?;
+        if !self.is_active(id) {
+            return Err(ApiError::conflict("Session is not active; use the normal fake edit"));
+        }
+        let kind = body.get("type").and_then(Value::as_str).unwrap_or("reasoning");
+        if !matches!(kind, "text" | "reasoning") {
+            return Err(ApiError::bad_request("type must be text or reasoning"));
+        }
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad_request("text is required"))?;
+        let ordinal = body.get("ordinal").and_then(Value::as_u64).unwrap_or(0) as usize;
+        crate::runner::queue_live_edit(id, message_id, kind, ordinal, text);
+        Ok(json!({ "data": { "queued": true, "messageID": message_id } }))
+    }
+
     /// Continue generation from an edited/real assistant message with assistant prefill semantics:
     /// no new user turn is added; history is truncated to end at [message_id].
     pub fn continue_assistant(&self, id: &str, message_id: &str) -> ApiResult<Value> {

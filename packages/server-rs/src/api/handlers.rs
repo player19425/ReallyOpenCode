@@ -1559,6 +1559,15 @@ pub async fn session_continue(
     Ok(json_response(reply))
 }
 
+pub async fn session_live_edit(
+    State(state): State<AppState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    Ok(json_response(state.sessions().live_edit_message(&session_id, &message_id, &value)?))
+}
+
 pub async fn team_chat_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
