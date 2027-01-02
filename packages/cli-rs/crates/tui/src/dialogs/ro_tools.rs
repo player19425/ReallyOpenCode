@@ -7,6 +7,45 @@ use serde_json::{Value, json};
 
 use crate::prelude::*;
 
+use opencode_api::generated::V2Event;
+use opencode_api::kinds::EventKinds;
+use std::sync::{Mutex, OnceLock};
+
+struct TeamViewState {
+    sid: SessionID,
+    chat_id: String,
+    title: String,
+    enabled: bool,
+    muted: bool,
+}
+
+fn team_view_state() -> &'static Mutex<Option<TeamViewState>> {
+    static STATE: OnceLock<Mutex<Option<TeamViewState>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn refresh_team_chat_from_event(tui: &Tui, raw: &Value) {
+    let Some(event_type) = raw.get("type").and_then(Value::as_str) else { return };
+    if !matches!(event_type, "team.chat.message" | "team.chat.created" | "team.chat.updated") {
+        return;
+    }
+    let state = {
+        let guard = team_view_state().lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.as_ref().map(|state| {
+            (state.sid.clone(), state.chat_id.clone(), state.title.clone(), state.enabled, state.muted)
+        })
+    };
+    let Some((sid, chat_id, title, enabled, muted)) = state else { return };
+    let key = format!("team-chat:{chat_id}");
+    if tui.dialogs.key().as_deref() != Some(key.as_str()) {
+        return;
+    }
+    if current_session(tui).map(|current| current.0) != Some(sid.0.clone()) {
+        return;
+    }
+    team_chat_view(tui, sid, chat_id, title, enabled, muted);
+}
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static CLICK_SET: AtomicBool = AtomicBool::new(false);
@@ -71,6 +110,17 @@ pub fn install(tui: &Rc<Tui>) {
             .slash("jailbreaks"),
     ];
     tui.keymap.install("reallyopencode tools", [KeymapLayer::global(commands)]);
+    // Real SSE refresh: the native server publishes team.chat.* as unknown V2 events; listen to their tags.
+    let subscription = crate::features::events::subscribe(
+        tui,
+        EventKinds::named(["team.chat.message", "team.chat.created", "team.chat.updated"]),
+        |tui, event| {
+            if let V2Event::Unknown(raw) = event {
+                refresh_team_chat_from_event(tui, raw);
+            }
+        },
+    );
+    std::mem::forget(subscription);
 }
 
 fn tools(tui: &Tui) {
@@ -1757,6 +1807,16 @@ fn team_chats(tui: &Tui, sid: SessionID) {
 }
 
 fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, enabled: bool, muted: bool) {
+    {
+        let mut guard = team_view_state().lock().unwrap_or_else(|poison| poison.into_inner());
+        *guard = Some(TeamViewState {
+            sid: sid.clone(),
+            chat_id: chat_id.clone(),
+            title: title.clone(),
+            enabled,
+            muted,
+        });
+    }
     let view_sid = sid.clone();
     let view_chat = chat_id.clone();
     let view_title = title.clone();
