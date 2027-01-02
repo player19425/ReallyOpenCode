@@ -67,7 +67,9 @@ impl User {
         let id = Rc::new(RefCell::new(String::new()));
         let (weak, session, clicked) = (cx.tui.weak(), cx.session.clone(), id.clone());
         body.mouse_pointer(MousePointer::POINTER).on_mouse(move |cx, event| {
-            if event.kind != MouseEventKind::Up(MouseButton::Left) {
+            let left = event.kind == MouseEventKind::Up(MouseButton::Left);
+            let right = event.kind == MouseEventKind::Up(MouseButton::Right);
+            if !left && !right {
                 return;
             }
             let Some(tui) = weak.upgrade() else { return };
@@ -81,7 +83,14 @@ impl User {
             let message = clicked.borrow().clone();
             if crate::dialogs::ro_tools::visual_active(&tui, &session) {
                 cx.stop_propagation();
-                crate::dialogs::ro_tools::edit_clicked(&tui, &session, &message);
+                if right {
+                    crate::dialogs::ro_tools::edit_clicked(&tui, &session, &message);
+                } else {
+                    crate::dialogs::ro_tools::edit_message_clicked(&tui, &session, &message);
+                }
+                return;
+            }
+            if !left {
                 return;
             }
             let delivery = tui.data.read(|state| crate::routes::session::queued::delivery(state, &session, &message));

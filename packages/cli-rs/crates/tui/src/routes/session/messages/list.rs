@@ -3312,9 +3312,15 @@ impl Row {
             && matches!(spec, Spec::Part { .. } | Spec::Footer(_) | Spec::Group(_))
             && let Some(info) = spec.key().message().and_then(|key| cx.message(key))
         {
+            let part = match spec {
+                Spec::Part { part, .. } => Some(*part),
+                _ => None,
+            };
             let (weak, session, id) = (cx.tui.weak(), cx.session.clone(), info.id().to_owned());
             wrapper.on_mouse(move |cx, event| {
-                if event.kind != MouseEventKind::Up(MouseButton::Left) {
+                let left = event.kind == MouseEventKind::Up(MouseButton::Left);
+                let right = event.kind == MouseEventKind::Up(MouseButton::Right);
+                if !left && !right {
                     return;
                 }
                 let Some(tui) = weak.upgrade() else { return };
@@ -3323,7 +3329,10 @@ impl Row {
                     && crate::features::links::link_at(&tui.app, event.x, event.y).is_none()
                 {
                     cx.stop_propagation();
-                    crate::dialogs::ro_tools::edit_clicked(&tui, &session, &id);
+                    match (left, part) {
+                        (true, Some(part)) => crate::dialogs::ro_tools::edit_part_clicked(&tui, &session, &id, part),
+                        _ => crate::dialogs::ro_tools::edit_clicked(&tui, &session, &id),
+                    }
                 }
             });
         }

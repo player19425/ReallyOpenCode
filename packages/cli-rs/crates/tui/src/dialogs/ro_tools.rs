@@ -1195,7 +1195,59 @@ struct FakeMessage {
 }
 
 pub(crate) fn edit_clicked(tui: &Tui, session: &SessionID, message: &str) {
+    fetch_fake_message(tui, session, message, |tui, msg| msg.menu(tui));
+}
+
+/// Left-click on a user bubble in visual mode: edit its text directly instead of opening the menu.
+pub(crate) fn edit_message_clicked(tui: &Tui, session: &SessionID, message: &str) {
+    fetch_fake_message(tui, session, message, |tui, msg| {
+        if msg.data["text"].is_string() {
+            msg.field(tui, "Edit text", "/text".into());
+        } else {
+            msg.menu(tui);
+        }
+    });
+}
+
+/// Left-click on an assistant part in visual mode: open that part's editor straight away.
+pub(crate) fn edit_part_clicked(tui: &Tui, session: &SessionID, message: &str, part: crate::routes::session::messages::list::Part) {
+    fetch_fake_message(tui, session, message, move |tui, msg| match content_index(&msg.data, part) {
+        Some(i) if matches!(part, crate::routes::session::messages::list::Part::Tool(_)) => msg.part(tui, i),
+        Some(i) if msg.data["content"][i]["text"].is_string() => {
+            let title = if matches!(part, crate::routes::session::messages::list::Part::Reasoning(_)) {
+                "Edit reasoning"
+            } else {
+                "Edit text"
+            };
+            msg.field(tui, title, format!("/content/{i}/text"));
+        }
+        Some(i) => msg.part(tui, i),
+        None => msg.menu(tui),
+    });
+}
+
+fn nth_kind(data: &Value, kind: &str, ordinal: usize) -> Option<usize> {
+    data["content"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| part["type"] == kind)
+        .nth(ordinal)
+        .map(|(index, _)| index)
+}
+
+fn content_index(data: &Value, part: crate::routes::session::messages::list::Part) -> Option<usize> {
+    use crate::routes::session::messages::list::Part;
+    match part {
+        Part::Tool(index) => data["content"].get(index).is_some().then_some(index),
+        Part::Text(ordinal) => nth_kind(data, "text", ordinal),
+        Part::Reasoning(ordinal) => nth_kind(data, "reasoning", ordinal),
+    }
+}
+
+fn fetch_fake_message(tui: &Tui, session: &SessionID, message: &str, on_ready: impl Fn(&Tui, FakeMessage) + 'static) {
     let (sid, id) = (session.clone(), message.to_owned());
+    let on_ready = Rc::new(on_ready);
     tui.app.spawn(
         call_json(tui.data.client(), "GET", format!("/api/session/{sid}/message/{id}"), None),
         bind!(tui, |tui, _, result| {
@@ -1204,7 +1256,8 @@ pub(crate) fn edit_clicked(tui: &Tui, session: &SessionID, message: &str) {
             }
             match result {
                 Ok(mut value) if value["data"].is_object() => {
-                    FakeMessage { sid: sid.clone(), id: id.clone(), data: value["data"].take() }.menu(&tui)
+                    let msg = FakeMessage { sid: sid.clone(), id: id.clone(), data: value["data"].take() };
+                    on_ready(&tui, msg);
                 }
                 Ok(_) => toast(&tui, Variant::Error, "Message not available"),
                 Err(error) => toast(&tui, Variant::Error, error),
