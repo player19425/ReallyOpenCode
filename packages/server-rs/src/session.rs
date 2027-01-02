@@ -4172,6 +4172,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn continue_requires_idle_assistant_and_prefill_capability() {
+        let env = service();
+        let svc = &env.service;
+        svc.db
+            .upsert_session(&json!({"id":"s","model":{"providerID":"anthropic","id":"claude"}}))
+            .unwrap();
+        svc.db
+            .insert_message("s", &json!({"id":"u","type":"user","text":"hi"}))
+            .unwrap();
+        assert_eq!(svc.continue_assistant("s", "u").unwrap_err().status.as_u16(), 400);
+        assert_eq!(svc.continue_assistant("s", "missing").unwrap_err().status.as_u16(), 404);
+        svc.db
+            .upsert_session(&json!({"id":"o","model":{"providerID":"openai","id":"gpt"}}))
+            .unwrap();
+        svc.db
+            .insert_message(
+                "o",
+                &json!({"id":"a","type":"assistant","content":[{"type":"text","text":"hello"}]}),
+            )
+            .unwrap();
+        let unsupported = svc.continue_assistant("o", "a").unwrap_err();
+        assert_eq!(unsupported.status.as_u16(), 422);
+        assert_eq!(unsupported.tag, "PrefillUnsupported");
+    }
+
+    #[tokio::test]
     async fn fake_undo_survives_reopen_and_reset_keeps_new_messages() {
         let mut env = service();
         let path = env._dir.path().join("fake.sqlite");
