@@ -4023,27 +4023,30 @@ mod tests {
         use axum::{Router, body::Body, routing::post};
         use bytes::Bytes;
         use futures_util::{StreamExt, stream};
+        use std::sync::Arc;
 
         let first = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n".to_owned();
         let second = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned();
-        let handler = move || {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_for_route = gate.clone();
+        let route = post(move || {
             let first = first.clone();
             let second = second.clone();
+            let gate = gate_for_route.clone();
             async move {
-                let chunks = stream::iter(vec![(first, 0u64), (second, 500u64)]).then(|(chunk, delay)| async move {
-                    if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                    }
-                    Ok::<_, std::io::Error>(Bytes::from(chunk))
+                let first_chunk = stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(first)) });
+                let second_chunk = stream::once(async move {
+                    gate.notified().await;
+                    Ok::<_, std::io::Error>(Bytes::from(second))
                 });
                 axum::response::Response::builder()
                     .status(200)
                     .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(chunks))
+                    .body(Body::from_stream(first_chunk.chain(second_chunk)))
                     .unwrap()
             }
-        };
-        let app = Router::new().route("/v1/chat/completions", post(move || handler()));
+        });
+        let app = Router::new().route("/v1/chat/completions", route);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -4074,9 +4077,14 @@ mod tests {
             .unwrap();
         crate::runner::start(svc.clone(), "s".to_owned());
         let mut assistant_id: Option<String> = None;
-        for _ in 0..80 {
+        for _ in 0..160 {
             let messages = svc.db.list_messages("s").unwrap_or_default();
-            if let Some(found) = messages.iter().find(|message| message["type"] == "assistant") {
+            if let Some(found) = messages.iter().find(|message| {
+                message["type"] == "assistant"
+                    && message["content"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["text"].as_str().is_some_and(|text| !text.is_empty())))
+            }) {
                 assistant_id = found["id"].as_str().map(str::to_owned);
                 if assistant_id.is_some() {
                     break;
@@ -4084,12 +4092,13 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let assistant_id = assistant_id.expect("assistant message started");
-        let _ = svc.pause_session("s");
+        let assistant_id = assistant_id.expect("first streamed chunk persisted");
+        svc.pause_session("s").unwrap();
         svc.live_edit_message("s", &assistant_id, &json!({"type": "text", "ordinal": 0, "text": "EDITED "}))
             .unwrap();
         svc.resume_session("s").unwrap();
-        for _ in 0..200 {
+        gate.notify_one();
+        for _ in 0..160 {
             if !svc.is_active("s") {
                 break;
             }
@@ -4101,7 +4110,7 @@ mod tests {
             .as_array()
             .map(|items| items.iter().filter_map(|item| item["text"].as_str()).collect::<String>())
             .unwrap_or_default();
-        assert_eq!(joined, "EDITED hello world", "live edit + resume mismatch: {joined:?} assistant={assistant}");
+        assert_eq!(joined, "EDITED world", "live edit + resume mismatch: {joined:?} assistant={assistant}");
         server.abort();
     }
 
