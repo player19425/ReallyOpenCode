@@ -502,11 +502,8 @@ impl SessionService {
 
     /// Model menu overrides stored under `reallyopencode.model_menu` (empty object when unset).
     pub fn model_menu(&self) -> Value {
-        self.config
-            .get("reallyopencode")
-            .and_then(|root| root.get("model_menu"))
-            .cloned()
-            .unwrap_or_else(|| json!({}))
+        let root = self.config.get("reallyopencode");
+        root.get("model_menu").cloned().unwrap_or_else(|| json!({}))
     }
 
     /// Replace `reallyopencode.model_menu` in the global ReallyCode settings file and reload config.
