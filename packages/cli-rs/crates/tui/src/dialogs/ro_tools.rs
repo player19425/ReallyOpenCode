@@ -7,6 +7,27 @@ use serde_json::{Value, json};
 
 use crate::prelude::*;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static CLICK_SET: AtomicBool = AtomicBool::new(false);
+static CLICK_X: AtomicU32 = AtomicU32::new(0);
+static CLICK_Y: AtomicU32 = AtomicU32::new(0);
+
+/// Remembers where the transcript was clicked so the next inline editor opens over that row.
+pub(crate) fn remember_click(x: u16, y: u16) {
+    CLICK_X.store(u32::from(x), Ordering::Relaxed);
+    CLICK_Y.store(u32::from(y), Ordering::Relaxed);
+    CLICK_SET.store(true, Ordering::Relaxed);
+}
+
+fn take_click() -> Option<(u32, u32)> {
+    if CLICK_SET.swap(false, Ordering::Relaxed) {
+        Some((CLICK_X.load(Ordering::Relaxed), CLICK_Y.load(Ordering::Relaxed)))
+    } else {
+        None
+    }
+}
+
 pub fn install(tui: &Rc<Tui>) {
     let commands = vec![
         TuiCommand::new("ro.tools", bind!(tui, |tui, _, _| tools(&tui)))
@@ -1158,6 +1179,7 @@ fn fake_confirm(tui: &Tui, title: &str, yes: impl Fn(&Tui) + 'static) {
 
 fn fake_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &str) + 'static) {
     let (title, initial, weak, submit) = (title.to_owned(), initial.to_owned(), tui.weak(), Rc::new(submit));
+    let anchor = take_click();
     tui.dialogs.replace(
         move |cx| {
             let (weak, submit) = (weak.clone(), submit.clone());
@@ -1179,7 +1201,7 @@ fn fake_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &str)
             view
         },
         None,
-        DialogOptions::new(DialogSize::Large),
+        anchor.map_or_else(|| DialogOptions::new(DialogSize::Large), |(x, y)| DialogOptions::new(DialogSize::Large).at(x, y)),
     );
 }
 

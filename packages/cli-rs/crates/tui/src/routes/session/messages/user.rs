@@ -81,6 +81,7 @@ impl User {
                 return;
             }
             let message = clicked.borrow().clone();
+            crate::dialogs::ro_tools::remember_click(event.x, event.y);
             if right {
                 cx.stop_propagation();
                 crate::dialogs::ro_tools::context_menu(&tui, &session, &message, None);

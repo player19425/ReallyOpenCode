@@ -45,15 +45,22 @@ pub struct DialogOptions {
     pub size: DialogSize,
     /// Identifies the dialog, so callers can tell which one is open ([`Dialogs::key`]).
     pub key: Option<String>,
+    /// Anchors the dialog near this terminal cell instead of the top gap (inline editors).
+    pub anchor: Option<(u32, u32)>,
 }
 
 impl DialogOptions {
     pub fn new(size: DialogSize) -> Self {
-        Self { size, key: None }
+        Self { size, key: None, anchor: None }
     }
 
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    pub fn at(mut self, x: u32, y: u32) -> Self {
+        self.anchor = Some((x, y));
         self
     }
 }
@@ -84,6 +91,7 @@ struct Inner {
     stack: RefCell<Vec<Entry>>,
     size: Cell<DialogSize>,
     centered: Cell<bool>,
+    anchor: Cell<Option<(u32, u32)>>,
     /// Raise the dialog when its content does not fit below the usual top gap.
     fit: Cell<bool>,
     /// Drop the dialog's own padding and inter-block gaps once its content cannot fit even at the top.
@@ -132,6 +140,7 @@ impl Dialogs {
             stack: RefCell::new(Vec::new()),
             size: Cell::new(DialogSize::Medium),
             centered: Cell::new(false),
+            anchor: Cell::new(None),
             fit: Cell::new(false),
             tight: Cell::new(false),
             mode: RefCell::new(None),
@@ -257,6 +266,7 @@ impl Dialogs {
         self.close_all();
         self.0.size.set(options.size);
         self.0.centered.set(false);
+        self.0.anchor.set(options.anchor);
         self.0.fit.set(false);
         self.0.tight.set(false);
         self.0.panel.shrink(1.0);
@@ -346,6 +356,7 @@ impl Dialogs {
         self.close_all();
         self.0.size.set(DialogSize::Medium);
         self.0.centered.set(false);
+        self.0.anchor.set(None);
         self.0.fit.set(false);
         self.0.tight.set(false);
         self.0.panel.shrink(1.0);
@@ -424,7 +435,12 @@ impl Dialogs {
             entry.content.gap(if tight { 0 } else { 1 });
             entry.content.padding_edge(Edge::Bottom, if tight { 0 } else { 1 });
         }
-        let top = if centered {
+        let anchor = self.0.anchor.get();
+        let (w32, h32) = (u32::from(width), u32::from(height));
+        let left = anchor.map_or(0, |(x, _)| x.min(w32.saturating_sub(24)));
+        let top = if let Some((_, y)) = anchor {
+            y.saturating_sub(2).min(h32.saturating_sub(4)) as f32
+        } else if centered {
             0.0
         } else if fit {
             (available - needed).clamp(0.0, available / 4.0)
@@ -434,8 +450,10 @@ impl Dialogs {
         self.0
             .backdrop
             .size(u32::from(width), u32::from(height))
-            .justify(if centered { Justify::Center } else { Justify::Start })
+            .align_items(if anchor.is_some() { Align::Start } else { Align::Center })
+            .justify(Justify::Start)
             .padding_edge(Edge::Top, top)
+            .padding_edge(Edge::Left, left as u32)
             .visible(open);
         // The open dialog drew its rows in the theme it was built in, so the panel keeps that background until it
         // is built again.
@@ -443,7 +461,12 @@ impl Dialogs {
             Some(entry) => entry.cx.theme.background.base,
             None => self.0.theme.borrow().surface(Surface::Dialog).background.base,
         };
-        self.0.panel.width(self.0.size.get().width()).max_width(i32::from(width) - 2).bg(background);
+        let panel_width = if anchor.is_some() {
+            self.0.size.get().width().min(w32.saturating_sub(left + 2).max(24))
+        } else {
+            self.0.size.get().width()
+        };
+        self.0.panel.width(panel_width).max_width(i32::from(width) - 2).bg(background);
         self.told();
     }
 

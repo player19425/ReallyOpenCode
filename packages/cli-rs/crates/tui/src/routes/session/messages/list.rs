@@ -3326,6 +3326,7 @@ impl Row {
                 if tui.app.selected_text().is_none_or(|s| s.is_empty())
                     && crate::features::links::link_at(&tui.app, event.x, event.y).is_none()
                 {
+                    crate::dialogs::ro_tools::remember_click(event.x, event.y);
                     if right {
                         cx.stop_propagation();
                         crate::dialogs::ro_tools::context_menu(&tui, &session, &id, part);
