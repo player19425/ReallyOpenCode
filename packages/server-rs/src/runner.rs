@@ -4019,6 +4019,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_and_live_edit_apply_during_a_real_mock_provider_run() {
+        use axum::{Router, body::Body, routing::post};
+        use bytes::Bytes;
+        use futures_util::{StreamExt, stream};
+
+        let first = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n".to_owned();
+        let second = "data: {\"id\":\"c1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned();
+        let handler = move || {
+            let first = first.clone();
+            let second = second.clone();
+            async move {
+                let chunks = stream::iter(vec![(first, 0u64), (second, 400u64)]).then(|(chunk, delay)| async move {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    Ok::<_, std::io::Error>(Bytes::from(chunk))
+                });
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(chunks))
+                    .unwrap()
+            }
+        };
+        let app = Router::new().route("/v1/chat/completions", post(move || handler()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let config = format!(
+            r#"{{
+                "provider": {{
+                    "myllm": {{
+                        "api": "openai-compatible",
+                        "options": {{ "baseURL": "http://{addr}/v1", "apiKey": "test-key" }},
+                        "models": {{ "m": {{ "name": "Mock", "limit": {{ "context": 8000, "output": 1024 }} }} }}
+                    }}
+                }}
+            }}"#
+        );
+        let (svc, _dir) = agent_service(Some(&config));
+        svc.db
+            .upsert_session(&json!({
+                "id": "s",
+                "agent": "chat",
+                "model": {"providerID": "myllm", "id": "m"},
+                "location": {"directory": _dir.path()}
+            }))
+            .unwrap();
+        svc.db
+            .insert_message("s", &json!({"id": "u1", "type": "user", "text": "hi"}))
+            .unwrap();
+        crate::runner::start(svc.clone(), "s".to_owned());
+        let mut assistant_id: Option<String> = None;
+        for _ in 0..80 {
+            let messages = svc.db.list_messages("s").unwrap_or_default();
+            if let Some(found) = messages.iter().find(|message| {
+                message["type"] == "assistant"
+                    && message["content"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|item| item["text"].as_str().is_some_and(|text| !text.is_empty())))
+            }) {
+                assistant_id = found["id"].as_str().map(str::to_owned);
+                if assistant_id.is_some() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let assistant_id = assistant_id.expect("assistant message started");
+        svc.pause_session("s").unwrap();
+        svc.live_edit_message("s", &assistant_id, &json!({"type": "text", "ordinal": 0, "text": "EDITED "}))
+            .unwrap();
+        svc.resume_session("s").unwrap();
+        for _ in 0..120 {
+            if !svc.is_active("s") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let messages = svc.db.list_messages("s").unwrap();
+        let assistant = messages.iter().find(|message| message["id"] == assistant_id.as_str()).expect("assistant");
+        let joined = assistant["content"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|item| item["text"].as_str()).collect::<String>())
+            .unwrap_or_default();
+        assert_eq!(joined, "EDITED world", "live edit + resume mismatch: {joined:?} assistant={assistant}");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn queued_live_edit_applies_to_current_assistant_and_pause_flags_round_trip() {
         let (svc, _dir) = agent_service(None);
         svc.db.upsert_session(&json!({"id": "s"})).unwrap();
