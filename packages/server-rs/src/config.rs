@@ -324,6 +324,25 @@ impl ConfigService {
         Ok(())
     }
 
+    /// Merge a patch into the global ReallyCode-only settings (`reallyopencode.json`) and reload.
+    pub fn update_really_global(&self, patch: &Value) -> Result<(), ConfigUpdateError> {
+        let path = self.global_dir().join("reallyopencode.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}\n".to_string(),
+            Err(err) => return Err(ConfigUpdateError::Io(err.to_string())),
+        };
+        let mut current: Value = serde_json::from_str(&text).map_err(|err| ConfigUpdateError::Invalid(err.to_string()))?;
+        if !current.is_object() {
+            current = serde_json::json!({});
+        }
+        deep_merge(&mut current, patch);
+        let updated = serde_json::to_string_pretty(&current).map_err(|err| ConfigUpdateError::Invalid(err.to_string()))? + "\n";
+        write_atomic(&path, &updated).map_err(|err| ConfigUpdateError::Io(err.to_string()))?;
+        let _ = self.reload();
+        Ok(())
+    }
+
     fn with_value<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
         match self.inner.read() {
             Ok(state) => f(&state.value),

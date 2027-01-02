@@ -292,6 +292,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/session/{sessionID}/resume", post(handlers::session_resume))
         .route("/api/reallycode/info", get(handlers::reallycode_info))
         .route(
+            "/api/reallycode/model-menu",
+            get(handlers::reallycode_model_menu_get).put(handlers::reallycode_model_menu_put),
+        )
+        .route(
             "/api/reallycode/session/{sessionID}/team-chats",
             get(handlers::team_chat_list).post(handlers::team_chat_create),
         )

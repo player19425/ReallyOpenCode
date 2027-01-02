@@ -1582,6 +1582,17 @@ pub async fn session_resume(
     Ok(json_response(state.sessions().resume_session(&session_id)?))
 }
 
+pub async fn reallycode_model_menu_get(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(json_response(json!({ "data": state.sessions().model_menu() })))
+}
+
+pub async fn reallycode_model_menu_put(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let menu = value.get("model_menu").unwrap_or(&value);
+    let updated = state.sessions().set_model_menu(menu)?;
+    Ok(json_response(json!({ "data": updated })))
+}
+
 pub async fn team_chat_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,

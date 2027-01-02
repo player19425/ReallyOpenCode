@@ -500,6 +500,31 @@ impl SessionService {
         self.fake_edit(id, crate::store::FakeEdit::Reset).map(drop)
     }
 
+    /// Model menu overrides stored under `reallyopencode.model_menu` (empty object when unset).
+    pub fn model_menu(&self) -> Value {
+        self.config
+            .get("reallyopencode")
+            .and_then(|root| root.get("model_menu"))
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// Replace `reallyopencode.model_menu` in the global ReallyCode settings file and reload config.
+    pub fn set_model_menu(&self, menu: &Value) -> ApiResult<Value> {
+        let object = menu
+            .as_object()
+            .ok_or_else(|| ApiError::bad_request("model_menu must be a JSON object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "global" | "models") {
+                return Err(ApiError::bad_request(format!("Unknown model_menu key: {key}")));
+            }
+        }
+        self.config
+            .update_really_global(&json!({ "model_menu": menu }))
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        Ok(self.model_menu())
+    }
+
     /// Pause provider stream consumption for an active run (used by Pause & edit).
     pub fn pause_session(&self, id: &str) -> ApiResult<Value> {
         self.load_session(id)?;
