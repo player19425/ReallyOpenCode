@@ -1233,6 +1233,8 @@ async fn stream_step(
     };
 
     while let Some(item) = stream.next().await {
+        // Apply queued live edits before the next delta so mid-stream thinking/text edits take effect immediately.
+        apply_live_edits(svc, session_id, assistant_id, assistant);
         let event = match item {
             Ok(event) => event,
             Err(err) => {
