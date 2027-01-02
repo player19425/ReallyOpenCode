@@ -1016,7 +1016,8 @@ pub(crate) fn context_menu(
     let active = visual_active(tui, session);
     let rows = vec![
         fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode" }, "toggle"),
-        fake_row(if part.is_some() { "Edit this part…" } else { "Edit this message…" }, "edit"),
+        fake_row("Edit message", "edit"),
+        fake_row("⏸ Pause & edit thinking (live)", "live"),
         fake_row("▶ Continue from here", "continue"),
         fake_row("Message options…", "menu"),
     ];
@@ -1028,6 +1029,7 @@ pub(crate) fn context_menu(
                 Some(part) => edit_part_clicked(tui, &sid, &id, part),
                 None => edit_message_clicked(tui, &sid, &id),
             },
+            "live" => live_edit_clicked(tui, &sid, &id),
             "continue" => save_fake(
                 tui,
                 &sid,
@@ -1043,6 +1045,46 @@ pub(crate) fn context_menu(
 
 fn fake_row(label: impl Into<String>, action: impl Into<String>) -> SelectOption<String> {
     SelectOption::new(label.into(), action.into())
+}
+
+fn live_reasoning_target(data: &Value) -> (usize, String) {
+    let mut ordinal = 0usize;
+    if let Some(items) = data["content"].as_array() {
+        for item in items {
+            if item["type"] == "reasoning" {
+                return (ordinal, item["text"].as_str().unwrap_or("").to_owned());
+            }
+            ordinal += 0;
+        }
+    }
+    (0, String::new())
+}
+
+fn live_edit_thinking(tui: &Tui, sid: SessionID, id: String, initial: String, ordinal: usize) {
+    fake_field(tui, "Pause & edit thinking", &initial, move |tui, text| {
+        let (sid, id) = (sid.clone(), id.clone());
+        tui.app.spawn(
+            call_json(
+                tui.data.client(),
+                "POST",
+                format!("/api/session/{sid}/message/{id}/fake/live-edit"),
+                Some(json!({"type": "reasoning", "ordinal": ordinal, "text": text})),
+            ),
+            bind!(tui, |tui, _, result| match result {
+                Ok(_) => toast(&tui, Variant::Info, "Live edit queued for the next step"),
+                Err(error) => toast(&tui, Variant::Error, error),
+            }),
+        );
+    });
+}
+
+fn live_edit_clicked(tui: &Tui, sid: &SessionID, id: &str) {
+    let sid = sid.clone();
+    let id = id.to_owned();
+    fetch_fake_message(tui, &sid, &id, |tui, msg| {
+        let (ordinal, initial) = live_reasoning_target(&msg.data);
+        live_edit_thinking(tui, msg.sid, msg.id, initial, ordinal);
+    });
 }
 
 fn preview(text: &str) -> String {
@@ -1369,6 +1411,7 @@ impl FakeMessage {
             rows.push(fake_row("+ Add part…", "add"));
         }
         rows.extend([
+            fake_row("⏸ Pause & edit thinking (live)", "live"),
             fake_row("▶ Continue from here", "continue"),
             fake_row("Insert message after…", "insert"),
             fake_row("Delete message…", "delete"),
@@ -1379,6 +1422,10 @@ impl FakeMessage {
             let msg = self.clone();
             match choice.value.as_str() {
                 "text" => msg.field(tui, "Edit text", "/text".into()),
+                "live" => {
+                    let (ordinal, initial) = live_reasoning_target(&msg.data);
+                    live_edit_thinking(tui, msg.sid.clone(), msg.id.clone(), initial, ordinal);
+                }
                 "continue" => save_fake(
                     tui,
                     &msg.sid,
@@ -1763,6 +1810,13 @@ mod fake_context_tests {
         expected["content"][4]["text"] = json!("new\nanswer");
         assert!(update_field(&mut data, "/content/4/text", "new\nanswer"));
         assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn live_edit_targets_first_reasoning_part() {
+        let data = json!({"content": [{"type": "text", "text": "answer"}, {"type": "reasoning", "text": "thinking"}]});
+        assert_eq!(live_reasoning_target(&data), (0, "thinking".to_owned()));
+        assert_eq!(live_reasoning_target(&json!({"content": []})), (0, String::new()));
     }
 
     #[test]
