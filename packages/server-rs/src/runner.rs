@@ -4018,6 +4018,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn queued_live_edit_applies_to_current_assistant_and_pause_flags_round_trip() {
+        let (svc, _dir) = agent_service(None);
+        svc.db.upsert_session(&json!({"id": "s"})).unwrap();
+        let mut assistant = json!({"id": "m", "type": "assistant", "content": [{"type": "reasoning", "text": "old"}]});
+        queue_live_edit("s", "m", "reasoning", 0, "new");
+        assert!(apply_live_edits(&svc, "s", "m", &mut assistant));
+        assert_eq!(assistant["content"][0]["text"], "new");
+        assert!(!apply_live_edits(&svc, "s", "m", &mut assistant));
+        pause_stream("s");
+        assert!(stream_paused("s"));
+        resume_stream("s");
+        assert!(!stream_paused("s"));
+    }
+
     #[test]
     fn apply_part_text_updates_reasoning_and_text_parts() {
         let mut assistant = json!({"content": [{"type": "reasoning", "text": "old thought"}, {"type": "text", "text": "answer"}]});
