@@ -121,6 +121,12 @@ CREATE TABLE IF NOT EXISTS team_messages (
   created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS team_messages_chat_idx ON team_messages(chat_id, created_at);
+CREATE TABLE IF NOT EXISTS team_chat_deliveries (
+  message_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  delivered_at REAL NOT NULL,
+  PRIMARY KEY(message_id, session_id)
+);
 "#;
 
 /// One stored integration credential row.
@@ -354,8 +360,7 @@ impl Store {
         Ok(out)
     }
 
-    pub fn team_chat_add_message(
-        &self,
+    pub fn team_chat_add_message(        &self,
         chat_id: &str,
         sender_kind: &str,
         sender_id: Option<&str>,
@@ -374,6 +379,47 @@ impl Store {
             "id": id, "chatID": chat_id, "senderKind": sender_kind, "senderID": sender_id,
             "text": text, "metadata": metadata, "createdAt": now,
         }))
+    }
+
+    /// Messages in the root's team chats not yet delivered to `session_id`, excluding its own sends.
+    pub fn team_chat_pending(&self, root: &str, session_id: &str) -> Result<Vec<Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.chat_id, m.sender_kind, m.sender_id, m.text, m.created_at, c.title, c.kind
+             FROM team_messages m JOIN team_chats c ON c.id = m.chat_id
+             WHERE c.root_session_id = ?1
+               AND (m.sender_id IS NULL OR m.sender_id != ?2)
+               AND NOT EXISTS (SELECT 1 FROM team_chat_deliveries d WHERE d.message_id = m.id AND d.session_id = ?2)
+             ORDER BY m.created_at ASC, m.id ASC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![root, session_id], |row| {
+            let id: String = row.get(0)?;
+            let chat_id: String = row.get(1)?;
+            let sender_kind: String = row.get(2)?;
+            let sender_id: Option<String> = row.get(3)?;
+            let text: String = row.get(4)?;
+            let created: f64 = row.get(5)?;
+            let title: Option<String> = row.get(6)?;
+            let kind: String = row.get(7)?;
+            Ok(json!({
+                "id": id, "chatID": chat_id, "senderKind": sender_kind, "senderID": sender_id,
+                "text": text, "createdAt": created, "chatTitle": title, "chatKind": kind,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn team_chat_mark_delivered(&self, message_id: &str, session_id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO team_chat_deliveries(message_id, session_id, delivered_at) VALUES(?1, ?2, ?3)",
+            rusqlite::params![message_id, session_id, now_ms()],
+        )?;
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

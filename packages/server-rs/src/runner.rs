@@ -893,6 +893,9 @@ async fn run(svc: SessionService, session_id: String, control_only: bool, mut pr
         if let Some(notes) = svc.mailbox.take(&session_id) {
             messages.push(Message::user(notes));
         }
+        if let Some(team) = svc.take_team_chat_messages(&session_id) {
+            messages.push(Message::user(team));
+        }
         let mut request = Request::messages(model.clone(), messages).system(system.clone());
         if let Some(effort) = variant.as_deref().and_then(|variant| {
             variant_reasoning_effort(variant_cfg.as_ref(), variant, model.base_url())

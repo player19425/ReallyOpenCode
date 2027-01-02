@@ -658,6 +658,35 @@ impl SessionService {
         Ok(json!({ "data": updated }))
     }
 
+    /// Text block of undelivered team chat messages for a session, marked delivered once taken.
+    pub(crate) fn take_team_chat_messages(&self, session_id: &str) -> Option<String> {
+        let root = self.team_chat_root(session_id).ok()?;
+        let pending = self.db.team_chat_pending(&root, session_id).ok()?;
+        if pending.is_empty() {
+            return None;
+        }
+        let mut out = String::from("[Team chat messages]\n");
+        for message in &pending {
+            if let Some(id) = message.get("id").and_then(Value::as_str) {
+                let _ = self.db.team_chat_mark_delivered(id, session_id);
+            }
+            let title = message
+                .get("chatTitle")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .or_else(|| message.get("chatKind").and_then(Value::as_str))
+                .unwrap_or("chat");
+            let sender = message
+                .get("senderID")
+                .and_then(Value::as_str)
+                .or_else(|| message.get("senderKind").and_then(Value::as_str))
+                .unwrap_or("user");
+            let text = message.get("text").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!("[#{} | {}] {}\n", title, sender, text));
+        }
+        Some(out)
+    }
+
     fn fake_edit(&self, id: &str, edit: crate::store::FakeEdit<'_>) -> ApiResult<Value> {
         // Serialize against runner admission through commit. Never publish rolled-back events.
         let active = self.active_guard();
@@ -4315,6 +4344,11 @@ mod tests {
             svc.team_chat_send("root", "missing", &json!({"text":"x"})).unwrap_err().status.as_u16(),
             404
         );
+        svc.team_chat_update("root", &branch_id, &json!({"enabled": true})).unwrap();
+        let delivered = svc.take_team_chat_messages("child").expect("pending team messages");
+        assert!(delivered.contains("hello team"), "{delivered}");
+        assert!(svc.take_team_chat_messages("child").is_none());
+        assert!(svc.take_team_chat_messages("root").unwrap().contains("hello team"));
     }
 
     #[tokio::test]
