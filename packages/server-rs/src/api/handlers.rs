@@ -1559,6 +1559,52 @@ pub async fn session_continue(
     Ok(json_response(reply))
 }
 
+pub async fn team_chat_list(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    Ok(json_response(state.sessions().team_chats(&session_id)?))
+}
+
+pub async fn team_chat_create(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    Ok(json_response(state.sessions().team_chat_create(&session_id, &value)?))
+}
+
+pub async fn team_chat_update(
+    State(state): State<AppState>,
+    Path((session_id, chat_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    Ok(json_response(state.sessions().team_chat_update(&session_id, &chat_id, &value)?))
+}
+
+pub async fn team_chat_messages(
+    State(state): State<AppState>,
+    Path((session_id, chat_id)): Path<(String, String)>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(100);
+    Ok(json_response(state.sessions().team_chat_messages(&session_id, &chat_id, limit)?))
+}
+
+pub async fn team_chat_send(
+    State(state): State<AppState>,
+    Path((session_id, chat_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    Ok(json_response(state.sessions().team_chat_send(&session_id, &chat_id, &value)?))
+}
+
 pub async fn session_fake_undo(
     State(state): State<AppState>,
     Path(session_id): Path<String>,

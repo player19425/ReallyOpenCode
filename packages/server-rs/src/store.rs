@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::util::{now_ms, str_field};
 
@@ -98,6 +98,29 @@ CREATE TABLE IF NOT EXISTS credential (
   time_updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS credential_integration_idx ON credential(integration_id);
+CREATE TABLE IF NOT EXISTS team_chats (
+  id TEXT PRIMARY KEY,
+  root_session_id TEXT NOT NULL,
+  parent_id TEXT,
+  branch_key TEXT,
+  kind TEXT NOT NULL,
+  title TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  muted INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_chats_root_idx ON team_chats(root_session_id, created_at);
+CREATE TABLE IF NOT EXISTS team_messages (
+  id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  sender_kind TEXT NOT NULL,
+  sender_id TEXT,
+  text TEXT NOT NULL,
+  metadata TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS team_messages_chat_idx ON team_messages(chat_id, created_at);
 "#;
 
 /// One stored integration credential row.
@@ -202,6 +225,155 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    // ---- team chat -------------------------------------------------------
+
+    fn team_chat_row(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+        let id: String = row.get(0)?;
+        let root: String = row.get(1)?;
+        let parent: Option<String> = row.get(2)?;
+        let branch: Option<String> = row.get(3)?;
+        let kind: String = row.get(4)?;
+        let title: Option<String> = row.get(5)?;
+        let enabled: i64 = row.get(6)?;
+        let muted: i64 = row.get(7)?;
+        let created: f64 = row.get(8)?;
+        let updated: f64 = row.get(9)?;
+        Ok(json!({
+            "id": id, "rootSessionID": root, "parentID": parent, "branchKey": branch,
+            "kind": kind, "title": title, "enabled": enabled != 0, "muted": muted != 0,
+            "createdAt": created, "updatedAt": updated,
+        }))
+    }
+
+    const TEAM_CHAT_COLUMNS: &'static str =
+        "id, root_session_id, parent_id, branch_key, kind, title, enabled, muted, created_at, updated_at";
+
+    /// All chats for a root, creating the global channel on first use.
+    pub fn team_chats(&self, root: &str) -> Result<Vec<Value>> {
+        let now = now_ms();
+        let conn = self.lock();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM team_chats WHERE root_session_id=?1 AND kind='global')",
+            [root],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let id = crate::util::new_id("tchat");
+            conn.execute(
+                "INSERT INTO team_chats(id, root_session_id, kind, title, created_at, updated_at) VALUES(?1, ?2, 'global', 'Global', ?3, ?3)",
+                rusqlite::params![id, root, now],
+            )?;
+        }
+        let sql = format!(
+            "SELECT {} FROM team_chats WHERE root_session_id=?1 ORDER BY CASE kind WHEN 'global' THEN 0 ELSE 1 END, created_at, id",
+            Self::TEAM_CHAT_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([root], |row| self.team_chat_row(row))?;
+        let mut chats = Vec::new();
+        for row in rows {
+            chats.push(row?);
+        }
+        Ok(chats)
+    }
+
+    pub fn team_chat_create(
+        &self,
+        root: &str,
+        kind: &str,
+        parent_id: Option<&str>,
+        branch_key: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Value> {
+        let now = now_ms();
+        let id = crate::util::new_id("tchat");
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO team_chats(id, root_session_id, parent_id, branch_key, kind, title, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            rusqlite::params![id, root, parent_id, branch_key, kind, title.unwrap_or(kind), now],
+        )?;
+        let sql = format!("SELECT {} FROM team_chats WHERE id=?1", Self::TEAM_CHAT_COLUMNS);
+        let chat = conn.query_row(&sql, [&id], |row| self.team_chat_row(row))?;
+        Ok(chat)
+    }
+
+    pub fn team_chat_get(&self, root: &str, chat_id: &str) -> Result<Option<Value>> {
+        let conn = self.lock();
+        let sql = format!(
+            "SELECT {} FROM team_chats WHERE id=?1 AND root_session_id=?2",
+            Self::TEAM_CHAT_COLUMNS
+        );
+        let chat = conn.query_row(&sql, rusqlite::params![chat_id, root], |row| self.team_chat_row(row)).optional()?;
+        Ok(chat)
+    }
+
+    pub fn team_chat_update(
+        &self,
+        root: &str,
+        chat_id: &str,
+        enabled: Option<bool>,
+        muted: Option<bool>,
+    ) -> Result<Option<Value>> {
+        let Some(chat) = self.team_chat_get(root, chat_id)? else { return Ok(None) };
+        let enabled = enabled.unwrap_or_else(|| chat["enabled"].as_bool().unwrap_or(true));
+        let muted = muted.unwrap_or_else(|| chat["muted"].as_bool().unwrap_or(false));
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE team_chats SET enabled=?1, muted=?2, updated_at=?3 WHERE id=?4 AND root_session_id=?5",
+            rusqlite::params![i64::from(enabled), i64::from(muted), now_ms(), chat_id, root],
+        )?;
+        drop(conn);
+        self.team_chat_get(root, chat_id)
+    }
+
+    pub fn team_chat_messages(&self, chat_id: &str, limit: usize) -> Result<Vec<Value>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, sender_kind, sender_id, text, metadata, created_at FROM team_messages WHERE chat_id=?1 ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![chat_id, limit.max(1) as i64], |row| {
+            let id: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let sender: Option<String> = row.get(2)?;
+            let text: String = row.get(3)?;
+            let metadata: Option<String> = row.get(4)?;
+            let created: f64 = row.get(5)?;
+            Ok(json!({
+                "id": id, "chatID": chat_id, "senderKind": kind, "senderID": sender,
+                "text": text, "metadata": metadata.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+                "createdAt": created,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn team_chat_add_message(
+        &self,
+        chat_id: &str,
+        sender_kind: &str,
+        sender_id: Option<&str>,
+        text: &str,
+        metadata: Option<&Value>,
+    ) -> Result<Value> {
+        let now = now_ms();
+        let id = crate::util::new_id("tmsg");
+        let raw_metadata = metadata.map(Value::to_string);
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO team_messages(id, chat_id, sender_kind, sender_id, text, metadata, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![id, chat_id, sender_kind, sender_id, text, raw_metadata, now],
+        )?;
+        Ok(json!({
+            "id": id, "chatID": chat_id, "senderKind": sender_kind, "senderID": sender_id,
+            "text": text, "metadata": metadata, "createdAt": now,
+        }))
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {

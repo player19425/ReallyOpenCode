@@ -552,6 +552,112 @@ impl SessionService {
         Ok(json!({ "data": { "messageID": message_id } }))
     }
 
+    fn team_chat_root(&self, id: &str) -> ApiResult<String> {
+        let mut current = id.to_string();
+        for _ in 0..64 {
+            let session = self
+                .db
+                .get_session(&current)?
+                .ok_or_else(|| ApiError::session_not_found(&current))?;
+            match session.get("parentID").and_then(Value::as_str).filter(|parent| !parent.is_empty() && *parent != current) {
+                Some(parent) => current = parent.to_string(),
+                None => return Ok(current),
+            }
+        }
+        Err(ApiError::bad_request("Session ancestry is too deep"))
+    }
+
+    pub fn team_chats(&self, id: &str) -> ApiResult<Value> {
+        self.load_session(id)?;
+        let root = self.team_chat_root(id)?;
+        let chats = self.db.team_chats(&root)?;
+        Ok(json!({ "data": chats, "rootSessionID": root }))
+    }
+
+    pub fn team_chat_create(&self, id: &str, body: &Value) -> ApiResult<Value> {
+        self.load_session(id)?;
+        let root = self.team_chat_root(id)?;
+        let kind = body.get("kind").and_then(Value::as_str).unwrap_or("branch");
+        if !matches!(kind, "branch" | "direct") {
+            return Err(ApiError::bad_request("kind must be branch or direct"));
+        }
+        let branch_key = body.get("branchKey").and_then(Value::as_str).filter(|key| !key.is_empty());
+        if kind == "branch" && branch_key.is_none() {
+            return Err(ApiError::bad_request("branchKey is required for a branch chat"));
+        }
+        let parent_id = body.get("parentID").and_then(Value::as_str).filter(|parent| !parent.is_empty());
+        let title = body.get("title").and_then(Value::as_str).filter(|title| !title.is_empty());
+        if let Some(key) = branch_key
+            && self.db.team_chats(&root)?.iter().any(|chat| chat.get("branchKey").and_then(Value::as_str) == Some(key))
+        {
+            return Err(ApiError::conflict("A chat for this branch already exists"));
+        }
+        let chat = self.db.team_chat_create(&root, kind, parent_id, branch_key, title)?;
+        self.events.publish(json!({
+            "id": new_id("evt"), "created": now_ms(), "type": "team.chat.created",
+            "data": { "sessionID": root, "chat": chat },
+        }));
+        Ok(json!({ "data": chat }))
+    }
+
+    fn team_chat_owned(&self, id: &str, chat_id: &str) -> ApiResult<(String, Value)> {
+        self.load_session(id)?;
+        let root = self.team_chat_root(id)?;
+        let chat = self
+            .db
+            .team_chat_get(&root, chat_id)?
+            .ok_or_else(|| ApiError::not_found("TeamChatNotFoundError", format!("Team chat not found: {chat_id}")))?;
+        Ok((root, chat))
+    }
+
+    pub fn team_chat_messages(&self, id: &str, chat_id: &str, limit: usize) -> ApiResult<Value> {
+        let (_root, _chat) = self.team_chat_owned(id, chat_id)?;
+        let messages = self.db.team_chat_messages(chat_id, limit.clamp(1, 200))?;
+        Ok(json!({ "data": messages }))
+    }
+
+    pub fn team_chat_send(&self, id: &str, chat_id: &str, body: &Value) -> ApiResult<Value> {
+        let (root, chat) = self.team_chat_owned(id, chat_id)?;
+        if chat.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Err(ApiError::conflict("Team chat is disabled"));
+        }
+        let text = body.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() || text.len() > 16 * 1024 {
+            return Err(ApiError::bad_request("Expected 1-16384 bytes of text"));
+        }
+        let sender_kind = body.get("senderKind").and_then(Value::as_str).unwrap_or("user");
+        if !matches!(sender_kind, "user" | "agent" | "system") {
+            return Err(ApiError::bad_request("Invalid senderKind"));
+        }
+        let sender_id = body.get("senderID").and_then(Value::as_str);
+        let metadata = body.get("metadata").filter(|value| value.is_object());
+        let message = self.db.team_chat_add_message(chat_id, sender_kind, sender_id, text, metadata)?;
+        self.db.touch_session(&root, now_ms())?;
+        self.events.publish(json!({
+            "id": new_id("evt"), "created": now_ms(), "type": "team.chat.message",
+            "data": { "sessionID": root, "chatID": chat_id, "message": message },
+        }));
+        Ok(json!({ "data": message }))
+    }
+
+    pub fn team_chat_update(&self, id: &str, chat_id: &str, body: &Value) -> ApiResult<Value> {
+        let (root, _chat) = self.team_chat_owned(id, chat_id)?;
+        let enabled = body.get("enabled").and_then(Value::as_bool);
+        let muted = body.get("muted").and_then(Value::as_bool);
+        if enabled.is_none() && muted.is_none() {
+            return Err(ApiError::bad_request("enabled or muted is required"));
+        }
+        let updated = self
+            .db
+            .team_chat_update(&root, chat_id, enabled, muted)?
+            .ok_or_else(|| ApiError::not_found("TeamChatNotFoundError", format!("Team chat not found: {chat_id}")))?;
+        self.events.publish(json!({
+            "id": new_id("evt"), "created": now_ms(), "type": "team.chat.updated",
+            "data": { "sessionID": root, "chat": updated },
+        }));
+        Ok(json!({ "data": updated }))
+    }
+
     fn fake_edit(&self, id: &str, edit: crate::store::FakeEdit<'_>) -> ApiResult<Value> {
         // Serialize against runner admission through commit. Never publish rolled-back events.
         let active = self.active_guard();
@@ -4169,6 +4275,46 @@ mod tests {
             .unwrap();
         assert_eq!(edited["text"], "one");
         assert_eq!(edited["time"]["created"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn team_chat_channels_messages_and_toggles_are_scoped_to_root() {
+        let env = service();
+        let svc = &env.service;
+        svc.db
+            .upsert_session(&json!({"id":"root","agent":"build"}))
+            .unwrap();
+        svc.db
+            .upsert_session(&json!({"id":"child","agent":"explore","parentID":"root"}))
+            .unwrap();
+        let listed = svc.team_chats("child").unwrap();
+        assert_eq!(listed["rootSessionID"], "root");
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["kind"], "global");
+        let global_id = listed["data"][0]["id"].as_str().unwrap().to_owned();
+        let branch = svc
+            .team_chat_create("root", &json!({"kind":"branch","branchKey":"root/child","title":"Child branch"}))
+            .unwrap();
+        let branch_id = branch["data"]["id"].as_str().unwrap().to_owned();
+        let sent = svc
+            .team_chat_send("child", &global_id, &json!({"text":"hello team","senderKind":"user"}))
+            .unwrap();
+        assert_eq!(sent["data"]["text"], "hello team");
+        let messages = svc.team_chat_messages("root", &global_id, 50).unwrap();
+        assert_eq!(messages["data"].as_array().unwrap().len(), 1);
+        let updated = svc
+            .team_chat_update("root", &branch_id, &json!({"muted": true}))
+            .unwrap();
+        assert_eq!(updated["data"]["muted"], true);
+        assert_eq!(svc.team_chat_update("root", &branch_id, &json!({"enabled": false})).unwrap()["data"]["enabled"], false);
+        assert_eq!(
+            svc.team_chat_send("root", &branch_id, &json!({"text":"blocked"})).unwrap_err().status.as_u16(),
+            409
+        );
+        assert_eq!(
+            svc.team_chat_send("root", "missing", &json!({"text":"x"})).unwrap_err().status.as_u16(),
+            404
+        );
     }
 
     #[tokio::test]
