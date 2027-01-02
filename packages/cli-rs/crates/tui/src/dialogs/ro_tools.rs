@@ -1142,21 +1142,74 @@ fn live_reasoning_target(data: &Value) -> (usize, String) {
 }
 
 fn live_edit_thinking(tui: &Tui, sid: SessionID, id: String, initial: String, ordinal: usize) {
-    fake_field(tui, "Pause & edit thinking", &initial, move |tui, text| {
-        let (sid, id) = (sid.clone(), id.clone());
-        tui.app.spawn(
-            call_json(
-                tui.data.client(),
-                "POST",
-                format!("/api/session/{sid}/message/{id}/fake/live-edit"),
-                Some(json!({"type": "reasoning", "ordinal": ordinal, "text": text})),
-            ),
-            bind!(tui, |tui, _, result| match result {
-                Ok(_) => toast(&tui, Variant::Info, "Live edit queued for the next step"),
-                Err(error) => toast(&tui, Variant::Error, error),
-            }),
-        );
-    });
+    let (sid, id) = (sid.clone(), id.clone());
+    tui.app.spawn(
+        call_json(tui.data.client(), "POST", format!("/api/session/{sid}/pause"), Some(json!({}))),
+        bind!(tui, |tui, _, result| match result {
+            Ok(_) => live_edit_field(&tui, "Pause & edit thinking", &initial, sid.clone(), id.clone(), ordinal),
+            Err(error) => toast(&tui, Variant::Error, format!("Couldn’t pause: {error}")),
+        }),
+    );
+}
+
+fn live_edit_field(tui: &Tui, title: &str, initial: &str, sid: SessionID, id: String, ordinal: usize) {
+    let (title, initial, weak, weak_cancel) = (title.to_owned(), initial.to_owned(), tui.weak(), tui.weak());
+    let anchor = take_click();
+    tui.dialogs.replace(
+        move |cx| {
+            let (weak, weak_cancel) = (weak.clone(), weak_cancel.clone());
+            let (sid_confirm, id_confirm) = (sid.clone(), id.clone());
+            let sid_edit = sid.clone();
+            let sid_cancel = sid.clone();
+            let (view, handle) = prompt(
+                cx,
+                PromptProps {
+                    title: title.clone(),
+                    value: Some(initial.clone()),
+                    size: DialogSize::Large,
+                    on_confirm: Some(Rc::new(move |text| {
+                        if let Some(tui) = weak.upgrade() {
+                            let (s, i) = (sid_confirm.clone(), id_confirm.clone());
+                            let text = text.to_owned();
+                            let client = tui.data.client().clone();
+                            tui.app.spawn(
+                                async move {
+                                    let edit = call_json(
+                                        &client,
+                                        "POST",
+                                        format!("/api/session/{s}/message/{i}/fake/live-edit"),
+                                        Some(json!({"type": "reasoning", "ordinal": ordinal, "text": text})),
+                                    )
+                                    .await;
+                                    let _ = call_json(&client, "POST", format!("/api/session/{s}/resume"), Some(json!({}))).await;
+                                    edit
+                                },
+                                bind!(tui, |tui, _, result| match result {
+                                    Ok(_) => toast(&tui, Variant::Info, "Live edit queued and stream resumed"),
+                                    Err(error) => toast(&tui, Variant::Error, error),
+                                }),
+                            );
+                        }
+                    })),
+                    on_cancel: Some(Rc::new(move || {
+                        if let Some(tui) = weak_cancel.upgrade() {
+                            let s = sid_cancel.clone();
+                            tui.app.spawn(
+                                call_json(tui.data.client(), "POST", format!("/api/session/{s}/resume"), Some(json!({}))),
+                                bind!(tui, |_, _, _| {}),
+                            );
+                        }
+                    })),
+                    ..Default::default()
+                },
+            );
+            handle.field().height(6).wrap(WrapMode::Word);
+            let _ = &sid_edit;
+            view
+        },
+        None,
+        anchor.map_or_else(|| DialogOptions::new(DialogSize::Large), |(x, y)| DialogOptions::new(DialogSize::Large).at(x, y)),
+    );
 }
 
 fn live_edit_clicked(tui: &Tui, sid: &SessionID, id: &str) {
