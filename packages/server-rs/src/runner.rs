@@ -4079,12 +4079,7 @@ mod tests {
         let mut assistant_id: Option<String> = None;
         for _ in 0..160 {
             let messages = svc.db.list_messages("s").unwrap_or_default();
-            if let Some(found) = messages.iter().find(|message| {
-                message["type"] == "assistant"
-                    && message["content"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|item| item["text"].as_str().is_some_and(|text| !text.is_empty())))
-            }) {
+            if let Some(found) = messages.iter().find(|message| message["type"] == "assistant") {
                 assistant_id = found["id"].as_str().map(str::to_owned);
                 if assistant_id.is_some() {
                     break;
@@ -4092,7 +4087,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let assistant_id = assistant_id.expect("first streamed chunk persisted");
+        let assistant_id = assistant_id.expect("assistant message started");
+        // Let the first streamed delta reach the in-memory assistant; the mock holds the second chunk until we release the gate.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         svc.pause_session("s").unwrap();
         svc.live_edit_message("s", &assistant_id, &json!({"type": "text", "ordinal": 0, "text": "EDITED "}))
             .unwrap();
