@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use crate::prelude::*;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static CLICK_SET: AtomicBool = AtomicBool::new(false);
+static TEAM_VIEW_GEN: AtomicU64 = AtomicU64::new(0);
 static CLICK_X: AtomicU32 = AtomicU32::new(0);
 static CLICK_Y: AtomicU32 = AtomicU32::new(0);
 
@@ -132,6 +133,36 @@ fn bytes(n: f64) -> String {
 pub(crate) fn toast(tui: &Tui, variant: Variant, text: impl Into<String>) {
     tui.toasts
         .show(ToastOptions::new(variant, text.into()).duration(Duration::from_millis(4000)));
+}
+
+fn open_keyed_select(
+    tui: &Tui,
+    key: String,
+    title: impl Into<String>,
+    description: Option<String>,
+    rows: Vec<SelectOption<String>>,
+    on_select: impl Fn(&Tui, SelectOption<String>) + 'static,
+) {
+    let weak = tui.weak();
+    let title = title.into();
+    let on_select: Rc<dyn Fn(&Tui, SelectOption<String>)> = Rc::new(on_select);
+    tui.dialogs.replace(
+        move |cx| {
+            let mut props = SelectProps::new(title.clone(), rows.clone());
+            props.description = description.clone();
+            props.placeholder = Some("Search…".into());
+            let (weak, on_select) = (weak.clone(), on_select.clone());
+            props.on_select = Some(Rc::new(move |option| {
+                if let Some(tui) = weak.upgrade() {
+                    on_select(&tui, option.clone());
+                }
+            }));
+            let (view, _) = select(cx, props);
+            view
+        },
+        None,
+        DialogOptions::new(DialogSize::Large).key(key),
+    );
 }
 
 pub(crate) fn open_select(
@@ -1729,6 +1760,7 @@ fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, ena
     let view_sid = sid.clone();
     let view_chat = chat_id.clone();
     let view_title = title.clone();
+    let generation = TEAM_VIEW_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     tui.app.spawn(
         call_json(tui.data.client(), "GET", format!("/api/reallycode/session/{sid}/team-chats/{chat_id}/messages?limit=100"), None),
         bind!(tui, |tui, _, result| {
@@ -1757,9 +1789,13 @@ fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, ena
             let sid = view_sid.clone();
             let chat = view_chat.clone();
             let title = view_title.clone();
-            let list = team_messages_text(&messages);
-            let description = if list.is_empty() { format!("{title} · no messages yet") } else { format!("{title} · {} message(s)", messages.len()) };
-            open_select(&tui, format!("Team chat · {title}"), Some(description), rows, move |tui, choice| match choice.value.as_str() {
+            let dialog_key = format!("team-chat:{chat}");
+            let timer_key = dialog_key.clone();
+            let timer_sid = sid.clone();
+            let timer_chat = chat.clone();
+            let timer_title = title.clone();
+            let description = if messages.is_empty() { format!("{title} · no messages yet") } else { format!("{title} · {} message(s)", messages.len()) };
+            open_keyed_select(&tui, dialog_key, format!("Team chat · {title}"), Some(description), rows, move |tui, choice| match choice.value.as_str() {
                 "send" => {
                     let (sid, chat, title) = (sid.clone(), chat.clone(), title.clone());
                     fake_field(tui, "Team chat message", "", move |tui, text| {
@@ -1795,6 +1831,15 @@ fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, ena
                 "noop" => {}
                 _ => {}
             });
+            // Lightweight live refresh (poll) while this channel stays open; cancels when the dialog changes.
+            tui.app.set_timeout(Duration::from_millis(2500), bind!(tui, |tui, _| {
+                if TEAM_VIEW_GEN.load(Ordering::Relaxed) == generation
+                    && tui.dialogs.key().as_deref() == Some(timer_key.as_str())
+                    && current_session(&tui).as_ref() == Some(&timer_sid)
+                {
+                    team_chat_view(&tui, timer_sid.clone(), timer_chat.clone(), timer_title.clone(), enabled, muted);
+                }
+            }));
         }),
     );
 }
