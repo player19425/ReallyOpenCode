@@ -591,9 +591,10 @@ impl SessionService {
             return Err(ApiError::conflict("Session is active"));
         }
         let messages = self.raw_messages(id)?;
-        let target = messages
+        let mut target = messages
             .iter()
             .find(|message| message.get("id").and_then(Value::as_str) == Some(message_id))
+            .cloned()
             .ok_or_else(|| ApiError::message_not_found(message_id))?;
         if target.get("type").and_then(Value::as_str) != Some("assistant") {
             return Err(ApiError::bad_request("Only an assistant message can be continued"));
@@ -631,6 +632,23 @@ impl SessionService {
                 "This model provider does not support assistant prefill; continue as a new turn instead",
             ));
         }
+        // Continuing a stopped reply clears its interrupted/error marker before the new step streams, so the
+        // transcript's "interrupted" note disappears as soon as regeneration starts.
+        if let Some(object) = target.as_object_mut() {
+            object.remove("error");
+            object.remove("retry");
+        }
+        self.db
+            .update_message(id, &target)
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        let content = target.get("content").cloned().unwrap_or_else(|| json!([]));
+        let _ = self.publish_durable(
+            id,
+            "session.message.content.updated",
+            json!({ "sessionID": id, "messageID": message_id, "content": content }),
+            1,
+        );
+        self.sync_after_write(id);
         crate::runner::start_prefill(self.clone(), id.to_string(), message_id.to_string());
         Ok(json!({ "data": { "messageID": message_id } }))
     }
@@ -4496,6 +4514,32 @@ mod tests {
         let unsupported = svc.continue_assistant("o", "a").unwrap_err();
         assert_eq!(unsupported.status.as_u16(), 422);
         assert_eq!(unsupported.tag, "PrefillUnsupported");
+    }
+
+    #[tokio::test]
+    async fn continue_clears_interrupted_error_marker_before_regenerating() {
+        let env = service();
+        let svc = &env.service;
+        let sid = "ses_prefill_clear_test";
+        svc.db
+            .upsert_session(&json!({"id": sid, "model": {"providerID": "anthropic", "id": "claude"}}))
+            .unwrap();
+        svc.db
+            .insert_message(
+                sid,
+                &json!({
+                    "id": "a",
+                    "type": "assistant",
+                    "finish": "error",
+                    "error": {"type": "aborted", "message": "Step interrupted"},
+                    "content": [{"type": "text", "text": "partial"}],
+                }),
+            )
+            .unwrap();
+        svc.continue_assistant(sid, "a").unwrap();
+        let message = svc.db.get_message(sid, "a").unwrap().unwrap();
+        assert!(message.get("error").is_none(), "interrupted marker must disappear when regeneration starts");
+        assert!(message.get("retry").is_none());
     }
 
     #[tokio::test]

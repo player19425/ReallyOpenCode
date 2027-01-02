@@ -16,7 +16,8 @@
 //!     "mode": "both", "when": "blurred",
 //!     "events": { "chat_done": true, "permission": true, "error": true, "background": true },
 //!     "sound": true, "volume": 0.4
-//!   }
+//!   },
+//!   "prefill": { "fake_context_continue": false }
 //! }
 //! ```
 
@@ -48,6 +49,15 @@ pub struct Settings {
     pub chat: ChatSettings,
     pub retry: RetrySettings,
     pub model_menu: ModelMenuSettings,
+    pub prefill: PrefillSettings,
+}
+
+/// Assistant prefill controls (`reallyopencode.prefill`), read by the TUI and Fake Context.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefillSettings {
+    /// Fake Context: saving an assistant message immediately continues generation from that edited text.
+    pub fake_context_continue: bool,
 }
 
 /// `/modelmenu`: request overrides under `reallyopencode.model_menu`, read live by the native server.

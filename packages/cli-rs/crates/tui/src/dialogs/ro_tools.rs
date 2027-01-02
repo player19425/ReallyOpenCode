@@ -96,6 +96,12 @@ pub fn install(tui: &Rc<Tui>) {
             .group("Session")
             .palette()
             .slash("team"),
+        TuiCommand::new("ro.prefill", bind!(tui, |tui, _, _| prefill_last(&tui)))
+            .bind(Bind::Off)
+            .title("Prefill — continue the last assistant reply from where it stopped")
+            .group("Session")
+            .palette()
+            .slash("prefill"),
         TuiCommand::new("ro.dubias", bind!(tui, |tui, _, _| crate::dialogs::dubias::show(&tui)))
             .bind(Bind::Off)
             .title("Dubias — model fingerprint tester")
@@ -183,6 +189,118 @@ fn bytes(n: f64) -> String {
 pub(crate) fn toast(tui: &Tui, variant: Variant, text: impl Into<String>) {
     tui.toasts
         .show(ToastOptions::new(variant, text.into()).duration(Duration::from_millis(4000)));
+}
+
+/// User message sent as a visible new turn when a provider refuses assistant prefill.
+const PREFILL_FALLBACK: &str = "Continúa exactamente desde donde te quedaste";
+
+fn prefill_on_save(tui: &Tui) -> bool {
+    tui.ro.settings().prefill.fake_context_continue
+}
+
+fn toggle_prefill_after_save(tui: &Tui) {
+    let next = !prefill_on_save(tui);
+    match tui.ro.set(tui, &["prefill", "fake_context_continue"], json!(next)) {
+        Ok(()) => toast(
+            tui,
+            Variant::Info,
+            if next {
+                "Prefill after Fake Context save: ON"
+            } else {
+                "Prefill after Fake Context save: OFF"
+            },
+        ),
+        Err(error) => toast(tui, Variant::Error, format!("Failed to save prefill setting: {error}")),
+    }
+}
+
+fn refresh_messages(tui: &Tui, sid: &SessionID) {
+    let task = tui.data.message_reload(sid);
+    crate::routes::session::form::quiet(tui, tui.data.session_sync(sid, true));
+    tui.app.spawn(task, |_, _| {});
+}
+
+/// Assistant prefill from [message]: POST `/continue` keeps the same turn (no new user message). When the
+/// provider cannot do assistant prefill, show the error and send the continuation prompt as a visible new turn.
+pub(crate) fn prefill_continue(tui: &Tui, sid: &SessionID, message: &str) {
+    let client = tui.data.client().clone();
+    let weak = tui.weak();
+    let sid = sid.clone();
+    let message = message.to_owned();
+    let req_sid = sid.clone();
+    let req_message = message.clone();
+    tui.app.spawn(
+        async move {
+            call_json(
+                &client,
+                "POST",
+                format!("/api/session/{req_sid}/continue"),
+                Some(json!({ "messageID": req_message })),
+            )
+            .await
+        },
+        move |_, result| {
+            let Some(tui) = weak.upgrade() else { return };
+            match result {
+                Ok(_) => {
+                    refresh_messages(&tui, &sid);
+                    toast(&tui, Variant::Info, "Continuing with prefill…");
+                }
+                Err(error) => {
+                    toast(&tui, Variant::Warning, format!("Prefill failed: {error} · sending continuation prompt as a new turn"));
+                    let client = tui.data.client().clone();
+                    let weak = tui.weak();
+                    let sid = sid.clone();
+                    let prompt_sid = sid.clone();
+                    tui.app.spawn(
+                        async move {
+                            call_json(
+                                &client,
+                                "POST",
+                                format!("/api/session/{prompt_sid}/prompt"),
+                                Some(json!({ "text": PREFILL_FALLBACK })),
+                            )
+                            .await
+                        },
+                        move |_, result| {
+                            let Some(tui) = weak.upgrade() else { return };
+                            match result {
+                                Ok(_) => {
+                                    refresh_messages(&tui, &sid);
+                                    toast(&tui, Variant::Info, "Sent continuation prompt");
+                                }
+                                Err(error) => {
+                                    toast(&tui, Variant::Error, format!("Could not send continuation prompt: {error}"))
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+        },
+    );
+}
+
+fn prefill_last(tui: &Tui) {
+    let Some(session) = current_session(tui) else {
+        toast(tui, Variant::Warning, "Open a chat to use /prefill");
+        return;
+    };
+    let last = tui.data.read(|state| {
+        state
+            .messages(&session)
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                SessionMessageInfo::Assistant(assistant) => Some(assistant.id.0.clone()),
+                _ => None,
+            })
+    });
+    let Some(message) = last else {
+        toast(tui, Variant::Warning, "No assistant reply to continue");
+        return;
+    };
+    prefill_continue(tui, &session, &message);
 }
 
 fn open_keyed_select(
@@ -1167,11 +1285,17 @@ pub(crate) fn context_menu(
     let sid = session.clone();
     let id = message.to_owned();
     let active = visual_active(tui, session);
+    let prefill_row = if prefill_on_save(tui) {
+        "✓ Prefill after Fake Context save"
+    } else {
+        "Prefill after Fake Context save"
+    };
     let rows = vec![
         fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode" }, "toggle"),
         fake_row("Edit message", "edit"),
         fake_row("⏸ Pause & edit thinking (live)", "live"),
-        fake_row("▶ Continue from here", "continue"),
+        fake_row("⟳ Continue with prefill from here", "continue"),
+        fake_row(prefill_row, "prefill"),
         fake_row("Message options…", "menu"),
     ];
     let sid_for_toggle = sid.clone();
@@ -1183,14 +1307,8 @@ pub(crate) fn context_menu(
                 None => edit_message_clicked(tui, &sid, &id),
             },
             "live" => live_edit_clicked(tui, &sid, &id),
-            "continue" => save_fake(
-                tui,
-                &sid,
-                "POST",
-                format!("/api/session/{sid}/continue"),
-                Some(json!({"messageID": id})),
-                "Continuing from here",
-            ),
+            "continue" => prefill_continue(tui, &sid, &id),
+            "prefill" => toggle_prefill_after_save(tui),
             _ => edit_clicked(tui, &sid, &id),
         }
     });
@@ -1204,7 +1322,7 @@ struct InlineEditor {
     view: View,
     field: Textarea,
     handler: Option<opentui::app::HandlerId>,
-    submit: Rc<dyn Fn(&Tui, &str)>,
+    submit: Rc<dyn Fn(&Tui, &str, bool)>,
     cancel: Option<Rc<dyn Fn(&Tui)>>,
     closing: bool,
 }
@@ -1213,7 +1331,7 @@ thread_local! {
     static INLINE_EDITOR: RefCell<Option<InlineEditor>> = const { RefCell::new(None) };
 }
 
-fn finish_inline_edit(tui: &Tui, save: bool, text: String) {
+fn finish_inline_edit(tui: &Tui, save: bool, text: String, force_prefill: bool) {
     let state = INLINE_EDITOR.with(|cell| cell.borrow_mut().take());
     let Some(mut editor) = state else { return };
     if let Some(id) = editor.handler.take() {
@@ -1225,20 +1343,26 @@ fn finish_inline_edit(tui: &Tui, save: bool, text: String) {
     }
     tui.app.request_redraw();
     if save {
-        (editor.submit)(tui, &text);
+        (editor.submit)(tui, &text, force_prefill);
     } else if let Some(cancel) = editor.cancel {
         cancel(tui);
     }
 }
 
-fn inline_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &str) + 'static) {
+fn inline_field(
+    tui: &Tui,
+    title: &str,
+    initial: &str,
+    allow_prefill: bool,
+    submit: impl Fn(&Tui, &str, bool) + 'static,
+) {
     let anchor = take_click();
     let Some((x, y)) = anchor else {
-        fake_field(tui, title, initial, submit);
+        fake_field(tui, title, initial, move |tui, text| submit(tui, text, false));
         return;
     };
     if INLINE_EDITOR.with(|cell| cell.borrow().is_some()) {
-        finish_inline_edit(tui, false, String::new());
+        finish_inline_edit(tui, false, String::new(), false);
     }
     let (width, height) = tui.app.size();
     let (x, y) = (x as u16, y as u16);
@@ -1251,7 +1375,12 @@ fn inline_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &st
     let field = Textarea::new(app).height(6).wrap(WrapMode::Word);
     field.set_text(initial);
     field.colors(theme.text.base, Color::TRANSPARENT).focused_colors(theme.text.base, Color::TRANSPARENT).cursor_color(theme.text.base);
-    let hint = Text::new(app, "Ctrl+S save · Esc cancel").fg(theme.text.muted);
+    let hint_label = if allow_prefill {
+        "Ctrl+S save · Ctrl+P save & prefill · Esc cancel"
+    } else {
+        "Ctrl+S save · Esc cancel"
+    };
+    let hint = Text::new(app, hint_label).fg(theme.text.muted);
     let view = View::new(app)
         .absolute()
         .z_index(4000)
@@ -1269,14 +1398,16 @@ fn inline_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &st
     tui.app.focus(&field);
     let weak = tui.weak();
     let handler = app.on_key_capture(move |cx, key| {
-        let save = if key.matches("ctrl+s") {
-            Some(true)
+        let action = if key.matches("ctrl+s") {
+            Some((true, false))
+        } else if allow_prefill && key.matches("ctrl+p") {
+            Some((true, true))
         } else if key.matches("escape") {
-            Some(false)
+            Some((false, false))
         } else {
             None
         };
-        let Some(save) = save else { return };
+        let Some((save, force_prefill)) = action else { return };
         let text = INLINE_EDITOR.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(editor) = borrow.as_mut() else { return None };
@@ -1293,7 +1424,7 @@ fn inline_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &st
         if let Some(tui) = weak.upgrade() {
             tui.app.set_timeout(Duration::from_millis(1), move |_| {
                 if let Some(tui) = weak.upgrade() {
-                    finish_inline_edit(&tui, save, text);
+                    finish_inline_edit(&tui, save, text, force_prefill);
                 }
             });
         }
@@ -1413,11 +1544,17 @@ fn fakecontext(tui: &Tui) {
         return;
     };
     let active = visual_active(tui, &session);
+    let prefill_row = if prefill_on_save(tui) {
+        "✓ Prefill after Fake Context save"
+    } else {
+        "Prefill after Fake Context save"
+    };
     let rows = vec![
         fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode · click to edit" }, "toggle"),
         fake_row("Recent messages…", "list"),
         fake_row("+ Create message…", "new"),
         fake_row("+ Create fake subagent…", "child"),
+        fake_row(prefill_row, "prefill"),
         fake_row("↶ Undo last change", "undo"),
         fake_row("Restore all original messages…", "reset"),
     ];
@@ -1430,6 +1567,7 @@ fn fakecontext(tui: &Tui) {
             let sid = &session;
             match choice.value.as_str() {
                 "toggle" => set_visual(tui, sid, !visual_active(tui, sid)),
+                "prefill" => toggle_prefill_after_save(tui),
                 "list" => recent(tui, sid, None),
                 "new" => create_message(tui, sid.clone(), None),
                 "child" => {
@@ -1571,6 +1709,18 @@ fn save_fake(
     body: Option<Value>,
     notice: &'static str,
 ) {
+    save_fake_after(tui, session, method, path, body, notice, None);
+}
+
+fn save_fake_after(
+    tui: &Tui,
+    session: &SessionID,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+    notice: &'static str,
+    after: Option<Rc<dyn Fn(&Tui)>>,
+) {
     let sid = session.clone();
     tui.dialogs.clear();
     tui.app.spawn(
@@ -1588,6 +1738,9 @@ fn save_fake(
                     Err(error) => toast(&tui, Variant::Warning, format!("{notice} · Reload failed: {error}")),
                 }),
             );
+            if let Some(after) = &after {
+                after(&tui);
+            }
         }),
     );
 }
@@ -1694,15 +1847,29 @@ fn fetch_fake_message(tui: &Tui, session: &SessionID, message: &str, on_ready: i
 }
 
 impl FakeMessage {
-    fn save(&self, tui: &Tui, mut data: Value) {
+    fn save(&self, tui: &Tui, data: Value) {
+        self.save_with(tui, data, false);
+    }
+
+    fn save_with(&self, tui: &Tui, mut data: Value, force_prefill: bool) {
+        let is_assistant = data["type"].as_str() == Some("assistant");
+        let continue_after = is_assistant && (force_prefill || prefill_on_save(tui));
+        let after = if continue_after {
+            let sid = self.sid.clone();
+            let id = self.id.clone();
+            Some(Rc::new(move |tui: &Tui| prefill_continue(tui, &sid, &id)) as Rc<dyn Fn(&Tui)>)
+        } else {
+            None
+        };
         data["__original"] = self.data.clone();
-        save_fake(
+        save_fake_after(
             tui,
             &self.sid,
             "PATCH",
             format!("/api/session/{}/message/{}", self.sid, self.id),
             Some(data),
             "Message updated",
+            after,
         );
     }
 
@@ -1726,9 +1893,15 @@ impl FakeMessage {
             }
             rows.push(fake_row("+ Add part…", "add"));
         }
+        let prefill_row = if prefill_on_save(tui) {
+            "✓ Prefill after Fake Context save"
+        } else {
+            "Prefill after Fake Context save"
+        };
         rows.extend([
             fake_row("⏸ Pause & edit thinking (live)", "live"),
-            fake_row("▶ Continue from here", "continue"),
+            fake_row("⟳ Continue with prefill from here", "continue"),
+            fake_row(prefill_row, "prefill"),
             fake_row("Insert message after…", "insert"),
             fake_row("Delete message…", "delete"),
             fake_row("Edit advanced JSON", "json"),
@@ -1742,14 +1915,8 @@ impl FakeMessage {
                     let (ordinal, initial) = live_reasoning_target(&msg.data);
                     live_edit_thinking(tui, msg.sid.clone(), msg.id.clone(), initial, ordinal);
                 }
-                "continue" => save_fake(
-                    tui,
-                    &msg.sid,
-                    "POST",
-                    format!("/api/session/{}/continue", msg.sid),
-                    Some(json!({"messageID": msg.id})),
-                    "Continuing from here",
-                ),
+                "continue" => prefill_continue(tui, &msg.sid, &msg.id),
+                "prefill" => toggle_prefill_after_save(tui),
                 "add" => msg.add(tui, self.data["content"].as_array().map_or(0, Vec::len)),
                 "insert" => create_message(tui, msg.sid, Some(msg.id)),
                 "delete" => fake_confirm(tui, "Delete this message?", move |tui| {
@@ -1793,12 +1960,13 @@ impl FakeMessage {
     fn field_inline(self, tui: &Tui, title: &str, path: String) {
         let Some(value) = self.data.pointer(&path) else { return };
         let initial = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
-        inline_field(tui, title, &initial, move |tui, text| {
+        let allow_prefill = self.data["type"].as_str() == Some("assistant");
+        inline_field(tui, title, &initial, allow_prefill, move |tui, text, force_prefill| {
             let mut data = self.data.clone();
             if !update_field(&mut data, &path, text) {
                 return toast(tui, Variant::Error, "Invalid value for this field");
             }
-            self.save(tui, data);
+            self.save_with(tui, data, force_prefill);
         });
     }
 

@@ -10,6 +10,7 @@ use super::errors::StepError;
 use super::list::{Context, Switch};
 
 use crate::prelude::*;
+use opentui::input::{MouseButton, MouseEventKind};
 
 pub struct Footer {
     root: View,
@@ -17,15 +18,80 @@ pub struct Footer {
     line_box: View,
     line: Text,
     rendered: RefCell<String>,
+    /// Keeps the prefill button and its label alive for the weak hover handles below.
+    button_hold: Rc<View>,
+    button_text_hold: Rc<Text>,
+    message_id: Rc<RefCell<String>>,
 }
 
 impl Footer {
     pub fn new(cx: &Context<'_>) -> Self {
+        let theme = cx.theme;
         let error = StepError::new(cx);
         let line = Text::new(cx.app, "").wrap(WrapMode::Word);
-        let line_box = View::new(cx.app).padding_edge(Edge::Left, 3).child(&line);
+        // Hover-lit prefill pill at the end of the reply's model/interrupted line.
+        let button_text = Rc::new(
+            Text::new(cx.app, "⟳ Prefill")
+                .fg(theme.text.action.primary.base)
+                .bg(theme.background.raised.high)
+                .bold()
+                .selectable(false),
+        );
+        let button = Rc::new(
+            View::new(cx.app)
+                .row()
+                .padding_x(1)
+                .margin_edge(Edge::Left, 1)
+                .shrink(0.0)
+                .child(&*button_text),
+        );
+        let weak_button = Rc::downgrade(&button);
+        let weak_text = Rc::downgrade(&button_text);
+        let (hover_fg, hover_bg) = (theme.text.action.primary.focused, theme.background.action.primary.hovered);
+        let normal_fg = theme.text.action.primary.base;
+        let normal_bg = theme.background.raised.high;
+        button.on_hover(move |cx, over| {
+            if let (Some(view), Some(text)) = (weak_button.upgrade(), weak_text.upgrade()) {
+                view.bg(if over { hover_bg } else { normal_bg });
+                text.fg(if over { hover_fg } else { normal_fg }).bg(if over { hover_bg } else { normal_bg });
+                cx.app().request_redraw();
+            }
+        });
+        let message_id: Rc<RefCell<String>> = Rc::default();
+        let weak_tui = cx.tui.weak();
+        let session = cx.session.clone();
+        let click_id = message_id.clone();
+        button.mouse_pointer(MousePointer::POINTER).on_mouse(move |cx, event| {
+            if !matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+                return;
+            }
+            if cx.app().selected_text().is_some_and(|text| !text.is_empty()) {
+                return;
+            }
+            cx.stop_propagation();
+            let Some(tui) = weak_tui.upgrade() else { return };
+            let id = click_id.borrow().clone();
+            if !id.is_empty() {
+                crate::dialogs::ro_tools::prefill_continue(&tui, &session, &id);
+            }
+        });
+        let line_flex = View::new(cx.app).row().grow(1.0).basis(Length::Auto).min_width(0).child(&line);
+        let line_box = View::new(cx.app)
+            .row()
+            .padding_edge(Edge::Left, 3)
+            .child(&line_flex)
+            .child(&*button);
         let root = View::new(cx.app).column().shrink(0.0).child(error.root()).child(&line_box);
-        Self { root, error, line_box, line, rendered: RefCell::default() }
+        Self {
+            root,
+            error,
+            line_box,
+            line,
+            rendered: RefCell::default(),
+            button_hold: button,
+            button_text_hold: button_text,
+            message_id,
+        }
     }
 
     pub fn root(&self) -> &View {
@@ -36,12 +102,18 @@ impl Footer {
         self.error.restyle(cx);
         self.line.fg(cx.theme.text.base);
         self.rendered.take();
+        let theme = cx.theme;
+        self.button_hold.bg(theme.background.raised.high);
+        self.button_text_hold
+            .fg(theme.text.action.primary.base)
+            .bg(theme.background.raised.high);
     }
 
     pub fn update(&self, cx: &Context<'_>, message: &SessionMessageAssistant) {
         let theme = cx.theme;
         let muted = Style::new().fg(theme.text.muted);
         let interrupted = message.error.as_ref().is_some_and(|error| error.message == "Step interrupted");
+        *self.message_id.borrow_mut() = message.id.as_str().to_owned();
         self.error.update(cx, message);
         if cx.groups.quiet() && !cx.groups.revealed.get() {
             // In Quiet only an error, a retry or an interruption keeps the footer's row, which says no more than that;
