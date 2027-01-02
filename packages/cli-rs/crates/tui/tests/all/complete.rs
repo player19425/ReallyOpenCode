@@ -236,6 +236,7 @@ fn slash_names_and_aliases_match_the_typescript_sources() {
         "ro.convertback /convertback []",
         "ro.dubias /dubias []",
         "ro.fakecontext /fakecontext []",
+        "ro.teamchat /team []",
         "ro.killallsubagents /killallsubagents [\"killsubagents\", \"stopagents\"]",
         "ro.mega_swarm /swarm []",
         "ro.model_roles /model-roles []",

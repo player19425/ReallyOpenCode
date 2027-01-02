@@ -29,6 +29,12 @@ pub fn install(tui: &Rc<Tui>) {
             .group("Session")
             .palette()
             .slash("fakecontext"),
+        TuiCommand::new("ro.teamchat", bind!(tui, |tui, _, _| team_chat_command(&tui)))
+            .bind(Bind::Off)
+            .title("Team chat — global and branch chats")
+            .group("Session")
+            .palette()
+            .slash("team"),
         TuiCommand::new("ro.dubias", bind!(tui, |tui, _, _| crate::dialogs::dubias::show(&tui)))
             .bind(Bind::Off)
             .title("Dubias — model fingerprint tester")
@@ -50,6 +56,7 @@ fn tools(tui: &Tui) {
         ("Chats", "Settings", "opencode.settings"),
         ("Chats", "Side View", "side.view"),
         ("Chats", "Fake Context", "ro.fakecontext"),
+        ("Chats", "Team chat", "ro.teamchat"),
         ("Chats", "Mega Swarm", "ro.mega_swarm"),
         ("Chats", "Kill all active subagents", "ro.killallsubagents"),
         ("Devices", "Devices & servers", "server.manage"),
@@ -1540,6 +1547,187 @@ fn update_field(data: &mut Value, path: &str, text: &str) -> bool {
         _ => return false,
     };
     true
+}
+
+// ---- /team ----------------------------------------------------------------
+
+fn team_chat_command(tui: &Tui) {
+    let Some(session) = current_session(tui) else {
+        toast(tui, Variant::Warning, "Open a chat to use /team");
+        return;
+    };
+    team_chats(tui, session);
+}
+
+fn team_messages_text(rows: &[Value]) -> String {
+    let mut out = String::new();
+    for message in rows {
+        let sender = message["senderID"].as_str().or_else(|| message["senderKind"].as_str()).unwrap_or("user");
+        let text = message["text"].as_str().unwrap_or("");
+        out.push_str(&format!("[{sender}] {text}\n"));
+    }
+    out
+}
+
+fn team_chats(tui: &Tui, sid: SessionID) {
+    tui.app.spawn(
+        call_json(tui.data.client(), "GET", format!("/api/reallycode/session/{sid}/team-chats"), None),
+        bind!(tui, |tui, _, result| {
+            if current_session(&tui).as_ref() != Some(&sid) {
+                return;
+            }
+            let value = match result {
+                Ok(value) => value,
+                Err(error) => return toast(&tui, Variant::Error, error),
+            };
+            let chats = value["data"].as_array().cloned().unwrap_or_default();
+            let mut rows = vec![fake_row("✉ Open Global chat", "global"), fake_row("+ New branch chat…", "new")];
+            for chat in &chats {
+                let id = chat["id"].as_str().unwrap_or_default().to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                let kind = chat["kind"].as_str().unwrap_or("branch");
+                let title = chat["title"].as_str().filter(|title| !title.is_empty()).unwrap_or(kind);
+                let check = if chat["enabled"].as_bool().unwrap_or(true) { "✓" } else { "✕" };
+                let mute = if chat["muted"].as_bool().unwrap_or(false) { " · muted" } else { "" };
+                let mut row = fake_row(format!("{check} {title}{mute}"), format!("chat:{id}"));
+                row.description = chat["branchKey"].as_str().map(|key| format!("{kind} · {key}")).or_else(|| Some(kind.to_owned()));
+                rows.push(row);
+            }
+            rows.push(fake_row("Close", "close"));
+            let sid = sid.clone();
+            open_select(&tui, "Team chat", Some("Global and branch chats · Space/Enter opens · Esc closes".into()), rows, move |tui, choice| {
+                match choice.value.as_str() {
+                    "close" => tui.dialogs.clear(),
+                    "global" => {
+                        let sid = sid.clone();
+                        tui.app.spawn(
+                            call_json(tui.data.client(), "GET", format!("/api/reallycode/session/{sid}/team-chats"), None),
+                            bind!(tui, |tui, _, result| {
+                                let value = match result {
+                                    Ok(value) => value,
+                                    Err(error) => return toast(&tui, Variant::Error, error),
+                                };
+                                let Some(chat) = value["data"].as_array().and_then(|chats| chats.iter().find(|chat| chat["kind"] == "global")).cloned() else {
+                                    return toast(&tui, Variant::Error, "No global chat found");
+                                };
+                                let id = chat["id"].as_str().unwrap_or_default().to_owned();
+                                let title = chat["title"].as_str().unwrap_or("Global").to_owned();
+                                team_chat_view(&tui, sid.clone(), id, title, chat["enabled"].as_bool().unwrap_or(true), chat["muted"].as_bool().unwrap_or(false));
+                            }),
+                        );
+                    }
+                    "new" => {
+                        let sid = sid.clone();
+                        fake_field(tui, "Branch chat title", "", move |tui, title| {
+                            let title = title.trim().to_owned();
+                            if title.is_empty() {
+                                return;
+                            }
+                            let body = json!({"kind":"branch","branchKey": title, "title": title});
+                            let sid = sid.clone();
+                            tui.app.spawn(
+                                call_json(tui.data.client(), "POST", format!("/api/reallycode/session/{sid}/team-chats"), Some(body)),
+                                bind!(tui, |tui, _, result| match result {
+                                    Ok(_) => team_chats(&tui, sid.clone()),
+                                    Err(error) => toast(&tui, Variant::Error, error),
+                                }),
+                            );
+                        });
+                    }
+                    other => {
+                        if let Some(id) = other.strip_prefix("chat:") {
+                            let chat = chats.iter().find(|chat| chat["id"].as_str() == Some(id)).cloned().unwrap_or(Value::Null);
+                            let title = chat["title"].as_str().unwrap_or("Chat").to_owned();
+                            team_chat_view(
+                                tui,
+                                sid.clone(),
+                                id.to_owned(),
+                                title,
+                                chat["enabled"].as_bool().unwrap_or(true),
+                                chat["muted"].as_bool().unwrap_or(false),
+                            );
+                        }
+                    }
+                }
+            });
+        }),
+    );
+}
+
+fn team_chat_view(tui: &Tui, sid: SessionID, chat_id: String, title: String, enabled: bool, muted: bool) {
+    let view_sid = sid.clone();
+    let view_chat = chat_id.clone();
+    let view_title = title.clone();
+    tui.app.spawn(
+        call_json(tui.data.client(), "GET", format!("/api/reallycode/session/{sid}/team-chats/{chat_id}/messages?limit=100"), None),
+        bind!(tui, |tui, _, result| {
+            if current_session(&tui).as_ref() != Some(&view_sid) {
+                return;
+            }
+            let value = match result {
+                Ok(value) => value,
+                Err(error) => return toast(&tui, Variant::Error, error),
+            };
+            let messages = value["data"].as_array().cloned().unwrap_or_default();
+            let mut rows = vec![
+                fake_row("✉ Send message…", "send"),
+                fake_row(if muted { "Unmute this chat" } else { "Mute this chat" }, "mute"),
+                fake_row(if enabled { "Disable this chat" } else { "Enable this chat" }, "toggle"),
+                fake_row("↻ Refresh", "refresh"),
+                fake_row("← Back to chats", "back"),
+            ];
+            for message in &messages {
+                let sender = message["senderID"].as_str().or_else(|| message["senderKind"].as_str()).unwrap_or("user");
+                let text = message["text"].as_str().unwrap_or("");
+                let mut row = fake_row(format!("{sender}: {}", preview(text)), "noop");
+                row.description = Some(text.to_owned());
+                rows.push(row);
+            }
+            let sid = view_sid.clone();
+            let chat = view_chat.clone();
+            let title = view_title.clone();
+            let list = team_messages_text(&messages);
+            let description = if list.is_empty() { format!("{title} · no messages yet") } else { format!("{title} · {} message(s)", messages.len()) };
+            open_select(&tui, format!("Team chat · {title}"), Some(description), rows, move |tui, choice| match choice.value.as_str() {
+                "send" => {
+                    let (sid, chat, title) = (sid.clone(), chat.clone(), title.clone());
+                    fake_field(tui, "Team chat message", "", move |tui, text| {
+                        let text = text.trim().to_owned();
+                        if text.is_empty() {
+                            return;
+                        }
+                        let (sid, chat, title) = (sid.clone(), chat.clone(), title.clone());
+                        tui.app.spawn(
+                            call_json(tui.data.client(), "POST", format!("/api/reallycode/session/{sid}/team-chats/{chat}/messages"), Some(json!({"text": text, "senderKind": "user"}))),
+                            bind!(tui, |tui, _, result| match result {
+                                Ok(_) => team_chat_view(&tui, sid.clone(), chat.clone(), title.clone(), true, false),
+                                Err(error) => toast(&tui, Variant::Error, error),
+                            }),
+                        );
+                    });
+                }
+                "mute" | "toggle" => {
+                    let (sid, chat, title) = (sid.clone(), chat.clone(), title.clone());
+                    let body = if choice.value == "mute" { json!({"muted": !muted}) } else { json!({"enabled": !enabled}) };
+                    tui.app.spawn(
+                        call_json(tui.data.client(), "PATCH", format!("/api/reallycode/session/{sid}/team-chats/{chat}"), Some(body)),
+                        bind!(tui, |tui, _, result| {
+                            match result {
+                                Ok(_) => team_chat_view(&tui, sid.clone(), chat.clone(), title.clone(), enabled, muted),
+                                Err(error) => toast(&tui, Variant::Error, error),
+                            }
+                        }),
+                    );
+                }
+                "refresh" => team_chat_view(tui, sid.clone(), chat.clone(), title.clone(), enabled, muted),
+                "back" => team_chats(tui, sid.clone()),
+                "noop" => {}
+                _ => {}
+            });
+        }),
+    );
 }
 
 #[cfg(test)]
