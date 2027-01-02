@@ -500,6 +500,58 @@ impl SessionService {
         self.fake_edit(id, crate::store::FakeEdit::Reset).map(drop)
     }
 
+    /// Continue generation from an edited/real assistant message with assistant prefill semantics:
+    /// no new user turn is added; history is truncated to end at [message_id].
+    pub fn continue_assistant(&self, id: &str, message_id: &str) -> ApiResult<Value> {
+        self.load_session(id)?;
+        if self.is_active(id) || self.db.get_claim(id)?.is_some() {
+            return Err(ApiError::conflict("Session is active"));
+        }
+        let messages = self.raw_messages(id)?;
+        let target = messages
+            .iter()
+            .find(|message| message.get("id").and_then(Value::as_str) == Some(message_id))
+            .ok_or_else(|| ApiError::message_not_found(message_id))?;
+        if target.get("type").and_then(Value::as_str) != Some("assistant") {
+            return Err(ApiError::bad_request("Only an assistant message can be continued"));
+        }
+        let has_text = target.get("text").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+            || target
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        matches!(item.get("type").and_then(Value::as_str), Some("text") | Some("reasoning"))
+                            && item.get("text").and_then(Value::as_str).is_some_and(|text| !text.trim().is_empty())
+                    })
+                });
+        if !has_text {
+            return Err(ApiError::bad_request("Message has no assistant text to continue"));
+        }
+        let session = self.db.get_session(id)?.ok_or_else(|| ApiError::session_not_found(id))?;
+        let provider_id = session
+            .pointer("/model/providerID")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let configured = self
+            .config
+            .provider_config(&provider_id)
+            .and_then(|config| config.get("prefill").and_then(Value::as_bool));
+        let supported = configured.unwrap_or_else(|| {
+            !(provider_id.contains("openai") || provider_id.contains("gemini") || provider_id.contains("google"))
+        });
+        if !supported {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "PrefillUnsupported",
+                "This model provider does not support assistant prefill; continue as a new turn instead",
+            ));
+        }
+        crate::runner::start_prefill(self.clone(), id.to_string(), message_id.to_string());
+        Ok(json!({ "data": { "messageID": message_id } }))
+    }
+
     fn fake_edit(&self, id: &str, edit: crate::store::FakeEdit<'_>) -> ApiResult<Value> {
         // Serialize against runner admission through commit. Never publish rolled-back events.
         let active = self.active_guard();

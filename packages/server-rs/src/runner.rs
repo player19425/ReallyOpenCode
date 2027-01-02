@@ -234,16 +234,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Start an execution for `session_id` when it is not already active.
 pub fn start(svc: SessionService, session_id: String) {
-    start_inner(svc, session_id, false);
+    start_inner_with(svc, session_id, false, None);
 }
 
 /// Run only queued control work (manual compaction) without a model step; used when `/compact` arrives on an idle
 /// session. User prompts that arrive meanwhile stay queued and run after this control execution finishes.
 pub(crate) fn start_control(svc: SessionService, session_id: String) {
-    start_inner(svc, session_id, true);
+    start_inner_with(svc, session_id, true, None);
 }
 
-fn start_inner(svc: SessionService, session_id: String, control_only: bool) {
+/// Continue generation from an edited assistant message without adding a user turn (assistant prefill).
+/// The stored history is truncated to end at `message_id`, so adapters that support trailing assistant
+/// messages continue that text; the streamed answer is stored as the next assistant message.
+pub fn start_prefill(svc: SessionService, session_id: String, message_id: String) {
+    start_inner_with(svc, session_id, false, Some(message_id));
+}
+
+fn start_inner_with(svc: SessionService, session_id: String, control_only: bool, prefill: Option<String>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         tracing::error!(session = %session_id, "cannot start runner: no tokio runtime");
         return;
@@ -269,7 +276,7 @@ fn start_inner(svc: SessionService, session_id: String, control_only: bool) {
                 let _ = done_tx.send(true);
                 return;
             }
-            let outcome = std::panic::AssertUnwindSafe(run(task_svc, task_id.clone(), control_only))
+            let outcome = std::panic::AssertUnwindSafe(run(task_svc, task_id.clone(), control_only, prefill))
                 .catch_unwind()
                 .await;
             if outcome.is_err() {
@@ -611,7 +618,7 @@ fn finalize_interrupted_message(svc: &SessionService, session_id: &str, descript
 }
 
 /// Run one execution to completion.
-async fn run(svc: SessionService, session_id: String, control_only: bool) {
+async fn run(svc: SessionService, session_id: String, control_only: bool, mut prefill_target: Option<String>) {
     let now = now_ms();
     update_session(&svc, &session_id, |session| {
         if let Some(obj) = session.as_object_mut() {
@@ -810,7 +817,17 @@ async fn run(svc: SessionService, session_id: String, control_only: bool) {
             .await;
         }
 
-        let mut history = load_history(&svc, &session_id);
+        let mut history = if let Some(target) = prefill_target.take() {
+            let mut all = load_history(&svc, &session_id);
+            if let Some(index) = all.iter().position(|message| {
+                message.get("id").and_then(Value::as_str) == Some(target.as_str())
+            }) {
+                all.truncate(index + 1);
+            }
+            all
+        } else {
+            load_history(&svc, &session_id)
+        };
         let auto_compact = compaction.auto && !compacted_manual && {
             let active = match compaction_boundary(&history) {
                 Some(index) => &history[index..],

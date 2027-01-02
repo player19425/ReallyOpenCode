@@ -1544,6 +1544,21 @@ pub async fn session_message_delete(
     Ok(no_content())
 }
 
+pub async fn session_continue(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let value = parse_json(&body).await?;
+    let message_id = value
+        .get("messageID")
+        .and_then(Value::as_str)
+        .or_else(|| value.get("messageId").and_then(Value::as_str))
+        .ok_or_else(|| ApiError::bad_request("messageID is required"))?;
+    let reply = state.sessions().continue_assistant(&session_id, message_id)?;
+    Ok(json_response(reply))
+}
+
 pub async fn session_fake_undo(
     State(state): State<AppState>,
     Path(session_id): Path<String>,

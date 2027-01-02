@@ -989,6 +989,7 @@ pub(crate) fn context_menu(
     let rows = vec![
         fake_row(if active { "✓ Fake Context visual mode" } else { "Fake Context visual mode" }, "toggle"),
         fake_row(if part.is_some() { "Edit this part…" } else { "Edit this message…" }, "edit"),
+        fake_row("▶ Continue from here", "continue"),
         fake_row("Message options…", "menu"),
     ];
     let sid_for_toggle = sid.clone();
@@ -999,6 +1000,14 @@ pub(crate) fn context_menu(
                 Some(part) => edit_part_clicked(tui, &sid, &id, part),
                 None => edit_message_clicked(tui, &sid, &id),
             },
+            "continue" => save_fake(
+                tui,
+                &sid,
+                "POST",
+                format!("/api/session/{sid}/continue"),
+                Some(json!({"messageID": id})),
+                "Continuing from here",
+            ),
             _ => edit_clicked(tui, &sid, &id),
         }
     });
@@ -1331,6 +1340,7 @@ impl FakeMessage {
             rows.push(fake_row("+ Add part…", "add"));
         }
         rows.extend([
+            fake_row("▶ Continue from here", "continue"),
             fake_row("Insert message after…", "insert"),
             fake_row("Delete message…", "delete"),
             fake_row("Edit advanced JSON", "json"),
@@ -1340,6 +1350,14 @@ impl FakeMessage {
             let msg = self.clone();
             match choice.value.as_str() {
                 "text" => msg.field(tui, "Edit text", "/text".into()),
+                "continue" => save_fake(
+                    tui,
+                    &msg.sid,
+                    "POST",
+                    format!("/api/session/{}/continue", msg.sid),
+                    Some(json!({"messageID": msg.id})),
+                    "Continuing from here",
+                ),
                 "add" => msg.add(tui, self.data["content"].as_array().map_or(0, Vec::len)),
                 "insert" => create_message(tui, msg.sid, Some(msg.id)),
                 "delete" => fake_confirm(tui, "Delete this message?", move |tui| {

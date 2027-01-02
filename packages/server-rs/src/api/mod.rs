@@ -281,6 +281,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(handlers::session_message_delete),
         )
         .route(
+            "/api/session/{sessionID}/continue",
+            post(handlers::session_continue),
+        )
+        .route(
             "/api/session/{sessionID}/context",
             get(handlers::session_context),
         )
