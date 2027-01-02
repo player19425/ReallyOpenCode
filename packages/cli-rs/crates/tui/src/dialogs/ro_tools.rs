@@ -1128,6 +1128,116 @@ fn fake_row(label: impl Into<String>, action: impl Into<String>) -> SelectOption
     SelectOption::new(label.into(), action.into())
 }
 
+struct InlineEditor {
+    view: View,
+    field: Textarea,
+    handler: Option<opentui::app::HandlerId>,
+    submit: Rc<dyn Fn(&Tui, &str)>,
+    cancel: Option<Rc<dyn Fn(&Tui)>>,
+    closing: bool,
+}
+
+thread_local! {
+    static INLINE_EDITOR: RefCell<Option<InlineEditor>> = const { RefCell::new(None) };
+}
+
+fn finish_inline_edit(tui: &Tui, save: bool, text: String) {
+    let state = INLINE_EDITOR.with(|cell| cell.borrow_mut().take());
+    let Some(mut editor) = state else { return };
+    if let Some(id) = editor.handler.take() {
+        tui.app.remove_handler(id);
+    }
+    editor.view.detach();
+    if let Some(textarea) = tui.textarea.borrow().clone() {
+        tui.app.focus(&textarea);
+    }
+    tui.app.request_redraw();
+    if save {
+        (editor.submit)(tui, &text);
+    } else if let Some(cancel) = editor.cancel {
+        cancel(tui);
+    }
+}
+
+fn inline_field(tui: &Tui, title: &str, initial: &str, submit: impl Fn(&Tui, &str) + 'static) {
+    let anchor = take_click();
+    let Some((x, y)) = anchor else {
+        fake_field(tui, title, initial, submit);
+        return;
+    };
+    if INLINE_EDITOR.with(|cell| cell.borrow().is_some()) {
+        finish_inline_edit(tui, false, String::new());
+    }
+    let (width, height) = tui.app.size();
+    let (x, y) = (x as u16, y as u16);
+    let left = x.min(width.saturating_sub(28));
+    let top = y.saturating_sub(1).min(height.saturating_sub(9));
+    let box_width = 64u16.min(width.saturating_sub(left + 2).max(24));
+    let app = &tui.app;
+    let theme = tui.page();
+    let title_text = Text::new(app, title).fg(theme.text.muted);
+    let field = Textarea::new(app).height(6).wrap(WrapMode::Word);
+    field.set_text(initial);
+    field.colors(theme.text.base, Color::TRANSPARENT).focused_colors(theme.text.base, Color::TRANSPARENT).cursor_color(theme.text.base);
+    let hint = Text::new(app, "Ctrl+S save · Esc cancel").fg(theme.text.muted);
+    let view = View::new(app)
+        .absolute()
+        .z_index(4000)
+        .position(Edge::Top, top as u32)
+        .position(Edge::Left, left as u32)
+        .width(box_width as u32)
+        .column()
+        .bg(theme.background.raised.base)
+        .border(BorderStyle::Single)
+        .padding_x(1)
+        .child(&title_text)
+        .child(&field)
+        .child(&hint);
+    opencode_tui_ui::root::add(app, &view);
+    tui.app.focus(&field);
+    let weak = tui.weak();
+    let handler = app.on_key_capture(move |cx, key| {
+        let save = if key.matches("ctrl+s") {
+            Some(true)
+        } else if key.matches("escape") {
+            Some(false)
+        } else {
+            None
+        };
+        let Some(save) = save else { return };
+        let text = INLINE_EDITOR.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(editor) = borrow.as_mut() else { return None };
+            if editor.closing {
+                return None;
+            }
+            editor.closing = true;
+            Some(if save { editor.field.text() } else { String::new() })
+        });
+        let Some(text) = text else { return };
+        cx.prevent_default();
+        cx.stop_propagation();
+        let weak = weak.clone();
+        if let Some(tui) = weak.upgrade() {
+            tui.app.set_timeout(Duration::from_millis(1), move |_| {
+                if let Some(tui) = weak.upgrade() {
+                    finish_inline_edit(&tui, save, text);
+                }
+            });
+        }
+    });
+    INLINE_EDITOR.with(|cell| {
+        *cell.borrow_mut() = Some(InlineEditor {
+            view,
+            field,
+            handler: Some(handler),
+            submit: Rc::new(submit),
+            cancel: None,
+            closing: false,
+        });
+    });
+}
+
 fn live_reasoning_target(data: &Value) -> (usize, String) {
     let mut ordinal = 0usize;
     if let Some(items) = data["content"].as_array() {
@@ -1447,7 +1557,7 @@ pub(crate) fn edit_clicked(tui: &Tui, session: &SessionID, message: &str) {
 pub(crate) fn edit_message_clicked(tui: &Tui, session: &SessionID, message: &str) {
     fetch_fake_message(tui, session, message, |tui, msg| {
         if msg.data["text"].is_string() {
-            msg.field(tui, "Edit text", "/text".into());
+            msg.field_inline(tui, "Edit text", "/text".into());
         } else {
             msg.menu(tui);
         }
@@ -1464,7 +1574,7 @@ pub(crate) fn edit_part_clicked(tui: &Tui, session: &SessionID, message: &str, p
             } else {
                 "Edit text"
             };
-            msg.field(tui, title, format!("/content/{i}/text"));
+            msg.field_inline(tui, title, format!("/content/{i}/text"));
         }
         Some(i) => msg.part(tui, i),
         None => msg.menu(tui),
@@ -1600,6 +1710,18 @@ impl FakeMessage {
         let Some(value) = self.data.pointer(&path) else { return };
         let initial = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
         fake_field(tui, title, &initial, move |tui, text| {
+            let mut data = self.data.clone();
+            if !update_field(&mut data, &path, text) {
+                return toast(tui, Variant::Error, "Invalid value for this field");
+            }
+            self.save(tui, data);
+        });
+    }
+
+    fn field_inline(self, tui: &Tui, title: &str, path: String) {
+        let Some(value) = self.data.pointer(&path) else { return };
+        let initial = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+        inline_field(tui, title, &initial, move |tui, text| {
             let mut data = self.data.clone();
             if !update_field(&mut data, &path, text) {
                 return toast(tui, Variant::Error, "Invalid value for this field");
