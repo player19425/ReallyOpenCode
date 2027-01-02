@@ -4372,6 +4372,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_edit_queues_only_for_active_sessions() {
+        let env = service();
+        let svc = &env.service;
+        svc.db.upsert_session(&json!({"id":"s"})).unwrap();
+        assert_eq!(
+            svc.live_edit_message("s", "m", &json!({"type":"reasoning","text":"x"}))
+                .unwrap_err()
+                .status
+                .as_u16(),
+            409
+        );
+        svc.set_active("s", tokio::spawn(async {}).abort_handle());
+        let queued = svc
+            .live_edit_message("s", "m", &json!({"type":"reasoning","ordinal":0,"text":"new thought"}))
+            .unwrap();
+        assert_eq!(queued["data"]["queued"], true);
+        assert_eq!(
+            svc.live_edit_message("s", "m", &json!({"type":"tool","text":"x"}))
+                .unwrap_err()
+                .status
+                .as_u16(),
+            400
+        );
+        svc.clear_active("s");
+    }
+
+    #[tokio::test]
     async fn continue_requires_idle_assistant_and_prefill_capability() {
         let env = service();
         let svc = &env.service;
