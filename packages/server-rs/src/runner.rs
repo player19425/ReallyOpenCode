@@ -290,6 +290,7 @@ fn start_inner_with(svc: SessionService, session_id: String, control_only: bool,
 
             }
             wrapper_svc.clear_active_if(&wrapper_id, generation);
+            resume_stream(&wrapper_id);
             {
                 let mut runs = lock(active_runs());
                 if runs
@@ -1232,7 +1233,14 @@ async fn stream_step(
         }
     };
 
-    while let Some(item) = stream.next().await {
+    loop {
+        if stream_paused(session_id) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            continue;
+        }
+        let Some(item) = stream.next().await else {
+            break;
+        };
         // Apply queued live edits before the next delta so mid-stream thinking/text edits take effect immediately.
         apply_live_edits(svc, session_id, assistant_id, assistant);
         let event = match item {
@@ -2169,6 +2177,24 @@ fn deliver_inbox(svc: &SessionService, session_id: &str) -> Option<(String, bool
         );
     }
     None
+}
+
+fn paused_streams() -> &'static Mutex<HashSet<String>> {
+    static PAUSED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    PAUSED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Pause consuming provider stream events for a session (backpressure while the user edits).
+pub(crate) fn pause_stream(session_id: &str) {
+    lock(paused_streams()).insert(session_id.to_string());
+}
+
+pub(crate) fn resume_stream(session_id: &str) {
+    lock(paused_streams()).remove(session_id);
+}
+
+fn stream_paused(session_id: &str) -> bool {
+    lock(paused_streams()).contains(session_id)
 }
 
 /// Queued live edits for an in-flight assistant message: applied at the next step boundary.

@@ -1568,6 +1568,20 @@ pub async fn session_live_edit(
     Ok(json_response(state.sessions().live_edit_message(&session_id, &message_id, &value)?))
 }
 
+pub async fn session_pause(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    Ok(json_response(state.sessions().pause_session(&session_id)?))
+}
+
+pub async fn session_resume(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    Ok(json_response(state.sessions().resume_session(&session_id)?))
+}
+
 pub async fn team_chat_list(
     State(state): State<AppState>,
     Path(session_id): Path<String>,

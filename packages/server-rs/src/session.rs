@@ -500,6 +500,23 @@ impl SessionService {
         self.fake_edit(id, crate::store::FakeEdit::Reset).map(drop)
     }
 
+    /// Pause provider stream consumption for an active run (used by Pause & edit).
+    pub fn pause_session(&self, id: &str) -> ApiResult<Value> {
+        self.load_session(id)?;
+        if !self.is_active(id) {
+            return Err(ApiError::conflict("Session is not active"));
+        }
+        crate::runner::pause_stream(id);
+        Ok(json!({ "data": { "paused": true } }))
+    }
+
+    /// Resume provider stream consumption after a pause.
+    pub fn resume_session(&self, id: &str) -> ApiResult<Value> {
+        self.load_session(id)?;
+        crate::runner::resume_stream(id);
+        Ok(json!({ "data": { "paused": false } }))
+    }
+
     /// Queue a live text/reasoning edit for a running session's assistant message; applied at the
     /// next step boundary by the runner (pause-edit-resume foundation).
     pub fn live_edit_message(&self, id: &str, message_id: &str, body: &Value) -> ApiResult<Value> {
@@ -679,8 +696,7 @@ impl SessionService {
     }
 
     /// Text block of undelivered team chat messages for a session, marked delivered once taken.
-    pub(crate) fn take_team_chat_messages(&self, session_id: &str) -> Option<String> {
-        let root = self.team_chat_root(session_id).ok()?;
+    pub(crate) fn take_team_chat_messages(&self, session_id: &str) -> Option<String> {        let root = self.team_chat_root(session_id).ok()?;
         let pending = self.db.team_chat_pending(&root, session_id).ok()?;
         if pending.is_empty() {
             return None;
@@ -4369,6 +4385,18 @@ mod tests {
         assert!(delivered.contains("hello team"), "{delivered}");
         assert!(svc.take_team_chat_messages("child").is_none());
         assert!(svc.take_team_chat_messages("root").unwrap().contains("hello team"));
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_require_an_active_session() {
+        let env = service();
+        let svc = &env.service;
+        svc.db.upsert_session(&json!({"id":"s"})).unwrap();
+        assert_eq!(svc.pause_session("s").unwrap_err().status.as_u16(), 409);
+        svc.set_active("s", tokio::spawn(async {}).abort_handle());
+        assert_eq!(svc.pause_session("s").unwrap()["data"]["paused"], true);
+        assert_eq!(svc.resume_session("s").unwrap()["data"]["paused"], false);
+        svc.clear_active("s");
     }
 
     #[tokio::test]

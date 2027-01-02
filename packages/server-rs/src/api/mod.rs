@@ -288,6 +288,8 @@ pub fn router(state: AppState) -> Router {
             "/api/session/{sessionID}/message/{messageID}/fake/live-edit",
             post(handlers::session_live_edit),
         )
+        .route("/api/session/{sessionID}/pause", post(handlers::session_pause))
+        .route("/api/session/{sessionID}/resume", post(handlers::session_resume))
         .route("/api/reallycode/info", get(handlers::reallycode_info))
         .route(
             "/api/reallycode/session/{sessionID}/team-chats",
